@@ -23,8 +23,8 @@ class BrubarDatabase extends Dexie {
   payments!: Table<Payment, string>
   reviews!: Table<Review, string>
 
-  constructor() {
-    super('brubar-local')
+  constructor(databaseName = 'brubar-local') {
+    super(databaseName)
     this.version(1).stores({ tables: 'id, status, sector', products: 'id, category, favorite', orders: 'id, tableId, openedAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt' })
     this.version(2).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', syncQueue: 'id, entityType, entityId, createdAt, syncedAt', settings: 'id', users: 'id, establishmentId, email' })
     this.version(3).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', syncQueue: 'id, entityType, entityId, createdAt, syncedAt', settings: 'id', users: 'id, establishmentId, email' })
@@ -32,7 +32,42 @@ class BrubarDatabase extends Dexie {
   }
 }
 
-export const db = new BrubarDatabase()
+const localTenantIdKey = 'brubar-tenant-id'
+const localTenantId = localStorage.getItem(localTenantIdKey)
+export const db = new BrubarDatabase(localTenantId ? `brubar-local-${localTenantId}` : 'brubar-local')
+
+export async function activateTenantLocalDatabase(tenantId: string) {
+  const activeTenantId = localStorage.getItem(localTenantIdKey)
+  if (activeTenantId === tenantId) return false
+  if (!activeTenantId) {
+    const target = new BrubarDatabase(`brubar-local-${tenantId}`)
+    await target.open()
+    const [venueTables, products, orders, syncQueue, settings, users, payments, reviews] = await Promise.all([
+      db.venueTables.toArray(),
+      db.products.toArray(),
+      db.orders.toArray(),
+      db.syncQueue.toArray(),
+      db.settings.toArray(),
+      db.users.toArray(),
+      db.payments.toArray(),
+      db.reviews.toArray(),
+    ])
+    await target.transaction('rw', [target.venueTables, target.products, target.orders, target.syncQueue, target.settings, target.users, target.payments, target.reviews], async () => {
+      await target.venueTables.bulkPut(venueTables)
+      await target.products.bulkPut(products)
+      await target.orders.bulkPut(orders)
+      await target.syncQueue.bulkPut(syncQueue)
+      await target.settings.bulkPut(settings)
+      await target.users.bulkPut(users)
+      await target.payments.bulkPut(payments)
+      await target.reviews.bulkPut(reviews)
+    })
+    target.close()
+  }
+  localStorage.setItem(localTenantIdKey, tenantId)
+  return true
+}
+
 export async function enqueueSync(entityType: string, entityId: string, operation: SyncQueueItem['operation'], payload: unknown) {
   await db.syncQueue.add({ id: crypto.randomUUID(), entityType, entityId, operation, payload: JSON.stringify(payload), attempts: 0, createdAt: new Date().toISOString() })
 }

@@ -20,3 +20,159 @@ model SyncChange {
   @@index([establishmentId, createdAt])
   @@index([establishmentId, entityType, entityId])
 }
+
+model Establishment {
+  id                 String     @id
+  name               String
+  phone              String
+  address            String?
+  serviceChargeRate  Float
+  currency           String     @default("BRL")
+  appearance         Json?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+  users              AdminUser[]
+  venueTables        VenueTable[]
+  products           Product[]
+  orders             Order[]
+  payments           Payment[]
+  reviews            Review[]
+}
+
+model AdminUser {
+  id              String        @id
+  establishmentId String
+  name            String
+  email           String
+  passwordHash    String
+  role            String        @default("ADMIN")
+  createdAt       DateTime      @default(now())
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@unique([establishmentId, email])
+  @@index([establishmentId])
+}
+
+model VenueTable {
+  id              String        @id
+  establishmentId String
+  name            String
+  sector          String
+  status          String
+  attendantName   String?
+  openedAt        DateTime?
+  totalCents      Int           @default(0)
+  updatedAt       DateTime      @updatedAt
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@index([establishmentId, status])
+}
+
+model Product {
+  id              String        @id
+  establishmentId String
+  section         String
+  category        String
+  name            String
+  description     String
+  priceCents      Int
+  favorite        Boolean       @default(false)
+  active          Boolean       @default(true)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@index([establishmentId, active])
+  @@index([establishmentId, category])
+}
+
+model Order {
+  id                   String        @id
+  establishmentId      String
+  tableId              String
+  attendantName        String
+  items                Json
+  openedAt             DateTime
+  discountCents        Int           @default(0)
+  serviceChargeRate    Float         @default(0.1)
+  status               String
+  productionStatus     String
+  totalCents           Int?
+  closedAt             DateTime?
+  paymentMethod        String?
+  updatedAt            DateTime      @updatedAt
+  establishment        Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@index([establishmentId, status])
+  @@index([establishmentId, tableId])
+}
+
+model Payment {
+  id              String        @id
+  establishmentId String
+  orderId         String
+  method          String
+  amountCents     Int
+  receivedCents   Int?
+  changeCents     Int?
+  createdAt       DateTime
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@index([establishmentId, orderId])
+  @@index([establishmentId, createdAt])
+}
+
+model Review {
+  id              String        @id
+  establishmentId String
+  orderId         String
+  attendantName   String
+  rating          Int
+  comment         String?
+  createdAt       DateTime
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@index([establishmentId, orderId])
+  @@index([establishmentId, createdAt])
+}
+
+model Tenant {
+  id                    String          @id @default(uuid())
+  businessName          String
+  contactName           String
+  email                 String          @unique
+  phone                 String
+  passwordHash          String
+  planName              String
+  monthlyAmountCents    Int
+  subscriptionStatus    String          @default("TRIAL")
+  trialEndsAt           DateTime?
+  nextDueAt             DateTime?
+  databaseStatus        String          @default("PENDING_DATABASE")
+  databaseResourceId    String?         @unique
+  encryptedDatabaseUrl  String?
+  legacyImportKey       String?         @unique
+  notes                 String?
+  createdAt             DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+  payments              TenantPayment[]
+
+  @@index([subscriptionStatus, nextDueAt])
+  @@index([databaseStatus])
+}
+
+model TenantPayment {
+  id                String   @id @default(uuid())
+  tenantId          String
+  amountCents       Int
+  method            String
+  paidAt            DateTime @default(now())
+  periodStartsAt    DateTime?
+  periodEndsAt      DateTime?
+  reference         String?
+  note              String?
+  createdAt         DateTime @default(now())
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, paidAt])
+}
