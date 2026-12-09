@@ -8,6 +8,7 @@ import cors from '@fastify/cors'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
+import { normalizeRenderInternalDatabaseUrl } from './database-url.ts'
 
 const prisma = new PrismaClient()
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 })
@@ -99,8 +100,8 @@ const TENANT_CLIENT_LIMIT = 40
 const TENANT_CLIENT_IDLE_MS = 10 * 60 * 1000
 
 function requireSecretConfiguration() {
-  if (process.env.NODE_ENV === 'production' && (tokenSecret.length < 32 || !process.env.CRM_ADMIN_EMAIL || !process.env.CRM_ADMIN_PASSWORD || !process.env.RENDER_API_KEY)) {
-    throw new Error('Configure AUTH_TOKEN_SECRET (32+ chars), CRM_ADMIN_EMAIL, CRM_ADMIN_PASSWORD and RENDER_API_KEY.')
+  if (process.env.NODE_ENV === 'production' && (tokenSecret.length < 32 || !process.env.CRM_ADMIN_EMAIL || !process.env.CRM_ADMIN_PASSWORD)) {
+    throw new Error('Configure AUTH_TOKEN_SECRET (32+ chars), CRM_ADMIN_EMAIL and CRM_ADMIN_PASSWORD.')
   }
   if (process.env.NODE_ENV === 'production') {
     encryptionKey()
@@ -367,25 +368,6 @@ async function migrateTenantDatabase(url: string) {
   })
 }
 
-async function getRenderDatabaseUrl(resourceId: string) {
-  const apiKey = process.env.RENDER_API_KEY
-  if (!apiKey) throw new Error('Configure RENDER_API_KEY before linking tenant databases.')
-  const headers = { authorization: `Bearer ${apiKey}` }
-  const detailResponse = await fetch(`https://api.render.com/v1/postgres/${encodeURIComponent(resourceId)}`, { headers })
-  if (!detailResponse.ok) throw new Error(`Render database lookup failed (${detailResponse.status}).`)
-  const detail = await detailResponse.json() as { status?: string; region?: string }
-  if (detail.status !== 'available') throw new Error('The Render database is not available yet. Wait for it to be ready and retry.')
-  if (detail.region && detail.region !== (process.env.RENDER_DATABASE_REGION ?? 'oregon')) throw new Error('Create this database in the same Render region as the Brubar API.')
-  const connectionResponse = await fetch(`https://api.render.com/v1/postgres/${encodeURIComponent(resourceId)}/connection-info`, { headers })
-  if (!connectionResponse.ok) throw new Error(`Render connection details failed (${connectionResponse.status}).`)
-  const info = await connectionResponse.json() as { internalConnectionString?: string }
-  if (!info.internalConnectionString) throw new Error('Render did not return an internal database connection string.')
-  const url = new URL(info.internalConnectionString)
-  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error('Render returned an unsupported database URL.')
-  if (!url.searchParams.has('sslmode')) url.searchParams.set('sslmode', 'require')
-  return url.toString()
-}
-
 async function applyChange(client: TenantClient, tenantId: string, change: z.infer<typeof changeSchema>) {
   if (change.entityType === 'AdminUser') return
   const payloadValue = typeof change.payload === 'string' ? JSON.parse(change.payload) as unknown : change.payload
@@ -562,11 +544,13 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
 app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   if (bearerClaims(request)?.kind !== CRM_TOKEN_KIND) return reply.code(401).send({ error: 'CRM authentication required.' })
   const params = z.object({ id: z.string().uuid() }).parse(request.params)
-  const input = z.object({ renderDatabaseId: z.string().trim().min(5).max(120), copyLegacyData: z.boolean() }).parse(request.body)
+  const input = z.object({ databaseUrl: z.string().trim().min(30).max(2000), copyLegacyData: z.boolean() }).parse(request.body)
+  const url = normalizeRenderInternalDatabaseUrl(input.databaseUrl)
+  if (!url) return reply.code(400).send({ error: 'Informe a URL interna PostgreSQL do Render, com usuário e senha, na mesma região da API.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
   if (tenant.databaseStatus === 'LINKING') return reply.code(409).send({ error: 'A database link is already in progress for this client.' })
-  if (tenant.databaseStatus === 'ACTIVE') return reply.code(409).send({ error: tenant.databaseResourceId === input.renderDatabaseId ? 'This database is already linked.' : 'This client already has a linked database. Use the migration process before replacing it.' })
+  if (tenant.databaseStatus === 'ACTIVE') return reply.code(409).send({ error: 'This client already has a linked database. Use the migration process before replacing it.' })
   if (input.copyLegacyData) {
     if (tenant.legacyImportKey && tenant.legacyImportKey !== 'legacy-data') return reply.code(409).send({ error: 'Legacy data is already reserved for another client.' })
     if (!tenant.legacyImportKey) {
@@ -580,24 +564,15 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
       if (owner?.id !== tenant.id) return reply.code(409).send({ error: 'Legacy data is already reserved for another client.' })
     }
   }
-  let claimCount: number
+  const claim = await prisma.tenant.updateMany({
+    where: {
+      id: tenant.id,
+      databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
+    },
+    data: { databaseStatus: 'LINKING' },
+  })
+  if (claim.count !== 1) return reply.code(409).send({ error: 'This client is already being linked or has an active database.' })
   try {
-    const claim = await prisma.tenant.updateMany({
-      where: {
-        id: tenant.id,
-        databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
-        OR: [{ databaseResourceId: null }, { databaseResourceId: input.renderDatabaseId }],
-      },
-      data: { databaseStatus: 'LINKING', databaseResourceId: input.renderDatabaseId },
-    })
-    claimCount = claim.count
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') return reply.code(409).send({ error: 'This Render database is already assigned to another client.' })
-    throw error
-  }
-  if (claimCount !== 1) return reply.code(409).send({ error: 'This client is already being linked, is active, or has a different database reserved.' })
-  try {
-    const url = await getRenderDatabaseUrl(input.renderDatabaseId)
     await migrateTenantDatabase(url)
     const client = new PrismaClient({ datasourceUrl: url })
     try {
@@ -623,14 +598,14 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
     }
     const updated = await prisma.tenant.update({
       where: { id: tenant.id },
-      data: { databaseStatus: 'ACTIVE', databaseResourceId: input.renderDatabaseId, encryptedDatabaseUrl: encryptDatabaseUrl(url) },
+      data: { databaseStatus: 'ACTIVE', databaseResourceId: null, encryptedDatabaseUrl: encryptDatabaseUrl(url) },
     })
     const previousClient = tenantClients.get(tenant.id)
     tenantClients.delete(tenant.id)
     if (previousClient) void previousClient.client.$disconnect().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database disconnect failed'))
     return { tenant: publicTenant(updated) }
   } catch (error) {
-    await prisma.tenant.update({ where: { id: tenant.id }, data: { databaseStatus: 'FAILED' } })
+    await prisma.tenant.update({ where: { id: tenant.id }, data: { databaseStatus: 'FAILED', databaseResourceId: null } })
     app.log.error({ tenantId: tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database linking failed')
     return reply.code(502).send({ error: 'Database linking failed. Check the Render resource and server logs, then retry.' })
   }

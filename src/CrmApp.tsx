@@ -48,7 +48,6 @@ export default function CrmApp() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [databaseIds, setDatabaseIds] = useState<Record<string, string>>({})
   const [expanded, setExpanded] = useState<string>()
 
   async function loadTenants(currentToken = token) {
@@ -106,7 +105,7 @@ export default function CrmApp() {
         notes: String(data.get('notes') ?? '') || undefined,
       }) })
       form.reset()
-      setNotice('Cliente cadastrado. Crie o PostgreSQL no Render e vincule o ID abaixo.')
+      setNotice('Cliente cadastrado. Crie o PostgreSQL no Render e vincule a URL interna abaixo.')
       await loadTenants()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível cadastrar o cliente.')
@@ -118,12 +117,12 @@ export default function CrmApp() {
   async function linkDatabase(tenant: Tenant, event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
-    const renderDatabaseId = String(data.get('renderDatabaseId') ?? '').trim()
+    const databaseUrl = String(data.get('databaseUrl') ?? '').trim()
     const copyLegacyData = data.get('copyLegacyData') === 'on'
     if (copyLegacyData && !window.confirm('Importar para este cliente os dados antigos do banco compartilhado? Faça isso somente para o seu estabelecimento, não para um novo cliente.')) return
     setBusy(true); setError(''); setNotice('')
     try {
-      await request(`/api/crm/tenants/${tenant.id}/link-database`, token, { method: 'POST', body: JSON.stringify({ renderDatabaseId, copyLegacyData }) })
+      await request(`/api/crm/tenants/${tenant.id}/link-database`, token, { method: 'POST', body: JSON.stringify({ databaseUrl, copyLegacyData }) })
       setNotice('Banco vinculado e migrations aplicadas. O cliente já pode entrar no aplicativo.')
       await loadTenants()
     } catch (cause) {
@@ -243,8 +242,8 @@ export default function CrmApp() {
             </form>
             <form className="crm-database-form" onSubmit={(event) => void linkDatabase(tenant, event)}>
               <h4><Database size={16} /> Banco PostgreSQL do cliente</h4>
-              <p>Crie o PostgreSQL no Render, aguarde ficar disponível e informe aqui o ID do recurso. A API buscará as credenciais pelo Render e as guardará criptografadas.</p>
-              <label>ID do PostgreSQL no Render<input name="renderDatabaseId" value={databaseIds[tenant.id] ?? tenant.databaseResourceId ?? ''} onChange={(event) => setDatabaseIds((current) => ({ ...current, [tenant.id]: event.target.value }))} placeholder="dpg-..." readOnly={Boolean(tenant.databaseResourceId)} required /></label>
+              <p>Crie um PostgreSQL no Render na mesma região da API. Em Connect, copie a <strong>Internal Database URL</strong> e cole aqui. Ela será enviada à API por HTTPS, criptografada no cadastro e nunca exibida novamente.</p>
+              <label>URL interna do PostgreSQL<input name="databaseUrl" type="password" autoComplete="new-password" placeholder="postgresql://..." minLength={30} maxLength={2000} required /></label>
               {tenant.databaseStatus === 'FAILED' && <p>O vínculo falhou. Corrija a causa no Render e tente novamente com o mesmo ID reservado.</p>}
               {canLinkDatabase && canImportLegacy && <label className="crm-checkbox"><input type="checkbox" name="copyLegacyData" defaultChecked={tenant.legacyImportKey === 'legacy-data'} /> Importar dados antigos do banco compartilhado para meu estabelecimento (use somente na conta Brubar antiga)</label>}
               {!canImportLegacy && <p>Os dados antigos já foram reservados para {legacyOwner?.businessName}.</p>}
