@@ -4,9 +4,36 @@ import { orderSyncChanges, parseSyncCursor, serializeSyncCursor } from './sync-u
 const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
 const accessTokenKey = 'brubar-access-token'
 const tenantIdKey = 'brubar-tenant-id'
+const publicSlugKey = 'brubar-public-slug'
+const restrictedAccountKey = 'brubar-subscription-restricted'
 
 export function isSyncConfigured() { return Boolean(apiUrl) }
 export function hasTenantSession() { return Boolean(localStorage.getItem(accessTokenKey) && localStorage.getItem(tenantIdKey)) }
+export function hasRestrictedSubscription() { return localStorage.getItem(restrictedAccountKey) === 'true' }
+export async function tenantAccountRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = localStorage.getItem(accessTokenKey)
+  if (!apiUrl || !token) throw new Error('Acesse sua conta para consultar os dados da assinatura.')
+  const headers = new Headers(init?.headers)
+  headers.set('authorization', `Bearer ${token}`)
+  if (init?.body === undefined || init.body === null) headers.delete('content-type')
+  else if (!headers.has('content-type')) headers.set('content-type', 'application/json')
+  const response = await fetch(`${apiUrl}${path}`, {
+    ...init,
+    headers,
+  })
+  const data = await response.json() as T & { error?: string }
+  if (!response.ok) throw new Error(data.error ?? `Falha na API (${response.status}).`)
+  return data
+}
+export function logoutTenant() {
+  localStorage.removeItem(accessTokenKey)
+  localStorage.removeItem(tenantIdKey)
+  localStorage.removeItem(publicSlugKey)
+  localStorage.removeItem(restrictedAccountKey)
+  localStorage.removeItem('brubar-support-mode')
+  localStorage.removeItem('brubar-authenticated-user')
+  window.dispatchEvent(new Event('brubar-tenant-session'))
+}
 
 export async function authenticateTenant(email: string, password: string) {
   if (!apiUrl) throw new Error('A API online não está configurada.')
@@ -15,12 +42,15 @@ export async function authenticateTenant(email: string, password: string) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ email, password }),
   })
-  const data = await response.json() as { error?: string; token?: string; tenantId?: string; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
-  if (!response.ok || !data.token || !data.tenantId || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
+  const data = await response.json() as { error?: string; token?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  if (!response.ok || !data.token || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
   localStorage.setItem(accessTokenKey, data.token)
   localStorage.setItem(tenantIdKey, data.tenantId)
-  return { user: data.user, databaseSwitched }
+  localStorage.setItem(publicSlugKey, data.publicSlug)
+  localStorage.setItem(restrictedAccountKey, String(!data.subscriptionActive))
+  window.dispatchEvent(new Event('brubar-tenant-session'))
+  return { user: data.user, databaseSwitched, publicSlug: data.publicSlug, subscriptionActive: data.subscriptionActive }
 }
 
 async function pushPending() {
@@ -84,10 +114,19 @@ async function synchronizeOnce() {
 }
 
 let syncInFlight: Promise<void> | undefined
+let syncRequestedAgain = false
 
 export function synchronize() {
-  if (syncInFlight) return syncInFlight
-  const current = synchronizeOnce().finally(() => {
+  if (syncInFlight) {
+    syncRequestedAgain = true
+    return syncInFlight
+  }
+  const current = (async () => {
+    do {
+      syncRequestedAgain = false
+      await synchronizeOnce()
+    } while (syncRequestedAgain)
+  })().finally(() => {
     if (syncInFlight === current) syncInFlight = undefined
   })
   syncInFlight = current

@@ -19,7 +19,7 @@ services:
       - key: TENANT_DB_ENCRYPTION_KEY
         sync: false
       - key: CRM_ADMIN_EMAIL
-        sync: false
+        value: browndarklive@gmail.com
       - key: CRM_ADMIN_PASSWORD
         sync: false
       - key: NODE_ENV

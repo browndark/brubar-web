@@ -1,0 +1,32 @@
+.crm-communications-grid{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);align-items:start;gap:16px}
+.crm-announcement-form{display:grid;gap:12px}
+.crm-announcement-form label,.crm-billing-alert label{display:grid;gap:7px;color:#566369;font-size:11px;font-weight:700}
+.crm-announcement-form input,.crm-announcement-form select,.crm-announcement-form textarea,.crm-billing-alert textarea{width:100%;padding:10px 11px;border:1px solid #dfe4e2;border-radius:8px;outline:0;background:#fff;color:#161a1d;font:12px 'DM Sans',sans-serif}
+.crm-announcement-form textarea,.crm-billing-alert textarea{resize:vertical}
+.crm-announcement-form input:focus,.crm-announcement-form select:focus,.crm-announcement-form textarea:focus,.crm-billing-alert textarea:focus{border-color:#ff6b00;box-shadow:0 0 0 3px #ff6b0016}
+.crm-announcement-form .confirm-button{min-height:40px;padding:10px}
+.crm-upgrade-request{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:14px 0;border-top:1px solid #edf0ef}
+.crm-upgrade-request>div:first-child{display:grid;gap:5px;min-width:0}
+.crm-upgrade-request>div:first-child strong{font:800 13px Manrope,sans-serif}
+.crm-upgrade-request span,.crm-upgrade-request small{color:#7b858d;font-size:10px;line-height:1.45}
+.crm-upgrade-request>div:last-child{display:flex;flex:none;gap:7px}
+.crm-upgrade-request .confirm-button,.crm-upgrade-request .secondary-action{min-height:34px;margin:0;padding:7px 10px;font-size:10px}
+.crm-billing-alert{display:grid;grid-column:1/-1;align-content:start;gap:10px;padding:14px;border:1px solid #f1dfb5;border-radius:9px;background:#fffaf0}
+.crm-billing-alert h4{margin:0;font:700 13px Manrope,sans-serif}
+.crm-billing-alert>p{margin:0;color:#7b858d;font-size:10px;line-height:1.5}
+.crm-billing-alert form{display:grid;grid-template-columns:1fr auto;align-items:end;gap:10px}
+.crm-billing-alert .secondary-action{min-height:37px;padding:8px 11px;border:1px solid #e8ba63;border-radius:7px;background:#fff2d6;color:#815309;font-size:10px;font-weight:700}
+.crm-billing-alert-preview{display:grid;gap:7px;padding:11px;border:1px solid #f1dfb5;border-radius:8px;background:#fff;color:#61410d}
+.crm-billing-alert-preview strong{font-size:10px}
+.crm-billing-alert-preview span{font-size:11px;line-height:1.5;white-space:pre-wrap}
+.crm-billing-alert-preview .secondary-action{justify-self:start}
+.crm-theme-dark .crm-announcement-form label,.crm-theme-dark .crm-billing-alert label{color:#b4bfbe}
+.crm-theme-dark .crm-announcement-form input,.crm-theme-dark .crm-announcement-form select,.crm-theme-dark .crm-announcement-form textarea,.crm-theme-dark .crm-billing-alert textarea{border-color:#445054;background:#111719;color:#eef3f2}
+.crm-theme-dark .crm-upgrade-request{border-color:#344044}
+.crm-theme-dark .crm-upgrade-request span,.crm-theme-dark .crm-upgrade-request small{color:#aab6b5}
+.crm-theme-dark .crm-billing-alert{border-color:#735b35;background:#2c2519}
+.crm-theme-dark .crm-billing-alert>p{color:#bdad90}
+.crm-theme-dark .crm-billing-alert-preview{border-color:#735b35;background:#1a2225;color:#f0d7a8}
+.crm-theme-dark .crm-billing-alert .secondary-action,.crm-theme-dark .crm-billing-alert-preview .secondary-action{border-color:#846936;background:#3a301e;color:#ffe0a2}
+@media(max-width:850px){.crm-communications-grid{grid-template-columns:1fr}}
+@media(max-width:620px){.crm-upgrade-request{align-items:flex-start;flex-direction:column}.crm-upgrade-request>div:last-child{width:100%}.crm-upgrade-request .confirm-button,.crm-upgrade-request .secondary-action{flex:1}.crm-billing-alert form{grid-template-columns:1fr}.crm-billing-alert .secondary-action{width:100%}}

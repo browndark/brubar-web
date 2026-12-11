@@ -100,6 +100,7 @@ model Order {
   totalCents           Int?
   closedAt             DateTime?
   paymentMethod        String?
+  kanbanHiddenAt       DateTime?
   updatedAt            DateTime      @updatedAt
   establishment        Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
 
@@ -142,7 +143,12 @@ model Tenant {
   contactName           String
   email                 String          @unique
   phone                 String
+  publicSlug            String          @unique
   passwordHash          String
+  authVersion           Int             @default(0)
+  passwordSetupTokenHash String?        @unique
+  passwordSetupExpiresAt DateTime?
+  archivedAt            DateTime?
   planName              String
   monthlyAmountCents    Int
   subscriptionStatus    String          @default("TRIAL")
@@ -156,6 +162,11 @@ model Tenant {
   createdAt             DateTime        @default(now())
   updatedAt             DateTime        @updatedAt
   payments              TenantPayment[]
+  supportTickets        SupportTicket[]
+  notifications         CrmNotification[]
+  planChangeRequests    PlanChangeRequest[]
+  billingAlertMessage   String?
+  billingAlertCreatedAt DateTime?
 
   @@index([subscriptionStatus, nextDueAt])
   @@index([databaseStatus])
@@ -175,4 +186,91 @@ model TenantPayment {
   tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, paidAt])
+}
+
+model CrmNotification {
+  id         String   @id @default(uuid())
+  tenantId   String
+  title      String
+  message    String
+  senderEmail String
+  createdAt  DateTime @default(now())
+  readAt     DateTime?
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, readAt])
+}
+
+model PlanChangeRequest {
+  id                         String    @id @default(uuid())
+  tenantId                   String
+  requestedPlanName          String
+  requestedMonthlyAmountCents Int
+  status                     String    @default("PENDING")
+  requestedAt                DateTime  @default(now())
+  resolvedAt                 DateTime?
+  resolvedBy                 String?
+  tenant                     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([status, requestedAt])
+  @@index([tenantId, status])
+}
+
+model CrmAuditLog {
+  id         String   @id @default(uuid())
+  tenantId   String?
+  actorEmail String
+  action     String
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+}
+
+model CrmProfile {
+  id                  String    @id @default(uuid())
+  name                String
+  email               String    @unique
+  passwordHash        String
+  authVersion         Int       @default(0)
+  role                String    @default("OPERATIONS")
+  active              Boolean   @default(true)
+  setupTokenHash      String?   @unique
+  setupTokenExpiresAt DateTime?
+  createdAt           DateTime  @default(now())
+}
+
+model SupportTicket {
+  id                           String                 @id @default(uuid())
+  tenantId                     String
+  subject                      String
+  category                     String
+  status                       String                 @default("OPEN")
+  privacyNoticeAcknowledgedAt  DateTime               @default(now())
+  supportApprovedAt            DateTime?
+  supportAccessUsedAt          DateTime?
+  activeSupportTokenId         String?
+  supportSessionExpiresAt      DateTime?
+  createdAt                    DateTime               @default(now())
+  updatedAt                    DateTime               @updatedAt
+  resolvedAt                   DateTime?
+  tenant                       Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  messages                     SupportTicketMessage[]
+
+  @@index([tenantId, status, updatedAt])
+  @@index([status, updatedAt])
+}
+
+model SupportTicketMessage {
+  id          String        @id @default(uuid())
+  ticketId    String
+  authorType  String
+  authorName  String
+  authorEmail String
+  body        String        @db.VarChar(4000)
+  createdAt   DateTime      @default(now())
+  ticket      SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
 }

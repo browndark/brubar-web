@@ -1,0 +1,33 @@
+.support-session-page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: #f7f8f7;
+  color: #161a1d;
+  font-family: 'DM Sans', sans-serif;
+}
+
+.support-session-page section {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  width: min(440px, 100%);
+  padding: 30px;
+  border: 1px solid #e7e9e8;
+  border-radius: 14px;
+  background: #fff;
+  text-align: center;
+}
+
+.support-session-page h1 {
+  margin: 0;
+  font: 800 21px Manrope, sans-serif;
+}
+
+.support-session-page p {
+  margin: 0;
+  color: #7b858d;
+  font-size: 12px;
+  line-height: 1.5;
+}

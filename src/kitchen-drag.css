@@ -1,0 +1,34 @@
+.kitchen-column {
+  transition: background-color 140ms ease, outline-color 140ms ease;
+}
+
+.kitchen-column.kitchen-column-drop-target {
+  outline: 2px dashed var(--orange);
+  outline-offset: -4px;
+  background: #fff0e2;
+}
+
+.kitchen-card[draggable='true'] {
+  cursor: grab;
+  user-select: none;
+}
+
+.kitchen-card[draggable='true']:active {
+  cursor: grabbing;
+}
+
+.archive-order {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #f7f8f7;
+  color: #566369;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.archive-order:hover {
+  border-color: var(--orange);
+  color: var(--orange);
+}

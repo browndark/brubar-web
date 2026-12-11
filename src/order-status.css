@@ -1,0 +1,22 @@
+.kitchen-board {
+  grid-template-columns: repeat(5, minmax(190px, 1fr));
+  overflow-x: auto;
+  padding-bottom: 8px;
+}
+
+.cancel-status {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #fecaca;
+  border-radius: 7px;
+  background: #fff;
+  color: #b91c1c;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+@media (max-width: 700px) {
+  .kitchen-board {
+    grid-template-columns: repeat(5, minmax(220px, 1fr));
+  }
+}

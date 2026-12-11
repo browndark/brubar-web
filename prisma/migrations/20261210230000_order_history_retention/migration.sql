@@ -1,0 +1,2 @@
+ALTER TABLE "Order"
+ADD COLUMN "kanbanHiddenAt" TIMESTAMP(3);

@@ -1,0 +1,84 @@
+.tenant-qr-page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: #f7f8f7;
+  color: #161a1d;
+  font-family: 'DM Sans', sans-serif;
+}
+
+.tenant-qr-card {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  width: min(520px, 100%);
+  padding: 30px;
+  border: 1px solid #e7e9e8;
+  border-radius: 16px;
+  background: #fff;
+  text-align: center;
+}
+
+.tenant-qr-card h1 {
+  margin: 0;
+  font: 800 24px Manrope, sans-serif;
+}
+
+.tenant-qr-card p {
+  margin: 0;
+  color: #7b858d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tenant-qr-card svg {
+  margin: 6px 0;
+}
+
+.tenant-qr-card>a {
+  overflow-wrap: anywhere;
+  color: #e85e00;
+  font-size: 11px;
+}
+
+.tenant-qr-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.tenant-qr-actions button,
+.tenant-qr-actions a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid #ffd2b3;
+  border-radius: 8px;
+  background: #fff7ed;
+  color: #e85e00;
+  font-size: 11px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+@media print {
+  .tenant-qr-page {
+    background: #fff;
+  }
+
+  .tenant-qr-card {
+    border: 0;
+    box-shadow: none;
+  }
+
+  .tenant-qr-card p,
+  .tenant-qr-card .eyebrow,
+  .tenant-qr-actions {
+    display: none;
+  }
+}

@@ -1,0 +1,68 @@
+.qr-shortcut {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 4;
+  padding: 11px 15px;
+  border: 1px solid #ffd2b3;
+  border-radius: 9px;
+  background: #fff7ed;
+  color: #e85e00;
+  box-shadow: 0 5px 16px #161a1d18;
+  font: 700 11px 'DM Sans', sans-serif;
+  text-decoration: none;
+}
+
+.support-mode-banner {
+  position: fixed;
+  top: 0;
+  left: 232px;
+  right: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 16px;
+  background: #7c2d12;
+  color: #fff;
+  font: 11px 'DM Sans', sans-serif;
+}
+
+.support-mode-banner span {
+  flex: 1;
+  opacity: .8;
+}
+
+.support-mode-banner button {
+  padding: 6px 9px;
+  border: 1px solid #ffffff80;
+  border-radius: 6px;
+  background: transparent;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+@media (max-width: 900px) {
+  .support-mode-banner {
+    left: 70px;
+  }
+}
+
+@media (max-width: 600px) {
+  .support-mode-banner {
+    left: 0;
+    padding: 8px;
+    font-size: 9px;
+  }
+
+  .support-mode-banner span {
+    display: none;
+  }
+}
+
+@media print {
+  .qr-shortcut {
+    display: none;
+  }
+}

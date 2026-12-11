@@ -1,19 +1,44 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { Bell, Check, ChevronLeft, Coffee, CreditCard, LayoutGrid, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, WifiOff, X } from 'lucide-react'
+import { Bell, Check, ChevronLeft, Coffee, CreditCard, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, Volume2, WifiOff, X } from 'lucide-react'
 import { calculateCheckout, formatCurrency } from './domain/finance'
-import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type Review, type TableStatus, type VenueTable } from './db'
-import { authenticateTenant, hasTenantSession, isSyncConfigured, synchronize } from './sync'
+import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display'
+import { buildDailyHistorySummary, historyDate, isOrderHistoryExpired, isSaleHistoryOrder, localDateKey, ORDER_HISTORY_RETENTION_DAYS } from './domain/order-history'
+import { isUpgradePlan, SUBSCRIPTION_PLANS } from './domain/subscription-plans'
+import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
+import { authenticateTenant, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest } from './sync'
+import SupportTickets from './SupportTickets'
 import './App.css'
+import './kitchen-drag.css'
 import './settings.css'
+import './order-status.css'
+import './brand-splash.css'
+import './history.css'
+import './customer-account.css'
 
-type View = 'tables' | 'orders' | 'menu' | 'kitchen' | 'settings'
+type View = 'tables' | 'orders' | 'menu' | 'kitchen' | 'history' | 'support' | 'profile' | 'settings'
+type AccountProfile = {
+  tenant: {
+    businessName: string
+    planName: string
+    monthlyAmountCents: number
+    subscriptionStatus: string
+    trialEndsAt: string | null
+    nextDueAt: string | null
+    billingAlertMessage: string | null
+    billingAlertCreatedAt: string | null
+  }
+  pendingPlanChangeRequest: { id: string; requestedPlanName: string; requestedAt: string } | null
+}
+type AppNotification = { id: string; title: string; message: string; senderEmail: string; createdAt: string; readAt: string | null }
 const statusLabel: Record<TableStatus, string> = { FREE: 'Livre', OCCUPIED: 'Ocupada', WAITING_PAYMENT: 'Conta solicitada', CLOSED: 'Fechada' }
-const productionLabel: Record<ProductionStatus, string> = { RECEIVED: 'Recebido', PREPARING: 'Preparando', READY: 'Pronto' }
+const productionLabel: Record<ProductionStatus, string> = { RECEIVED: 'Recebido', PREPARING: 'Preparando', READY: 'Pronto', COMPLETED: 'Finalizado', CANCELED: 'Cancelado' }
 const makeId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
 const toOrderLines = (items: Order['items']) => items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents }))
 const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', '.')) * 100)
 const authUserKey = 'brubar-authenticated-user'
+const startupAudioMutedKey = 'brubar-startup-audio-muted'
+const dayInMilliseconds = 24 * 60 * 60 * 1000
 
 function storedUser(): AdminUser | undefined {
   try {
@@ -24,8 +49,25 @@ function storedUser(): AdminUser | undefined {
     return undefined
   }
 }
-
 async function hashPassword(password: string) { const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password)); return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('') }
+
+async function purgeExpiredLocalHistory(now = Date.now()) {
+  const expiredOrders = (await db.orders.toArray()).filter((order) => isOrderHistoryExpired(order, now))
+  if (!expiredOrders.length) return 0
+  const expiredOrderIds = expiredOrders.map((order) => order.id)
+  const expiredPayments = await db.payments.where('orderId').anyOf(expiredOrderIds).toArray()
+  const createdAt = new Date(now).toISOString()
+  const changes: SyncQueueItem[] = [
+    ...expiredOrders.map((order) => ({ id: crypto.randomUUID(), entityType: 'Order', entityId: order.id, operation: 'DELETE' as const, payload: JSON.stringify({ id: order.id }), attempts: 0, createdAt })),
+    ...expiredPayments.map((payment) => ({ id: crypto.randomUUID(), entityType: 'Payment', entityId: payment.id, operation: 'DELETE' as const, payload: JSON.stringify({ id: payment.id }), attempts: 0, createdAt })),
+  ]
+  await db.transaction('rw', db.orders, db.payments, db.syncQueue, async () => {
+    await db.orders.bulkDelete(expiredOrderIds)
+    await db.payments.bulkDelete(expiredPayments.map((payment) => payment.id))
+    await db.syncQueue.bulkAdd(changes)
+  })
+  return expiredOrders.length
+}
 
 function App() {
   const establishment = useLiveQuery(() => db.settings.get('establishment'), [])
@@ -34,7 +76,8 @@ function App() {
   const products = [...(useLiveQuery(() => db.products.toArray(), []) ?? [])].sort((left, right) => left.name.localeCompare(right.name))
   const orders = useLiveQuery(() => db.orders.orderBy('openedAt').reverse().toArray(), []) ?? []
   const payments = useLiveQuery(() => db.payments.orderBy('createdAt').reverse().toArray(), []) ?? []
-  const [view, setView] = useState<View>('tables')
+  const [view, setView] = useState<View>(() => hasRestrictedSubscription() ? 'profile' : 'tables')
+  const [clock, setClock] = useState(0)
   const [selectedTableId, setSelectedTableId] = useState<string>()
   const [checkoutOpen, setCheckoutOpen] = useState(false)
   const [tableFormOpen, setTableFormOpen] = useState(false)
@@ -46,22 +89,139 @@ function App() {
   const [authenticatedUser, setAuthenticatedUser] = useState<AdminUser | undefined>(storedUser)
   const [syncState, setSyncState] = useState<'offline' | 'syncing' | 'synced'>('offline')
   const [hasSyncSession, setHasSyncSession] = useState(hasTenantSession)
-  const activeOrders = orders.filter((order) => order.status !== 'PAID')
-  const paidOrders = orders.filter((order) => order.status === 'PAID')
-  const activeOrder = activeOrders.find((order) => order.tableId === selectedTableId)
+  const [subscriptionRestricted, setSubscriptionRestricted] = useState(hasRestrictedSubscription)
+  const [startupAudioMuted, setStartupAudioMuted] = useState(() => localStorage.getItem(startupAudioMutedKey) === 'true')
+  const [accountProfile, setAccountProfile] = useState<AccountProfile>()
+  const [notifications, setNotifications] = useState<AppNotification[]>([])
+  const [notificationPanelOpen, setNotificationPanelOpen] = useState(false)
+  const [notificationError, setNotificationError] = useState('')
+  const [profileBusy, setProfileBusy] = useState(false)
+  const supportMode = localStorage.getItem('brubar-support-mode') === 'true'
+  const activeOrders = orders.filter((order) => isKitchenVisible(order, clock))
+  const checkoutOrders = orders.filter(isOrderOpenForCheckout)
+  const activeOrder = checkoutOrders.find((order) => order.tableId === selectedTableId)
   const totals = activeOrder ? calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }) : undefined
 
-  useEffect(() => { void db.products.bulkDelete(['product-burger', 'product-bacon', 'product-fries', 'product-soda', 'product-juice', 'product-brownie']) }, [])
   useEffect(() => { if (authenticatedUser) void db.users.put(authenticatedUser) }, [authenticatedUser])
+  useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15000); return () => window.clearInterval(timer) }, [])
   useEffect(() => {
-    if (!isSyncConfigured() || !hasSyncSession) return
+    if (!isSyncConfigured() || !hasSyncSession || subscriptionRestricted) return
     const runSync = async () => { if (!navigator.onLine) { setSyncState('offline'); return }; setSyncState('syncing'); try { await synchronize(); setSyncState('synced') } catch { setSyncState('offline') } }
     void runSync(); window.addEventListener('online', runSync); const timer = window.setInterval(runSync, 15000)
     return () => { window.removeEventListener('online', runSync); window.clearInterval(timer) }
-  }, [hasSyncSession])
+  }, [hasSyncSession, subscriptionRestricted])
+  useEffect(() => {
+    const currentUserId = authenticatedUser?.id
+    if (!currentUserId) return
+    let active = true
+    const runRetention = async () => {
+      const removed = await purgeExpiredLocalHistory()
+      if (!removed || !hasSyncSession || subscriptionRestricted || !navigator.onLine) return
+      setSyncState('syncing')
+      try {
+        await synchronize()
+        if (active) setSyncState('synced')
+      } catch {
+        if (active) {
+          setSyncState('offline')
+          setNotice('A limpeza do histórico aguarda a conexão.')
+        }
+      }
+    }
+    const reportFailure = (cause: unknown) => {
+      if (active) setNotice(cause instanceof Error ? `Falha ao limpar o histórico: ${cause.message}` : 'Falha ao limpar o histórico.')
+    }
+    void runRetention().catch(reportFailure)
+    const timer = window.setInterval(() => { void runRetention().catch(reportFailure) }, dayInMilliseconds)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [authenticatedUser?.id, hasSyncSession, subscriptionRestricted])
+  async function fetchAccountData() {
+    const [profile, notificationData] = await Promise.all([
+      tenantAccountRequest<AccountProfile>('/api/auth/profile'),
+      tenantAccountRequest<{ notifications: AppNotification[] }>('/api/auth/notifications'),
+    ])
+    return { profile, notifications: notificationData.notifications }
+  }
+  function applyAccountData(profile: AccountProfile, nextNotifications: AppNotification[]) {
+    setAccountProfile(profile)
+    setNotifications(nextNotifications)
+    const subscriptionActive = profile.tenant.subscriptionStatus === 'ACTIVE'
+      ? !profile.tenant.nextDueAt || new Date(profile.tenant.nextDueAt).getTime() > Date.now()
+      : profile.tenant.subscriptionStatus === 'TRIAL' && Boolean(profile.tenant.trialEndsAt && new Date(profile.tenant.trialEndsAt).getTime() > Date.now())
+    if (!subscriptionActive && !hasRestrictedSubscription()) {
+      localStorage.setItem('brubar-subscription-restricted', 'true')
+      setSubscriptionRestricted(true)
+      setHasSyncSession(false)
+      setView('profile')
+    } else if (subscriptionActive && hasRestrictedSubscription()) {
+      localStorage.setItem('brubar-subscription-restricted', 'false')
+      setSubscriptionRestricted(false)
+      setHasSyncSession(true)
+    }
+  }
+  async function refreshAccountData() {
+    const data = await fetchAccountData()
+    applyAccountData(data.profile, data.notifications)
+  }
+  const accountUserId = authenticatedUser?.id
+  useEffect(() => {
+    if (!accountUserId || !hasTenantSession() || !isSyncConfigured() || supportMode) return
+    let active = true
+    const refresh = async () => {
+      try {
+        const data = await fetchAccountData()
+        if (!active) return
+        applyAccountData(data.profile, data.notifications)
+        setNotificationError('')
+      } catch (cause) {
+        if (active) setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível carregar as notificações.')
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 30000)
+    window.addEventListener('focus', refresh)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [accountUserId, hasSyncSession, subscriptionRestricted, supportMode])
+  async function requestPlanUpgrade(planName: string) {
+    setProfileBusy(true)
+    setNotificationError('')
+    try {
+      await tenantAccountRequest('/api/auth/subscription/upgrade-request', { method: 'POST', body: JSON.stringify({ planName }) })
+      await refreshAccountData()
+      showNotice(`Solicitação para o plano ${planName} enviada ao Brubar.`)
+    } catch (cause) {
+      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível solicitar o upgrade.')
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+  async function markNotificationRead(notification: AppNotification) {
+    if (notification.readAt) return
+    setNotificationError('')
+    try {
+      await tenantAccountRequest(`/api/auth/notifications/${notification.id}/read`, { method: 'PATCH' })
+      setNotifications((current) => current.map((item) => item.id === notification.id ? { ...item, readAt: new Date().toISOString() } : item))
+    } catch (cause) {
+      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível atualizar a notificação.')
+    }
+  }
+  async function markAllNotificationsRead() {
+    setNotificationError('')
+    try {
+      await tenantAccountRequest('/api/auth/notifications/read-all', { method: 'POST' })
+      const readAt = new Date().toISOString()
+      setNotifications((current) => current.map((item) => item.readAt ? item : { ...item, readAt }))
+    } catch (cause) {
+      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível marcar as notificações como lidas.')
+    }
+  }
   function showNotice(message: string) { setNotice(message); window.setTimeout(() => setNotice(''), 2500) }
 
-  async function finishSetup(event: FormEvent<HTMLFormElement>) {
+  async function finishSetup(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); const data = new FormData(event.currentTarget); const name = String(data.get('name') ?? '').trim(); const phone = String(data.get('phone') ?? '').trim(); const adminName = String(data.get('adminName') ?? '').trim(); const email = String(data.get('email') ?? '').trim(); const password = String(data.get('password') ?? '')
     if (!name || !phone || !adminName || !email || password.length < 6) return
     const record: Establishment = { id: 'establishment', name, phone, address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate') ?? 10) / 100, currency: 'BRL', appearance: { theme: 'light', contrast: 'standard', brightness: 100 }, createdAt: new Date().toISOString() }
@@ -73,18 +233,18 @@ function App() {
   }
 
   async function openTable(table: VenueTable) {
-    const existing = activeOrders.find((item) => item.tableId === table.id)
+    const existing = checkoutOrders.find((item) => item.tableId === table.id)
     if (!existing) { const order: Order = { id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' }; await db.orders.add(order); await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }); await enqueueSync('Order', order.id, 'CREATE', order); await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }) }
     setSelectedTableId(table.id); setCheckoutOpen(false)
   }
 
-  async function addTable(event: FormEvent<HTMLFormElement>) {
+  async function addTable(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); const form = event.currentTarget; const data = new FormData(form); const name = String(data.get('name') ?? '').trim(); if (!name) return
     const table: VenueTable = { id: makeId('table'), name, sector: String(data.get('sector') ?? '').trim() || 'Salão', status: 'FREE', totalCents: 0 }
     await db.venueTables.add(table); await enqueueSync('VenueTable', table.id, 'CREATE', table); form.reset(); setTableFormOpen(false); showNotice(`${name} cadastrada com sucesso`)
   }
 
-  async function saveProduct(event: FormEvent<HTMLFormElement>) {
+  async function saveProduct(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); const form = event.currentTarget; const data = new FormData(form); const name = String(data.get('name') ?? '').trim(); const priceCents = parsePriceCents(String(data.get('price') ?? '')); if (!name || !priceCents) return
     const now = new Date().toISOString(); const product: Product = { id: editingProduct?.id ?? makeId('product'), section: String(data.get('section')) as Product['section'], category: String(data.get('category') ?? '').trim() || 'Geral', name, description: String(data.get('description') ?? '').trim(), priceCents, favorite: false, active: true, createdAt: editingProduct?.createdAt ?? now, updatedAt: now }
     await db.products.put(product); await enqueueSync('Product', product.id, editingProduct ? 'UPDATE' : 'CREATE', product); form.reset(); setEditingProduct(undefined); setProductFormOpen(false); showNotice(`${name} salvo no cardápio`)
@@ -93,7 +253,39 @@ function App() {
   async function toggleProduct(product: Product) { const updated = { ...product, active: !product.active, updatedAt: new Date().toISOString() }; await db.products.put(updated); await enqueueSync('Product', product.id, 'UPDATE', updated); showNotice(updated.active ? 'Produto ativado' : 'Produto desativado') }
   async function addProduct(product: Product) { if (!activeOrder) return; const found = activeOrder.items.find((item) => item.id === product.id); const items = found ? activeOrder.items.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item) : [...activeOrder.items, { ...product, quantity: 1 }]; await db.orders.update(activeOrder.id, { items }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', { ...activeOrder, items }); showNotice(`${product.name} adicionado`) }
   async function changeQuantity(productId: string, delta: number) { if (!activeOrder) return; const items = activeOrder.items.map((item) => item.id === productId ? { ...item, quantity: item.quantity + delta } : item).filter((item) => item.quantity > 0); await db.orders.update(activeOrder.id, { items }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', { ...activeOrder, items }) }
-  async function updateProduction(order: Order, productionStatus: ProductionStatus) { const updated = { ...order, productionStatus }; await db.orders.put(updated); await enqueueSync('Order', order.id, 'UPDATE', updated) }
+  async function updateProduction(order: Order, productionStatus: ProductionStatus) {
+    const closedAt = ['COMPLETED', 'CANCELED'].includes(productionStatus) ? new Date().toISOString() : order.closedAt
+    const updated = { ...order, productionStatus, status: productionStatus === 'CANCELED' ? 'CANCELED' as const : order.status, closedAt }
+    await db.orders.put(updated)
+    await enqueueSync('Order', order.id, 'UPDATE', updated)
+    if (!hasSyncSession || !navigator.onLine) {
+      if (hasSyncSession) setSyncState('offline')
+      return
+    }
+    setSyncState('syncing')
+    try {
+      await synchronize()
+      setSyncState('synced')
+    } catch {
+      setSyncState('offline')
+    }
+  }
+  async function archiveKitchenOrder(order: Order) {
+    const updated = { ...order, kanbanHiddenAt: new Date().toISOString() }
+    await db.orders.put(updated)
+    await enqueueSync('Order', order.id, 'UPDATE', updated)
+    if (!hasSyncSession || !navigator.onLine) {
+      if (hasSyncSession) setSyncState('offline')
+      return
+    }
+    setSyncState('syncing')
+    try {
+      await synchronize()
+      setSyncState('synced')
+    } catch {
+      setSyncState('offline')
+    }
+  }
   async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number }) { if (!activeOrder) return; const amountCents = totals?.totalCents ?? 0; const payment: Payment = { id: makeId('payment'), orderId: activeOrder.id, method: paymentInput.method, amountCents, receivedCents: paymentInput.receivedCents, changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents, createdAt: new Date().toISOString() }; const paidOrder = { ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, paymentMethod: payment.method }; const table = tables.find((item) => item.id === activeOrder.tableId); await db.transaction('rw', db.orders, db.payments, db.venueTables, async () => { await db.payments.add(payment); await db.orders.put(paidOrder); await db.venueTables.update(activeOrder.tableId, { status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined }) }); await enqueueSync('Payment', payment.id, 'CREATE', payment); await enqueueSync('Order', activeOrder.id, 'UPDATE', paidOrder); if (table) await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined }); setSelectedTableId(undefined); setCheckoutOpen(false); setReviewOrder(paidOrder); }
   async function saveReview(rating: number, comment: string) { if (!reviewOrder) return; const review: Review = { id: makeId('review'), orderId: reviewOrder.id, attendantName: reviewOrder.attendantName, rating, comment: comment.trim() || undefined, createdAt: new Date().toISOString() }; await db.reviews.add(review); await enqueueSync('Review', review.id, 'CREATE', review); setReviewOrder(undefined); showNotice('Avaliação registrada. Obrigado!') }
   async function login(email: string, password: string) {
@@ -101,12 +293,22 @@ function App() {
       try {
         const result = await authenticateTenant(email, password)
         const user: AdminUser = { ...result.user, passwordHash: await hashPassword(password) }
+        setAccountProfile(undefined)
+        setNotifications([])
+        setNotificationError('')
         localStorage.setItem(authUserKey, JSON.stringify(user))
         if (result.databaseSwitched) {
           window.location.reload()
           return true
         }
         await db.users.put(user)
+        setSubscriptionRestricted(!result.subscriptionActive)
+        if (!result.subscriptionActive) {
+          setAuthenticatedUser(user)
+          setView('profile')
+          setSyncState('offline')
+          return true
+        }
         await synchronize()
         setHasSyncSession(true)
         setAuthenticatedUser(user)
@@ -121,39 +323,448 @@ function App() {
     setAuthenticatedUser(user)
     return true
   }
-  async function saveSettings(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (!establishment) return; const data = new FormData(event.currentTarget); const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Number(data.get('brightness')) }; const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate')) / 100, appearance }; await db.settings.put(updated); await enqueueSync('Establishment', updated.id, 'UPDATE', updated); showNotice('Configurações salvas') }
+  async function saveSettings(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!establishment) return
+    const data = new FormData(event.currentTarget)
+    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Number(data.get('brightness')) }
+    const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate')) / 100, appearance }
+    const muteAudio = data.get('startupAudioMuted') === 'on'
+    localStorage.setItem(startupAudioMutedKey, String(muteAudio))
+    setStartupAudioMuted(muteAudio)
+    await db.settings.put(updated)
+    await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+    showNotice('Configurações salvas')
+  }
   async function clearAppCache() { const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.update())) } showNotice('Cache do app limpo. Seus dados foram preservados.') }
   async function resetLocalData() { if (!window.confirm('Isso apagará mesas, produtos, pedidos, pagamentos e configurações deste dispositivo. Continuar?')) return; await db.delete(); localStorage.clear(); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.unregister())) } window.location.reload() }
 
+  const profileAvailable = isSyncConfigured() && hasTenantSession() && !supportMode
+  const unreadNotifications = notifications.filter((notification) => !notification.readAt).length
   if (!establishment) {
     if (!isSyncConfigured()) return <SetupScreen onSubmit={finishSetup} />
-    const remoteEstablishment: Establishment = { id: 'establishment', name: 'Brubar', phone: '', serviceChargeRate: 0.1, currency: 'BRL', createdAt: new Date().toISOString() }
-    return <LoginScreen establishment={remoteEstablishment} onLogin={login} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
+    if (subscriptionRestricted && authenticatedUser && profileAvailable) return <div className="app-shell account-only-shell"><main className="main-content"><header className="topbar"><div><p className="eyebrow">ACESSO RESTRITO</p><h1>Perfil</h1></div><button className="nav-item logout-button" onClick={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined);  }}>Sair</button></header>{accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div></section>}<SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onUpgrade={(planName) => void requestPlanUpgrade(planName)} /></main></div>
+    return <LoginScreen onLogin={login} allowWorkspaceReset={false} audioMuted={startupAudioMuted} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
   }
-  if (!authenticatedUser) return <LoginScreen establishment={establishment} onLogin={login} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
+  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} audioMuted={startupAudioMuted} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
   const activeProducts = products.filter((product) => product.active)
-  const SettingsView = (_props: { establishment: Establishment; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) => <SettingsViewBase establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />
-  return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${(establishment.appearance?.brightness ?? 100) / 100}` } as CSSProperties}><Sidebar view={view} setView={setView} establishment={establishment} activeOrders={activeOrders.length} onLogout={() => { localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false) }} /><main className="main-content"><header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</div><div className="mini-avatar">{authenticatedUser.name.slice(0, 1).toUpperCase()}</div></div></header>{view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} paidOrders={paidOrders} onNew={() => setTableFormOpen(true)} onOpen={openTable} />} {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />} {view === 'menu' && <MenuView products={products} query={query} onQuery={setQuery} onNew={() => { setEditingProduct(undefined); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} />} {view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} />} {view === 'settings' && <SettingsView establishment={establishment} onSubmit={saveSettings} />}</main>{activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />} {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />} {productFormOpen && <ProductModal product={editingProduct} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined) }} onSubmit={saveProduct} />} {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />} {reviewOrder && <ReviewModal order={reviewOrder} onSkip={() => { setReviewOrder(undefined); showNotice('Pagamento registrado. Mesa liberada.') }} onSubmit={saveReview} />} {notice && <div className="toast"><Check size={17} /> {notice}</div>}</div>
+  return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${(establishment.appearance?.brightness ?? 100) / 100}` } as CSSProperties}>
+    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode && !subscriptionRestricted} profileAvailable={profileAvailable} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
+    <main className="main-content">
+      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Perfil' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</div>
+        {profileAvailable && <div className="notification-control">
+          <button type="button" className="notification-trigger" aria-label={`Notificações${unreadNotifications ? `: ${unreadNotifications} não lidas` : ''}`} aria-expanded={notificationPanelOpen} onClick={() => setNotificationPanelOpen((open) => !open)}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</button>
+          {notificationPanelOpen && <section className="notification-panel" aria-label="Central de notificações">
+            <header><div><strong>Notificações</strong><span>{unreadNotifications} não lida(s)</span></div>{unreadNotifications > 0 && <button type="button" onClick={() => void markAllNotificationsRead()}>Marcar todas como lidas</button>}</header>
+            {notificationError && <p className="notification-error" role="alert">{notificationError}</p>}
+            {!notifications.length && !notificationError && <p className="notification-empty">Você não tem notificações.</p>}
+            <div className="notification-list">{notifications.map((notification) => <article className={!notification.readAt ? 'is-unread' : ''} key={notification.id}>
+              <div><strong>{notification.title}</strong><time>{new Date(notification.createdAt).toLocaleString('pt-BR')}</time></div>
+              <p>{notification.message}</p>
+              {!notification.readAt && <button type="button" onClick={() => void markNotificationRead(notification)}>Marcar como lida</button>}
+            </article>)}</div>
+          </section>}
+        </div>}
+        <div className="mini-avatar">{authenticatedUser.name.slice(0, 1).toUpperCase()}</div></div></header>
+      {accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div><small>Enviado em {accountProfile.tenant.billingAlertCreatedAt ? new Date(accountProfile.tenant.billingAlertCreatedAt).toLocaleString('pt-BR') : 'data não informada'} · Para dúvidas, fale com o Brubar.</small></section>}
+      {view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} orders={orders} onNew={() => setTableFormOpen(true)} onOpen={openTable} />}
+      {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
+      {view === 'menu' && <MenuView products={products} query={query} onQuery={setQuery} onNew={() => { setEditingProduct(undefined); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} />}
+      {view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
+      {view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
+      {view === 'support' && <SupportTickets token={localStorage.getItem('brubar-access-token') ?? ''} />}
+      {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onUpgrade={(planName) => void requestPlanUpgrade(planName)} />}
+      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} startupAudioMuted={startupAudioMuted} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />}
+    </main>
+    {activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />}
+    {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
+    {productFormOpen && <ProductModal product={editingProduct} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined) }} onSubmit={saveProduct} />}
+    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
+    {reviewOrder && <ReviewModal order={reviewOrder} onSkip={() => { setReviewOrder(undefined); showNotice('Pagamento registrado. Mesa liberada.') }} onSubmit={saveReview} />}
+    {notice && <div className="toast"><Check size={17} /> {notice}</div>}
+  </div>
 }
 
 const SettingsViewBase = SettingsView
 
-function Sidebar({ view, setView, establishment, activeOrders, onLogout }: { view: View; setView: (view: View) => void; establishment: Establishment; activeOrders: number; onLogout: () => void }) { const item = (target: View, label: string, icon: ReactNode, count?: number) => <button className={`nav-item ${view === target ? 'active' : ''}`} onClick={() => setView(target)}>{icon} {label}{count ? <span className="nav-count">{count}</span> : null}</button>; return <aside className="sidebar"><div className="brand"><span className="brand-mark">B</span><span>BRU<span>BAR!</span></span></div><div className="shift-status"><span className="live-dot" /> Turno aberto<strong>{establishment.name}</strong></div><nav className="main-nav">{item('tables', 'Mesas', <LayoutGrid size={19} />, activeOrders)}{item('orders', 'Pedidos', <ReceiptText size={19} />, activeOrders)}{item('menu', 'Cardápio', <ShoppingBag size={19} />)}{item('kitchen', 'Cozinha', <Bell size={19} />)}</nav><div className="sidebar-footer"><button className={`nav-item ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings2 size={19} /> Configurações</button><button className="nav-item logout-button" onClick={onLogout}><ChevronLeft size={17} /> Sair</button><div className="profile"><div className="avatar">A</div><div><strong>Administrador</strong><span>{establishment.name}</span></div></div></div></aside> }
+function Sidebar({ view, setView, establishment, user, activeOrders, supportAvailable, profileAvailable, restricted, onLogout }: { view: View; setView: (view: View) => void; establishment: Establishment; user: AdminUser; activeOrders: number; supportAvailable: boolean; profileAvailable: boolean; restricted: boolean; onLogout: () => void }) {
+  const item = (target: View, label: string, icon: ReactNode, count?: number) => <button className={`nav-item ${view === target ? 'active' : ''}`} onClick={() => setView(target)}>{icon} {label}{count ? <span className="nav-count">{count}</span> : null}</button>
+  return <aside className="sidebar">
+    <div className="brand"><span className="brand-mark">B</span><span>BRU<span>BAR!</span></span></div>
+    <div className="shift-status"><span className="live-dot" /> Turno aberto<strong>{establishment.name}</strong></div>
+    <nav className="main-nav" aria-label="Navegação principal">
+      {!restricted && <>
+        {item('tables', 'Mesas', <LayoutGrid size={19} />, activeOrders)}
+        {item('orders', 'Pedidos', <ReceiptText size={19} />, activeOrders)}
+        {item('menu', 'Cardápio', <ShoppingBag size={19} />)}
+        {item('kitchen', 'Cozinha', <Bell size={19} />)}
+        {item('history', 'Histórico', <History size={19} />)}
+        {supportAvailable && item('support', 'Suporte', <MessageCircle size={19} />)}
+      </>}
+    </nav>
+    <div className="sidebar-footer">
+      {profileAvailable && item('profile', 'Perfil', <UserRound size={19} />)}
+      {!restricted && <button className={`nav-item ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings2 size={19} /> Configurações</button>}
+      <button className="nav-item logout-button" onClick={onLogout}><ChevronLeft size={17} /> Sair</button>
+      <div className="profile"><div className="avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><strong>{user.name}</strong><span>{establishment.name}</span></div></div>
+    </div>
+  </aside>
+}
 
-function TablesView({ tables, activeOrders, paidOrders, onNew, onOpen }: { tables: VenueTable[]; activeOrders: Order[]; paidOrders: Order[]; onNew: () => void; onOpen: (table: VenueTable) => void }) { const sales = paidOrders.reduce((sum, order) => sum + (order.totalCents ?? 0), 0); return <><section className="summary-row"><div><span>Visão do salão</span><strong>{activeOrders.length} de {tables.length} mesas ocupadas</strong></div><div className="summary-numbers"><div><span>Vendas hoje</span><strong>{formatCurrency(sales)}</strong></div><div><span>Pedidos ativos</span><strong>{activeOrders.length}</strong></div><div><span>Ticket médio</span><strong>{formatCurrency(paidOrders.length ? Math.round(sales / paidOrders.length) : 0)}</strong></div></div><button className="primary-button" onClick={onNew}><Plus size={18} /> Nova mesa</button></section><div className="content-heading"><div><h2>Mapa de mesas</h2><p>{tables.length ? 'Toque em uma mesa para abrir o pedido.' : 'Cadastre sua primeira mesa para começar.'}</p></div><div className="legend"><span><i className="legend-dot free" /> Livre</span><span><i className="legend-dot occupied" /> Ocupada</span><span><i className="legend-dot waiting" /> Conta</span></div></div><section className="table-grid">{tables.map((table) => <button key={table.id} className={`table-card ${table.status.toLowerCase()}`} onClick={() => onOpen(table)}><div className="table-card-top"><span className="table-sector">{table.sector}</span><span className="table-icon"><Coffee size={18} /></span></div><strong>{table.name}</strong><div className="table-total">{table.totalCents ? formatCurrency(table.totalCents) : statusLabel[table.status]}</div>{table.status !== 'FREE' && <div className="table-meta"><span>{table.attendantName}</span><span>agora</span></div>}</button>)}<button className="table-card add-table" onClick={onNew}><Plus size={24} /><strong>Nova mesa</strong><span>Adicionar ao salão</span></button></section></> }
+function TablesView({ tables, activeOrders, orders, onNew, onOpen }: { tables: VenueTable[]; activeOrders: Order[]; orders: Order[]; onNew: () => void; onOpen: (table: VenueTable) => void }) {
+  const today = localDateKey(new Date())
+  const todayOrders = orders.filter((order) => isSaleHistoryOrder(order) && localDateKey(historyDate(order)) === today)
+  const sales = todayOrders.reduce((sum, order) => sum + (order.totalCents ?? 0), 0)
+  return <>
+    <section className="summary-row">
+      <div><span>Visão do salão</span><strong>{activeOrders.length} pedido(s) ativos ou recentes · {tables.length} mesas</strong></div>
+      <div className="summary-numbers">
+        <div><span>Faturamento bruto hoje</span><strong>{formatCurrency(sales)}</strong></div>
+        <div><span>Pedidos em andamento</span><strong>{activeOrders.filter((order) => !['COMPLETED', 'CANCELED'].includes(order.productionStatus)).length}</strong></div>
+        <div><span>Ticket médio hoje</span><strong>{formatCurrency(todayOrders.length ? Math.round(sales / todayOrders.length) : 0)}</strong></div>
+      </div>
+      <button className="primary-button" onClick={onNew}><Plus size={18} /> Nova mesa</button>
+    </section>
+    <div className="content-heading">
+      <div><h2>Mapa de mesas</h2><p>{tables.length ? 'Toque em uma mesa para abrir o pedido.' : 'Cadastre sua primeira mesa para começar.'}</p></div>
+      <div className="legend"><span><i className="legend-dot free" /> Livre</span><span><i className="legend-dot occupied" /> Ocupada</span><span><i className="legend-dot waiting" /> Conta</span></div>
+    </div>
+    <section className="table-grid">
+      {tables.map((table) => <button key={table.id} className={`table-card ${table.status.toLowerCase()}`} onClick={() => onOpen(table)}>
+        <div className="table-card-top"><span className="table-sector">{table.sector}</span><span className="table-icon"><Coffee size={18} /></span></div>
+        <strong>{table.name}</strong><div className="table-total">{table.totalCents ? formatCurrency(table.totalCents) : statusLabel[table.status]}</div>
+        {table.status !== 'FREE' && <div className="table-meta"><span>{table.attendantName}</span><span>agora</span></div>}
+      </button>)}
+      <button className="table-card add-table" onClick={onNew}><Plus size={24} /><strong>Nova mesa</strong><span>Adicionar ao salão</span></button>
+    </section>
+  </>
+}
 
-function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tables: VenueTable[]; payments: Payment[]; onOpen: (table: VenueTable) => void }) { const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }; return <section className="module-page"><div className="module-toolbar"><div><p className="eyebrow">HISTÓRICO OPERACIONAL</p><h2>Pedidos e vendas</h2><p>Confira quando vendeu, quanto recebeu e como o cliente pagou.</p></div></div>{orders.length === 0 ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido ainda" text="Abra uma mesa para o primeiro atendimento." /> : <div className="orders-list">{orders.map((order) => { const payment = payments.find((item) => item.orderId === order.id); return <article className="order-card" key={order.id}><div><strong>{tables.find((table) => table.id === order.tableId)?.name ?? 'Pedido remoto'}</strong><span>{order.items.reduce((sum, item) => sum + item.quantity, 0)} itens · {order.status === 'PAID' ? `Pago · ${methodLabel[payment?.method ?? 'OTHER']}` : 'Em aberto'}</span>{order.closedAt && <small>{new Date(order.closedAt).toLocaleString('pt-BR')}</small>}{payment?.method === 'CASH' && <small>Recebido {formatCurrency(payment.receivedCents ?? 0)} · Troco {formatCurrency(payment.changeCents ?? 0)}</small>}</div><b>{formatCurrency(order.status === 'PAID' ? order.totalCents ?? 0 : calculateCheckout({ lines: toOrderLines(order.items), discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate }).totalCents)}</b>{order.status !== 'PAID' && <button className="small-action" onClick={() => { const table = tables.find((item) => item.id === order.tableId); if (table) onOpen(table) }}>Abrir pedido</button>}</article> })}</div>}</section> }
+function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tables: VenueTable[]; payments: Payment[]; onOpen: (table: VenueTable) => void }) {
+  const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
+  return <section className="module-page">
+    <div className="module-toolbar"><div><p className="eyebrow">HISTÓRICO OPERACIONAL</p><h2>Pedidos e vendas</h2><p>Pedidos concluídos e cancelados continuam no histórico para conferência.</p></div></div>
+    {orders.length === 0
+      ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido ainda" text="Abra uma mesa ou receba um pedido pelo cardápio QR." />
+      : <div className="orders-list">{orders.map((order) => {
+        const payment = payments.find((item) => item.orderId === order.id)
+        const table = tables.find((item) => item.id === order.tableId)
+        const isQrOrder = order.tableId.startsWith('qr:')
+        const description = order.status === 'CANCELED'
+          ? 'Cancelado'
+          : order.productionStatus === 'COMPLETED'
+            ? 'Finalizado'
+            : order.status === 'PAID'
+              ? `Pago · ${methodLabel[payment?.method ?? 'OTHER']}`
+              : productionLabel[order.productionStatus]
+        const amount = order.totalCents ?? calculateCheckout({ lines: toOrderLines(order.items), discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate }).totalCents
+        return <article className="order-card" key={order.id}>
+          <div>
+            <strong>{isQrOrder ? `Pedido QR · ${order.attendantName}` : table?.name ?? 'Pedido'}</strong>
+            <span>{order.items.reduce((sum, item) => sum + item.quantity, 0)} itens · {description}</span>
+            {order.closedAt && <small>{new Date(order.closedAt).toLocaleString('pt-BR')}</small>}
+            {payment?.method === 'CASH' && <small>Recebido {formatCurrency(payment.receivedCents ?? 0)} · Troco {formatCurrency(payment.changeCents ?? 0)}</small>}
+          </div>
+          <b>{formatCurrency(amount)}</b>
+          {!isQrOrder && isOrderOpenForCheckout(order) && table && <button className="small-action" onClick={() => onOpen(table)}>{order.productionStatus === 'COMPLETED' ? 'Abrir conta' : 'Abrir pedido'}</button>}
+        </article>
+      })}</div>}
+  </section>
+}
+
+function HistoryView({ establishment, orders, tables, payments }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[] }) {
+  const [selectedDate, setSelectedDate] = useState(() => localDateKey(new Date()))
+  const [today] = useState(() => localDateKey(new Date()))
+  const [minimumDate] = useState(() => localDateKey(new Date(Date.now() - ORDER_HISTORY_RETENTION_DAYS * dayInMilliseconds)))
+  const summary = buildDailyHistorySummary(orders, selectedDate)
+  const paymentByOrder = new Map(payments.map((payment) => [payment.orderId, payment]))
+  const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
+  const dateLabel = selectedDate ? new Date(`${selectedDate}T12:00:00`).toLocaleDateString('pt-BR', { dateStyle: 'long' }) : ''
+  return <section className="module-page history-page">
+    <div className="module-toolbar history-controls">
+      <div><p className="eyebrow">CONTROLE DO ESTABELECIMENTO</p><h2>Histórico de pedidos</h2><p>Consulte vendas, cancelamentos e o movimento do dia. Os registros ficam disponíveis por {ORDER_HISTORY_RETENTION_DAYS} dias.</p></div>
+      <div className="history-actions">
+        <label>Dia do resumo<input aria-label="Dia do resumo" type="date" min={minimumDate} max={today} value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /></label>
+        <button className="primary-button" type="button" onClick={() => window.print()}><ReceiptText size={18} /> Gerar PDF do dia</button>
+      </div>
+    </div>
+    <div id="history-print-area" className="history-print-area">
+      <header className="history-report-heading">
+        <p>{establishment.name}</p>
+        <h2>Resumo diário e histórico</h2>
+        <span>{dateLabel}</span>
+      </header>
+      <div className="history-summary-grid">
+        <article><span>Faturamento bruto</span><strong>{formatCurrency(summary.totalSalesCents)}</strong></article>
+        <article><span>Pedidos vendidos/finalizados</span><strong>{summary.salesOrders.length}</strong></article>
+        <article><span>Ticket médio</span><strong>{formatCurrency(summary.averageTicketCents)}</strong></article>
+        <article><span>Cancelamentos</span><strong>{summary.canceledOrders.length}</strong></article>
+      </div>
+      {summary.orders.length === 0
+        ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste dia" text="Escolha outra data dentro dos últimos 20 dias." />
+        : <div className="history-table-wrap">
+          <table className="history-table">
+            <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th></tr></thead>
+            <tbody>{summary.orders.map((order) => {
+              const payment = paymentByOrder.get(order.id)
+              const table = tables.find((item) => item.id === order.tableId)
+              const isQrOrder = order.tableId.startsWith('qr:')
+              const canceled = order.status === 'CANCELED' || order.productionStatus === 'CANCELED'
+              const description = canceled ? 'Cancelado' : order.productionStatus === 'COMPLETED' ? 'Finalizado' : order.status === 'PAID' ? 'Pago' : productionLabel[order.productionStatus]
+              const paymentMethod = order.paymentMethod ?? payment?.method
+              const amount = order.totalCents ?? 0
+              return <tr key={order.id}>
+                <td>{new Date(historyDate(order)).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</td>
+                <td>{isQrOrder ? `QR · ${order.attendantName}` : table?.name ?? 'Pedido'}</td>
+                <td>{order.items.reduce((sum, item) => sum + item.quantity, 0)}</td>
+                <td><span className={`history-status ${canceled ? 'is-canceled' : ''}`}>{description}</span></td>
+                <td>{paymentMethod ? methodLabel[paymentMethod as PaymentMethod] ?? paymentMethod : '—'}</td>
+                <td>{formatCurrency(amount)}</td>
+              </tr>
+            })}</tbody>
+          </table>
+        </div>}
+      <p className="history-retention-note">Após 20 dias do encerramento, o pedido e os pagamentos associados são removidos automaticamente deste estabelecimento.</p>
+    </div>
+  </section>
+}
 
 function MenuView({ products, query, onQuery, onNew, onEdit, onToggle }: { products: Product[]; query: string; onQuery: (value: string) => void; onNew: () => void; onEdit: (product: Product) => void; onToggle: (product: Product) => void }) { const [section, setSection] = useState<Product['section']>('FOOD'); const shown = products.filter((product) => product.section === section && product.name.toLowerCase().includes(query.toLowerCase())); return <section className="module-page"><div className="module-toolbar"><div><p className="eyebrow">CADASTRO DO CARDÁPIO</p><h2>Produtos</h2><p>Cadastre livremente comidas, bebidas e preços do seu estabelecimento.</p></div><button className="primary-button" onClick={onNew}><PackagePlus size={18} /> Novo produto</button></div><div className="menu-controls"><div className="section-tabs"><button className={section === 'FOOD' ? 'selected' : ''} onClick={() => setSection('FOOD')}><Utensils size={16} /> Comidas</button><button className={section === 'DRINK' ? 'selected' : ''} onClick={() => setSection('DRINK')}><Coffee size={16} /> Bebidas</button></div><div className="menu-search"><Search size={16} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Buscar produto" /></div></div>{shown.length === 0 ? <EmptyState icon={<PackagePlus size={30} />} title={`Nenhuma ${section === 'FOOD' ? 'comida' : 'bebida'} cadastrada`} text="Use Novo produto para cadastrar o primeiro item." /> : <div className="product-grid">{shown.map((product) => <article className={`catalog-card ${product.active ? '' : 'inactive'}`} key={product.id}><div className="catalog-symbol">{section === 'FOOD' ? <Utensils size={21} /> : <Coffee size={21} />}</div><div className="catalog-copy"><span>{product.category}</span><strong>{product.name}</strong><small>{product.description || 'Sem descrição'}</small></div><b>{formatCurrency(product.priceCents)}</b><div className="catalog-actions"><button title="Editar produto" onClick={() => onEdit(product)}><Pencil size={15} /></button><button title={product.active ? 'Desativar produto' : 'Ativar produto'} onClick={() => onToggle(product)}>{product.active ? <X size={15} /> : <Check size={15} />}</button></div></article>)}</div>}</section> }
 
-function KitchenView({ orders, tables, onStatus }: { orders: Order[]; tables: VenueTable[]; onStatus: (order: Order, status: ProductionStatus) => void }) { const columns: ProductionStatus[] = ['RECEIVED', 'PREPARING', 'READY']; return <section className="module-page"><div className="module-toolbar"><div><p className="eyebrow">KDS · PRODUÇÃO</p><h2>Cozinha</h2><p>Atualize o andamento dos pedidos para o salão.</p></div></div><div className="kitchen-board">{columns.map((status) => <div className="kitchen-column" key={status}><div className="kitchen-column-title"><strong>{productionLabel[status]}</strong><span>{orders.filter((order) => order.productionStatus === status).length}</span></div>{orders.filter((order) => order.productionStatus === status).map((order) => <article className="kitchen-card" key={order.id}><div className="kitchen-card-head"><strong>{tables.find((table) => table.id === order.tableId)?.name ?? 'Pedido'}</strong><span>{new Date(order.openedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span></div>{order.items.length === 0 ? <p className="kitchen-empty">Sem itens lançados</p> : order.items.map((item) => <div className="kitchen-item" key={item.id}><span>{item.quantity}x {item.name}</span>{item.notes && <small>{item.notes}</small>}</div>)}{status !== 'READY' && <button className="next-status" onClick={() => onStatus(order, status === 'RECEIVED' ? 'PREPARING' : 'READY')}>{status === 'RECEIVED' ? 'Começar preparo' : 'Marcar pronto'} <Check size={15} /></button>}</article>)}</div>)}</div></section> }
+function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[]; tables: VenueTable[]; onStatus: (order: Order, status: ProductionStatus) => void; onArchive: (order: Order) => void }) {
+  const draggedOrderId = useRef<string | undefined>(undefined)
+  const [dropTargetStatus, setDropTargetStatus] = useState<ProductionStatus>()
+  const columns: ProductionStatus[] = ['RECEIVED', 'PREPARING', 'READY', 'COMPLETED', 'CANCELED']
+  return <section className="module-page">
+    <div className="module-toolbar"><div><p className="eyebrow">KDS · PRODUÇÃO</p><h2>Cozinha</h2><p>Arraste os pedidos para outra coluna para atualizar o status. Os botões também podem ser usados; pedidos concluídos ou cancelados ficam visíveis pelo tempo configurado.</p></div></div>
+    <div className="kitchen-board">{columns.map((status) => <div
+      className={`kitchen-column ${dropTargetStatus === status ? 'kitchen-column-drop-target' : ''}`}
+      key={status}
+      aria-label={`Pedidos ${productionLabel[status]}`}
+      onDragOver={(event) => {
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'move'
+        setDropTargetStatus((current) => current === status ? current : status)
+      }}
+      onDragLeave={(event) => {
+        if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+        setDropTargetStatus((current) => current === status ? undefined : current)
+      }}
+      onDrop={(event) => {
+        event.preventDefault()
+        const orderId = event.dataTransfer.getData('text/plain') || draggedOrderId.current
+        const order = orders.find((item) => item.id === orderId)
+        if (order && order.productionStatus !== status) onStatus(order, status)
+        draggedOrderId.current = undefined
+        setDropTargetStatus(undefined)
+      }}
+    >
+      <div className="kitchen-column-title"><strong>{productionLabel[status]}</strong><span>{orders.filter((order) => order.productionStatus === status).length}</span></div>
+      {orders.filter((order) => order.productionStatus === status).map((order) => {
+        const qrOrder = order.tableId.startsWith('qr:')
+        const nextStatus: ProductionStatus = status === 'RECEIVED' ? 'PREPARING' : status === 'PREPARING' ? 'READY' : 'COMPLETED'
+        const canDrag = !['COMPLETED', 'CANCELED'].includes(status)
+        return <article
+          className="kitchen-card"
+          key={order.id}
+          draggable={canDrag}
+          onDragStart={(event) => {
+            event.dataTransfer.effectAllowed = 'move'
+            event.dataTransfer.setData('text/plain', order.id)
+            draggedOrderId.current = order.id
+          }}
+          onDragEnd={() => {
+            draggedOrderId.current = undefined
+            setDropTargetStatus(undefined)
+          }}
+        >
+          <div className="kitchen-card-head"><strong>{qrOrder ? `QR · ${order.attendantName}` : tables.find((table) => table.id === order.tableId)?.name ?? 'Pedido'}</strong><span>{new Date(order.openedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span></div>
+          {order.items.length === 0 ? <p className="kitchen-empty">Sem itens lançados</p> : order.items.map((item) => <div className="kitchen-item" key={item.id}><span>{item.quantity}x {item.name}</span>{item.notes && <small>{item.notes}</small>}</div>)}
+          {!['COMPLETED', 'CANCELED'].includes(status) && <>
+            <button className="next-status" onClick={() => onStatus(order, nextStatus)}>{status === 'RECEIVED' ? 'Começar preparo' : status === 'PREPARING' ? 'Marcar pronto' : 'Finalizar pedido'} <Check size={15} /></button>
+            <button className="cancel-status" onClick={() => onStatus(order, 'CANCELED')}>Cancelar pedido</button>
+          </>}
+          {['COMPLETED', 'CANCELED'].includes(status) && <button className="archive-order" onClick={() => onArchive(order)}>Arquivar no histórico</button>}
+        </article>
+      })}
+    </div>)}</div>
+  </section>
+}
 
-function SetupScreen({ onSubmit }: { onSubmit: (event: FormEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
-function LoginScreen({ establishment, onLogin, onResetWorkspace }: { establishment: Establishment; onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void> }) { const [mode, setMode] = useState<'login' | 'reset'>('login'); const [error, setError] = useState(''); const submit = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); const data = new FormData(event.currentTarget); const result = await onLogin(String(data.get('email') ?? '').trim(), String(data.get('password') ?? '')); if (result === false) setError('E-mail ou senha inválidos.'); else if (typeof result === 'string') setError(result) }; const reset = async () => { if (!window.confirm('Isso apagará os dados locais deste dispositivo e abrirá o cadastro inicial novamente. Continuar?')) return; await onResetWorkspace() }; return <main className="setup-page"><div className="setup-card login-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">{mode === 'login' ? 'ACESSO AO SISTEMA' : 'NOVO CADASTRO'}</p><h1>{mode === 'login' ? `Entrar no ${establishment.name}` : 'Refazer cadastro'}</h1><p className="setup-lead">{mode === 'login' ? 'Use o e-mail e a senha do administrador para iniciar o turno.' : 'Esse processo apaga os dados locais deste dispositivo e permite cadastrar o estabelecimento novamente.'}</p>{mode === 'login' && <form onSubmit={submit} className="setup-form login-form"><label>E-mail<input name="email" type="email" autoComplete="username" placeholder="voce@empresa.com" required /></label><label className="full-field">Senha<input name="password" type="password" autoComplete="current-password" placeholder="Sua senha" required /></label>{error && <p className="login-error">{error}</p>}<button className="confirm-button" type="submit">Entrar no Brubar! <Check size={18} /></button></form>}{mode === 'reset' && <button className="danger-action reset-start" onClick={() => void reset()}>Apagar dados e refazer cadastro</button>}<button className="forgot-password" onClick={() => { setMode(mode === 'login' ? 'reset' : 'login'); setError('') }}>{mode === 'login' ? 'Esqueci minha senha' : 'Voltar para o login'}</button></div></main> }
-function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { establishment: Establishment; onSubmit: (event: FormEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void }) { const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }; return <section className="module-page settings-page"><div className="module-toolbar"><div><p className="eyebrow">PREFERÊNCIAS DO SISTEMA</p><h2>Configurações</h2><p>Ajuste os dados do negócio e a leitura da tela para cada ambiente.</p></div></div><form className="settings-form" onSubmit={onSubmit}><section className="settings-section"><div><h3>Estabelecimento</h3><p>Esses dados aparecem na operação e nos registros.</p></div><div className="settings-grid"><label>Nome<input name="name" defaultValue={establishment.name} required /></label><label>Telefone<input name="phone" defaultValue={establishment.phone} required /></label><label className="full-field">Endereço<input name="address" defaultValue={establishment.address} /></label><label>Taxa de serviço (%)<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue={appearance ? establishment.serviceChargeRate * 100 : 10} /></label></div></section><section className="settings-section"><div><h3>Aparência e acessibilidade</h3><p>Use alto contraste em telas com muita luz. O brilho afeta somente esta aplicação.</p></div><div className="settings-grid"><label>Tema<select name="theme" defaultValue={appearance.theme}><option value="light">Claro</option><option value="dark">Escuro</option></select></label><label>Contraste<select name="contrast" defaultValue={appearance.contrast}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label><label className="full-field">Brilho <strong className="range-value">{appearance.brightness}%</strong><input name="brightness" type="range" min="70" max="120" defaultValue={appearance.brightness} /></label></div></section><button className="confirm-button settings-save" type="submit">Salvar configurações <Check size={18} /></button></form><section className="settings-section data-actions"><div><h3>Dados deste dispositivo</h3><p>O Brubar salva a operação localmente para funcionar sem internet.</p></div><div className="settings-actions"><button type="button" className="secondary-action" onClick={onClearCache}>Limpar cache do app</button><button type="button" className="danger-action" onClick={onResetData}>Apagar dados e refazer cadastro</button></div></section></section> }
+function SetupScreen({ onSubmit }: { onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
+function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, audioMuted }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean; audioMuted: boolean }) {
+  const [mode, setMode] = useState<'login' | 'reset'>('login')
+  const [error, setError] = useState('')
+  const [introComplete, setIntroComplete] = useState(false)
+
+  if (!introComplete) return <BrandIntro audioMuted={audioMuted} onComplete={() => setIntroComplete(true)} />
+
+  async function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const result = await onLogin(String(data.get('email') ?? '').trim(), String(data.get('password') ?? ''))
+    if (result === false) setError('E-mail ou senha inválidos.')
+    else if (typeof result === 'string') setError(result)
+  }
+
+  async function resetWorkspace() {
+    if (!window.confirm('Isso apagará os dados locais deste dispositivo e abrirá o cadastro inicial novamente. Continuar?')) return
+    await onResetWorkspace()
+  }
+
+  return <main className="setup-page brubar-login-page"><div className="setup-card login-card brubar-login-card">
+    <div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div>
+    <p className="eyebrow">{mode === 'login' ? 'ACESSO AO SISTEMA' : allowWorkspaceReset ? 'NOVO CADASTRO' : 'RECUPERAR ACESSO'}</p>
+    <h1>{mode === 'login' ? 'Entrar no seu Brubar' : allowWorkspaceReset ? 'Refazer cadastro local' : 'Redefinir senha'}</h1>
+    <p className="setup-lead">{mode === 'login'
+      ? 'Use o e-mail e a senha do administrador para iniciar o turno.'
+      : allowWorkspaceReset
+        ? 'Esse processo apaga os dados locais deste dispositivo e permite cadastrar o estabelecimento novamente.'
+        : 'Solicite ao administrador do Brubar um link seguro para definir uma nova senha.'}</p>
+    {mode === 'login' && <form onSubmit={(event) => void submit(event)} className="setup-form login-form">
+      <label>E-mail<input name="email" type="email" autoComplete="username" placeholder="voce@empresa.com" required /></label>
+      <label className="full-field">Senha<input name="password" type="password" autoComplete="current-password" placeholder="Sua senha" required /></label>
+      {error && <p className="login-error">{error}</p>}
+      <button className="confirm-button" type="submit">Entrar no Brubar! <Check size={18} /></button>
+    </form>}
+    {mode === 'reset' && allowWorkspaceReset && <button className="danger-action reset-start" onClick={() => void resetWorkspace()}>Apagar dados locais e refazer cadastro</button>}
+    <button className="forgot-password" onClick={() => { setMode(mode === 'login' ? 'reset' : 'login'); setError('') }}>{mode === 'login' ? 'Esqueci minha senha' : 'Voltar para o login'}</button>
+  </div></main>
+}
+
+function BrandIntro({ onComplete, audioMuted }: { onComplete: () => void; audioMuted: boolean }) {
+  const audioRef = useRef<HTMLAudioElement>(null)
+  const completionTimerRef = useRef<number | null>(null)
+  const [audioState, setAudioState] = useState<'starting' | 'playing' | 'blocked' | 'failed' | 'muted' | 'ending'>('starting')
+  const [isEnding, setIsEnding] = useState(false)
+
+  const finishIntro = useCallback(() => {
+    if (completionTimerRef.current !== null) return
+    setAudioState('ending')
+    setIsEnding(true)
+    const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 180 : 1450
+    completionTimerRef.current = window.setTimeout(onComplete, delay)
+  }, [onComplete])
+
+  useEffect(() => {
+    let active = true
+    const audio = audioRef.current
+    if (!audio) return
+    audio.muted = audioMuted
+    void audio.play()
+      .then(() => { if (active) setAudioState(audioMuted ? 'muted' : 'playing') })
+      .catch(() => {
+        if (!active) return
+        if (audioMuted) {
+          setAudioState('muted')
+          completionTimerRef.current = window.setTimeout(finishIntro, 350)
+        } else {
+          setAudioState('blocked')
+        }
+      })
+    return () => {
+      active = false
+      audio.pause()
+      if (completionTimerRef.current !== null) window.clearTimeout(completionTimerRef.current)
+    }
+  }, [audioMuted, finishIntro])
+
+  async function playAudio() {
+    try {
+      await audioRef.current?.play()
+      setAudioState('playing')
+    } catch {
+      setAudioState('failed')
+    }
+  }
+
+  return <main className={`brubar-intro${isEnding ? ' is-ending' : ''}`}>
+    <section className={`brubar-intro-card${isEnding ? ' is-ending' : ''}`} aria-label="Abertura do Brubar">
+      <img className="brubar-intro-logo" src="/brubar.svg" alt="Logo Brubar" />
+      <div className={`brubar-sound-wave ${audioState === 'playing' ? 'is-playing' : ''}`} aria-hidden="true"><i /><i /><i /><i /><i /></div>
+      <audio ref={audioRef} src="/brubaar.mp3" preload="auto" muted={audioMuted} onEnded={finishIntro} onError={() => setAudioState(audioMuted ? 'muted' : 'blocked')} />
+      {!audioMuted && (audioState === 'blocked' || audioState === 'failed') && <button className="brubar-audio-start" onClick={() => void playAudio()}><Volume2 size={17} /> Tocar áudio e iniciar</button>}
+    </section>
+  </main>
+}
+
+function SettingsView({ establishment, startupAudioMuted, onSubmit, onClearCache, onResetData }: { establishment: Establishment; startupAudioMuted: boolean; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void }) {
+  const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
+  return <section className="module-page settings-page">
+    <div className="module-toolbar"><div><p className="eyebrow">PREFERÊNCIAS DO SISTEMA</p><h2>Configurações</h2><p>Ajuste os dados do negócio e a leitura da tela para cada ambiente.</p></div></div>
+    <form className="settings-form" onSubmit={onSubmit}>
+      <section className="settings-section">
+        <div><h3>Estabelecimento</h3><p>Esses dados aparecem na operação e nos registros.</p></div>
+        <div className="settings-grid">
+          <label>Nome<input name="name" defaultValue={establishment.name} required /></label>
+          <label>Telefone<input name="phone" defaultValue={establishment.phone} required /></label>
+          <label className="full-field">Endereço<input name="address" defaultValue={establishment.address} /></label>
+          <label>Taxa de serviço (%)<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue={establishment.serviceChargeRate * 100} /></label>
+          <p className="settings-info full-field">Pedidos finalizados e cancelados saem da cozinha após 1 hora. Você também pode arquivá-los manualmente; eles continuam no Histórico.</p>
+        </div>
+      </section>
+      <section className="settings-section">
+        <div><h3>Aparência e acessibilidade</h3><p>Use alto contraste em telas com muita luz. O brilho afeta somente esta aplicação.</p></div>
+        <div className="settings-grid">
+          <label>Tema<select name="theme" defaultValue={appearance.theme}><option value="light">Claro</option><option value="dark">Escuro</option></select></label>
+          <label>Contraste<select name="contrast" defaultValue={appearance.contrast}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label>
+          <label className="full-field">Brilho <strong className="range-value">{appearance.brightness}%</strong><input name="brightness" type="range" min="70" max="120" defaultValue={appearance.brightness} /></label>
+        </div>
+      </section>
+      <section className="settings-section">
+        <div><h3>Som de abertura</h3><p>A animação de início continua; essa preferência afeta somente o áudio neste dispositivo.</p></div>
+        <label className="startup-audio-setting"><span><strong>Silenciar o áudio ao iniciar</strong><small>O Brubar lembrará desta escolha nas próximas aberturas.</small></span><input name="startupAudioMuted" type="checkbox" defaultChecked={startupAudioMuted} /></label>
+      </section>
+      <button className="confirm-button settings-save" type="submit">Salvar configurações <Check size={18} /></button>
+    </form>
+    <section className="settings-section data-actions">
+      <div><h3>Dados deste dispositivo</h3><p>O Brubar salva a operação localmente para funcionar sem internet.</p></div>
+      <div className="settings-actions">
+        <button type="button" className="secondary-action" onClick={onClearCache}>Limpar cache do app</button>
+        {!isSyncConfigured() && <button type="button" className="danger-action" onClick={onResetData}>Apagar dados e refazer cadastro</button>}
+      </div>
+    </section>
+  </section>
+}
+
+function SubscriptionProfile({ profile, busy, error, onUpgrade }: { profile?: AccountProfile; busy: boolean; error: string; onUpgrade: (planName: string) => void }) {
+  if (!profile) return <section className="module-page subscription-page"><p className="eyebrow">SUA CONTA</p><h2>Sua assinatura</h2>{error ? <p className="account-action-error" role="alert">{error}</p> : <p>Carregando os dados da assinatura...</p>}</section>
+  const tenant = profile.tenant
+  const currentDate = tenant.nextDueAt ?? tenant.trialEndsAt
+  const currentStatus = tenant.subscriptionStatus === 'ACTIVE' ? 'Ativa' : tenant.subscriptionStatus === 'TRIAL' ? 'Em período de teste' : tenant.subscriptionStatus === 'PAST_DUE' ? 'Pagamento pendente' : tenant.subscriptionStatus === 'SUSPENDED' ? 'Suspensa' : tenant.subscriptionStatus === 'CANCELED' ? 'Cancelada' : tenant.subscriptionStatus
+  return <section className="module-page subscription-page">
+    <header className="subscription-heading">
+      <div><p className="eyebrow">SUA CONTA</p><h2>Sua assinatura</h2><p>Gerencie seu plano, veja os benefícios e solicite um upgrade.</p></div>
+      <div className="subscription-summary"><span>Plano atual: <strong>{tenant.planName}</strong></span><span>{currentDate ? `Renovação: ${new Date(currentDate).toLocaleDateString('pt-BR')}` : currentStatus}</span></div>
+    </header>
+    {profile.pendingPlanChangeRequest && <div className="upgrade-pending" role="status"><strong>Solicitação em análise</strong><span>Seu pedido para o plano {profile.pendingPlanChangeRequest.requestedPlanName} foi enviado ao Brubar em {new Date(profile.pendingPlanChangeRequest.requestedAt).toLocaleDateString('pt-BR')}. A cobrança só será atualizada após a aprovação.</span></div>}
+    {error && <p className="account-action-error" role="alert">{error}</p>}
+    <div className="subscription-cards">
+      {SUBSCRIPTION_PLANS.map((plan, index) => {
+        const isCurrent = tenant.planName === plan.name
+        const isHigher = isUpgradePlan(tenant.planName, plan.name)
+        const isFeatured = plan.name === 'Pro'
+        return <article className={`subscription-card${isCurrent ? ' is-current' : ''}${isFeatured ? ' is-featured' : ''}`} key={plan.name}>
+          {isCurrent && <span className="subscription-ribbon">Seu plano atual</span>}
+          {isFeatured && !isCurrent && <span className="subscription-ribbon is-popular">Mais escolhido</span>}
+          <div className="subscription-plan-title"><span>{index === 0 ? '✦' : index === 1 ? '↗' : '♛'}</span><h3>{plan.name}</h3></div>
+          <p>{plan.description}</p>
+          <div className="subscription-price">{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div>
+          <ul>{plan.features.map((feature) => <li key={feature}><Check size={16} />{feature}</li>)}</ul>
+          <button type="button" className={isFeatured ? 'subscription-upgrade primary' : 'subscription-upgrade'} disabled={busy || isCurrent || !isHigher || Boolean(profile.pendingPlanChangeRequest)} onClick={() => onUpgrade(plan.name)}>
+            {isCurrent ? 'Plano atual' : profile.pendingPlanChangeRequest ? 'Aguardando análise' : isHigher ? `Solicitar upgrade para ${plan.name}` : 'Plano inferior'}
+          </button>
+        </article>
+      })}
+    </div>
+    <div className="subscription-footnotes"><span><strong>Upgrade acompanhado</strong>O CRM confirma a alteração do seu plano.</span><span><strong>Sem cobrança automática</strong>Pagamentos continuam sendo registrados pelo atendimento.</span><span><strong>Suporte Brubar</strong>Envie uma mensagem pela aba Suporte.</span></div>
+    <p className="subscription-plan-note">WhatsApp, fidelidade e estoque estão identificados como “em breve” e ainda não fazem parte das funções disponíveis.</p>
+  </section>
+}
+
 function EmptyState({ icon, title, text }: { icon: ReactNode; title: string; text: string }) { return <div className="empty-module">{icon}<strong>{title}</strong><span>{text}</span></div> }
-function TableModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal"><div className="modal-header"><div><p className="eyebrow">CADASTRO</p><h2>Nova mesa</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Nome da mesa<input name="name" placeholder="Ex.: Mesa 01" autoFocus required /></label><label>Setor <span>(opcional)</span><input name="sector" placeholder="Salão, Varanda ou Balcão" /></label><button className="confirm-button" type="submit">Salvar mesa <Check size={18} /></button></form></div></div> }
-function ProductModal({ product, onClose, onSubmit }: { product?: Product; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal product-modal"><div className="modal-header"><div><p className="eyebrow">CARDÁPIO</p><h2>{product ? 'Editar produto' : 'Novo produto'}</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Tipo<select name="section" defaultValue={product?.section ?? 'FOOD'}><option value="FOOD">Comida</option><option value="DRINK">Bebida</option></select></label><label>Categoria<input name="category" defaultValue={product?.category} placeholder="Ex.: Hambúrgueres, Refrigerantes" required /></label><label>Nome do produto<input name="name" defaultValue={product?.name} placeholder="Ex.: X-Bacon" autoFocus required /></label><label>Descrição <span>(opcional)</span><input name="description" defaultValue={product?.description} placeholder="Ingredientes ou detalhes" /></label><label>Preço (R$)<input name="price" defaultValue={product ? (product.priceCents / 100).toFixed(2).replace('.', ',') : ''} placeholder="0,00" inputMode="decimal" required /></label><button className="confirm-button" type="submit">Salvar produto <Check size={18} /></button></form></div></div> }
+function TableModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal"><div className="modal-header"><div><p className="eyebrow">CADASTRO</p><h2>Nova mesa</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Nome da mesa<input name="name" placeholder="Ex.: Mesa 01" autoFocus required /></label><label>Setor <span>(opcional)</span><input name="sector" placeholder="Salão, Varanda ou Balcão" /></label><button className="confirm-button" type="submit">Salvar mesa <Check size={18} /></button></form></div></div> }
+function ProductModal({ product, onClose, onSubmit }: { product?: Product; onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal product-modal"><div className="modal-header"><div><p className="eyebrow">CARDÁPIO</p><h2>{product ? 'Editar produto' : 'Novo produto'}</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Tipo<select name="section" defaultValue={product?.section ?? 'FOOD'}><option value="FOOD">Comida</option><option value="DRINK">Bebida</option></select></label><label>Categoria<input name="category" defaultValue={product?.category} placeholder="Ex.: Hambúrgueres, Refrigerantes" required /></label><label>Nome do produto<input name="name" defaultValue={product?.name} placeholder="Ex.: X-Bacon" autoFocus required /></label><label>Descrição <span>(opcional)</span><input name="description" defaultValue={product?.description} placeholder="Ingredientes ou detalhes" /></label><label>Preço (R$)<input name="price" defaultValue={product ? (product.priceCents / 100).toFixed(2).replace('.', ',') : ''} placeholder="0,00" inputMode="decimal" required /></label><button className="confirm-button" type="submit">Salvar produto <Check size={18} /></button></form></div></div> }
 function OrderDrawer({ tables, activeOrder, products, totalCents, query, onQuery, onAdd, onQuantity, onClose, onCheckout }: { tables: VenueTable[]; activeOrder: Order; products: Product[]; totalCents: number; query: string; onQuery: (value: string) => void; onAdd: (product: Product) => void; onQuantity: (productId: string, delta: number) => void; onClose: () => void; onCheckout: () => void }) { return <section className="order-drawer"><div className="drawer-header"><div><p className="eyebrow">PEDIDO EM ABERTO</p><h2>{tables.find((table) => table.id === activeOrder.tableId)?.name}</h2><span className="drawer-subtitle">Atendido por {activeOrder.attendantName}</span></div><button className="icon-button" onClick={onClose} title="Fechar pedido"><X size={19} /></button></div><div className="drawer-search"><Search size={17} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Buscar no cardápio" /></div><div className="product-list">{products.length ? products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase())).map((product) => <button className="product-row" key={product.id} onClick={() => onAdd(product)}><div className="product-thumb">{product.name.slice(0, 1)}</div><div className="product-info"><strong>{product.name}</strong><span>{product.description}</span></div><b>{formatCurrency(product.priceCents)}</b><Plus size={17} /></button>) : <EmptyState icon={<PackagePlus size={25} />} title="Cardápio vazio" text="Cadastre produtos no Cardápio." />}</div><div className="order-summary"><div className="order-summary-head"><span>Itens do pedido</span><span>{activeOrder.items.reduce((sum, item) => sum + item.quantity, 0)} itens</span></div>{activeOrder.items.length === 0 ? <div className="empty-order"><ReceiptText size={27} /><span>Seu pedido está vazio</span><small>Toque em um produto para adicionar</small></div> : activeOrder.items.map((item) => <div className="order-line" key={item.id}><div><strong>{item.quantity}x {item.name}</strong><span>{formatCurrency(item.priceCents * item.quantity)}</span></div><div className="quantity-control"><button onClick={() => onQuantity(item.id, -1)}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.id, 1)}>+</button></div></div>)}<div className="total-line"><span>Total</span><strong>{formatCurrency(totalCents)}</strong></div><button className="checkout-button" disabled={!activeOrder.items.length} onClick={onCheckout}><CreditCard size={18} /> Fechar conta</button></div></section> }
 function CheckoutModal({ order, totalCents, onClose, onConfirm }: { order: Order; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: order.serviceChargeRate }); const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - totalCents; const canConfirm = method !== 'CASH' || receivedCents >= totalCents; return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço ({Math.round(order.serviceChargeRate * 100)}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(totalCents)}</b></div></div><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado localmente. Dados de cartão não são armazenados.</p></div></div> }
 

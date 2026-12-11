@@ -1,0 +1,773 @@
+.support-tickets {
+  display: grid;
+  gap: 18px;
+  max-width: 860px;
+}
+
+.support-tickets>.module-toolbar {
+  align-items: flex-start;
+  flex-direction: row;
+  gap: 16px;
+}
+
+.support-tickets h2 {
+  margin: 0;
+  font: 800 24px Manrope, sans-serif;
+}
+
+.support-tickets .module-toolbar p:not(.eyebrow) {
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.support-ticket-form,
+.support-ticket-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.support-ticket-form h3,
+.support-ticket-list h3 {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font: 700 15px Manrope, sans-serif;
+}
+
+.support-ticket-form h3 svg,
+.support-ticket-list h3 svg {
+  color: var(--orange);
+}
+
+.support-ticket-form label {
+  display: grid;
+  gap: 7px;
+  color: #566369;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.support-ticket-form input:not([type="checkbox"]),
+.support-ticket-form select,
+.support-ticket-form textarea,
+.support-ticket-reply textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: 0;
+  background: #fff;
+  color: var(--ink);
+  font: 12px 'DM Sans', sans-serif;
+}
+
+.support-ticket-form input:focus,
+.support-ticket-form select:focus,
+.support-ticket-form textarea:focus,
+.support-ticket-reply textarea:focus {
+  border-color: var(--orange);
+  box-shadow: 0 0 0 3px #ff6b0016;
+}
+
+.support-ticket-full {
+  grid-column: 1 / -1;
+}
+
+.support-ticket-check {
+  display: flex !important;
+  grid-column: 1 / -1;
+  align-items: flex-start;
+  gap: 9px !important;
+  color: #68757a !important;
+  font-size: 10px !important;
+  font-weight: 500 !important;
+  line-height: 1.5;
+}
+
+.support-ticket-check input {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--orange);
+}
+
+.support-ticket-form .confirm-button {
+  width: 100%;
+  margin: 0;
+}
+
+.support-ticket-notice {
+  margin: 0;
+  padding: 10px 13px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.support-ticket-notice.error {
+  background: #fff0f0;
+  color: #b91c1c;
+}
+
+.support-ticket-notice.success {
+  background: #edfbf2;
+  color: #15803d;
+}
+
+.support-ticket-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.support-ticket-empty,
+.support-ticket-retention {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.support-ticket-card {
+  display: grid;
+  gap: 13px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fbfcfb;
+}
+
+.support-ticket-card>header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.support-ticket-card>header>div {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.support-ticket-card h4 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: 700 13px Manrope, sans-serif;
+}
+
+.support-ticket-card small {
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.support-ticket-status,
+.support-ticket-category {
+  padding: 4px 8px;
+  border-radius: 20px;
+  background: #fff6e6;
+  color: #a16207;
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.support-ticket-category {
+  align-self: flex-start;
+  background: #eef0f1;
+  color: #5e6870;
+}
+
+.support-ticket-status.status-in_progress {
+  background: #fff6e6;
+  color: #a16207;
+}
+
+.support-ticket-status.status-waiting_customer {
+  background: #eaf3ff;
+  color: #1d4ed8;
+}
+
+.support-ticket-status.status-resolved,
+.support-ticket-status.status-closed {
+  background: #e8f8ed;
+  color: #15803d;
+}
+
+.support-ticket-messages {
+  display: grid;
+  gap: 8px;
+}
+
+.support-ticket-message {
+  width: min(100%, 620px);
+  padding: 10px 12px;
+  border: 1px solid #e7e9e8;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.support-ticket-message.from-crm {
+  justify-self: end;
+  border-color: #fed7aa;
+  background: #fff7ed;
+}
+
+.support-ticket-message strong {
+  font-size: 10px;
+}
+
+.support-ticket-message p {
+  margin: 5px 0;
+  overflow-wrap: anywhere;
+  color: #394449;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.support-ticket-access {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #e7e9e8;
+  border-radius: 8px;
+  background: #fff;
+  color: #68757a;
+  font-size: 10px;
+}
+
+.support-ticket-access>svg {
+  flex: none;
+  color: var(--orange);
+}
+
+.support-ticket-access>span {
+  flex: 1;
+}
+
+.support-ticket-access .secondary-action,
+.support-ticket-reply .secondary-action,
+.support-tickets>.module-toolbar .secondary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 8px 11px;
+  border: 1px solid #ffd2b3;
+  border-radius: 7px;
+  background: #fff;
+  color: #e85e00;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.support-ticket-toolbar-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+.support-ticket-chat,
+.crm-support-chat {
+  display: grid;
+  grid-template-columns: minmax(210px, .78fr) minmax(0, 1.7fr);
+  min-height: 430px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.support-ticket-inbox,
+.crm-support-inbox {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  background: #f7f9f8;
+}
+
+.support-ticket-inbox>h3 {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 15px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #f7f9f8;
+}
+
+.support-ticket-thread,
+.crm-support-thread {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 0;
+  border-bottom: 1px solid #e8ecea;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.support-ticket-thread:hover,
+.crm-support-thread:hover,
+.support-ticket-thread.is-selected,
+.crm-support-thread.is-selected {
+  background: #fff;
+}
+
+.support-ticket-thread.is-selected,
+.crm-support-thread.is-selected {
+  box-shadow: inset 3px 0 var(--orange);
+}
+
+.support-ticket-thread strong,
+.crm-support-thread strong {
+  width: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.support-ticket-thread small,
+.crm-support-thread small {
+  width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.support-ticket-preview,
+.crm-support-preview {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #647176;
+  font-size: 10px;
+  line-height: 1.4;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.support-ticket-chat-panel,
+.crm-support-chat-panel {
+  display: grid;
+  grid-template-rows: auto minmax(170px, 1fr) auto auto;
+  align-content: stretch;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px;
+}
+
+.support-ticket-chat-header,
+.crm-support-chat-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--line);
+}
+
+.support-ticket-chat-header>div,
+.crm-support-chat-header>div {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.support-ticket-chat-header h3,
+.crm-support-chat-header h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: 700 13px Manrope, sans-serif;
+}
+
+.support-ticket-chat-header>span,
+.crm-support-chat-header>div>span:last-child {
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.support-ticket-chat-panel .support-ticket-messages,
+.crm-support-chat-panel .support-ticket-messages {
+  align-content: start;
+  min-height: 0;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 9px;
+  background: #f7f9f8;
+}
+
+.support-ticket-chat-panel .support-ticket-message,
+.crm-support-chat-panel .support-ticket-message {
+  width: min(90%, 520px);
+  padding: 9px 11px;
+  border-radius: 12px 12px 12px 3px;
+  box-shadow: 0 1px 2px #17221c0a;
+}
+
+.support-ticket-chat-panel .support-ticket-message.from-crm,
+.crm-support-chat-panel .support-ticket-message.from-crm {
+  border-radius: 12px 12px 3px 12px;
+}
+
+.support-ticket-chat-panel .support-ticket-message small,
+.crm-support-chat-panel .support-ticket-message small {
+  display: block;
+  color: #8a9698;
+  font-size: 9px;
+  text-align: right;
+}
+
+.support-ticket-chat-empty,
+.crm-support-chat-empty {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 20px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.support-ticket-chat-empty svg,
+.crm-support-chat-empty svg {
+  color: var(--orange);
+}
+
+.support-ticket-chat-empty strong,
+.crm-support-chat-empty strong {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.support-ticket-chat-empty span,
+.crm-support-chat-empty span,
+.support-ticket-closed {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.support-ticket-closed {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f2f4f3;
+  text-align: center;
+}
+
+.support-ticket-reply {
+  display: flex;
+  align-items: flex-end;
+  gap: 9px;
+}
+
+.support-ticket-reply textarea {
+  resize: vertical;
+}
+
+.support-ticket-retention {
+  padding-top: 5px;
+}
+
+.crm-support-tickets {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 20px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: #fff;
+}
+
+.crm-support-tickets>.crm-section-title {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.crm-support-tickets>.crm-section-title>button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: #526067;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.crm-support-tickets>.crm-section-title h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font: 800 17px Manrope, sans-serif;
+}
+
+.crm-support-tickets>.crm-section-title h2 svg {
+  color: var(--orange);
+}
+
+.crm-support-tickets>.crm-section-title p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.crm-support-chat {
+  min-height: 470px;
+}
+
+.crm-support-inbox {
+  max-height: 590px;
+}
+
+.crm-support-thread .support-ticket-status {
+  font-size: 8px;
+}
+
+.crm-support-chat-header {
+  align-items: center;
+}
+
+.crm-support-chat-header>label {
+  display: grid;
+  flex: none;
+  gap: 5px;
+  color: #68757a;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.crm-support-chat-header select {
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 10px;
+}
+
+.crm-support-ticket-list {
+  display: grid;
+  gap: 10px;
+}
+
+.crm-support-ticket {
+  display: grid;
+  gap: 13px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fbfcfb;
+}
+
+.crm-support-ticket>header {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.crm-support-ticket>header>div {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+}
+
+.crm-support-ticket>header h3 {
+  margin: 0;
+  font: 700 13px Manrope, sans-serif;
+}
+
+.crm-support-ticket>header>div>span:last-child {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.crm-support-ticket>header>label {
+  display: grid;
+  flex: none;
+  gap: 5px;
+  color: #68757a;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.crm-support-ticket>header select {
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 10px;
+}
+
+.crm-support-access {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  color: #68757a;
+  font-size: 10px;
+}
+
+.crm-support-access>span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.crm-support-access>span svg {
+  flex: none;
+  color: var(--orange);
+}
+
+.crm-support-access .secondary-action,
+.crm-support-open-link,
+.crm-support-reply .secondary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 1px solid #ffd2b3;
+  border-radius: 7px;
+  background: #fff;
+  color: #e85e00;
+  font-size: 10px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.crm-support-reply {
+  display: flex;
+  align-items: flex-end;
+  gap: 9px;
+}
+
+.crm-support-reply textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: 0;
+  background: #fff;
+  color: var(--ink);
+  font: 12px 'DM Sans', sans-serif;
+  resize: vertical;
+}
+
+.crm-support-reply textarea:focus {
+  border-color: var(--orange);
+  box-shadow: 0 0 0 3px #ff6b0016;
+}
+
+@media (max-width: 600px) {
+  .support-tickets>.module-toolbar {
+    flex-direction: column;
+  }
+
+  .support-ticket-form {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 14px;
+  }
+
+  .support-ticket-full {
+    grid-column: 1;
+  }
+
+  .support-ticket-access,
+  .support-ticket-reply {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .support-ticket-card>header {
+    flex-direction: column;
+  }
+
+  .support-ticket-chat,
+  .crm-support-chat {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  .support-ticket-inbox,
+  .crm-support-inbox {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .support-ticket-inbox>h3 {
+    display: none;
+  }
+
+  .support-ticket-thread,
+  .crm-support-thread {
+    flex: 0 0 min(72vw, 230px);
+    border-right: 1px solid #e8ecea;
+    border-bottom: 0;
+  }
+
+  .support-ticket-thread.is-selected,
+  .crm-support-thread.is-selected {
+    box-shadow: inset 0 -3px var(--orange);
+  }
+
+  .support-ticket-chat-panel,
+  .crm-support-chat-panel {
+    grid-template-rows: auto minmax(150px, 1fr) auto auto;
+    min-height: 360px;
+    padding: 12px;
+  }
+
+  .support-ticket-chat-panel .support-ticket-messages,
+  .crm-support-chat-panel .support-ticket-messages {
+    max-height: 280px;
+  }
+
+  .support-ticket-toolbar-actions {
+    width: 100%;
+  }
+
+  .support-ticket-toolbar-actions .secondary-action {
+    flex: 1;
+  }
+
+  .crm-support-ticket>header,
+  .crm-support-reply,
+  .crm-support-tickets>.crm-section-title {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}

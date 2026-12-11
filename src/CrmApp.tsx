@@ -1,17 +1,34 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { ArrowRight, Database, LogOut, Plus, RefreshCw, ShieldCheck } from 'lucide-react'
+import { useEffect, useState, type ChangeEvent, type SubmitEvent } from 'react'
+import { Activity, ArrowRight, Bell, ChartNoAxesColumnIncreasing, Copy, Crown, Database, LayoutDashboard, LogOut, MessageCircle, Plus, Search, Settings, ShieldCheck, Store, UserPlus, Users, UserRoundKey, Archive, RotateCcw } from 'lucide-react'
+import { QRCodeSVG } from 'qrcode.react'
+import CrmSupportTickets from './CrmSupportTickets'
+import { getSubscriptionPlan, SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import './crm.css'
+import './crm-lifecycle.css'
+import './crm-workspace.css'
+import './crm-communications.css'
 
 const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
 const tokenKey = 'brubar-crm-token'
 type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'CANCELED'
 type TenantPayment = { id: string; amountCents: number; method: string; paidAt: string; periodStartsAt: string | null; periodEndsAt: string | null; reference: string | null; note: string | null }
+type TenantAuditEvent = { id: string; actorEmail: string; action: string; details: unknown; createdAt: string }
+type CrmSession = { email: string; role: 'MASTER' | 'OPERATIONS' | 'SUPPORT'; name: string }
+type CrmProfile = { id: string; name: string; email: string; role: 'OPERATIONS' | 'SUPPORT'; active: boolean; setupTokenExpiresAt: string | null; createdAt: string }
+type OperationalTenant = { id: string; businessName: string; contactName: string; email: string; phone: string; createdAt: string }
+type CrmView = 'home' | 'tickets' | 'clients' | 'team' | 'communications' | 'settings'
+type DashboardMonth = { key: string; label: string; subscriptionRevenueCents: number; cancellations: number; tickets: number }
+type CrmDashboard = {
+  months: DashboardMonth[]
+  metrics: { activeTenants: number; monthlyRecurringRevenueCents: number; subscriptionRevenueCents: number; cancellations: number; openTickets: number }
+}
 type Tenant = {
   id: string
   businessName: string
   contactName: string
   email: string
   phone: string
+  publicSlug: string
   planName: string
   monthlyAmountCents: number
   subscriptionStatus: SubscriptionStatus
@@ -21,19 +38,49 @@ type Tenant = {
   databaseResourceId: string | null
   legacyImportKey: string | null
   notes: string | null
+  billingAlertMessage: string | null
+  billingAlertCreatedAt: string | null
+  archivedAt: string | null
   createdAt: string
   payments?: TenantPayment[]
 }
+type PlanChangeRequest = {
+  id: string
+  requestedPlanName: string
+  requestedMonthlyAmountCents: number
+  requestedAt: string
+  tenant: Pick<Tenant, 'id' | 'businessName' | 'contactName' | 'email' | 'planName' | 'monthlyAmountCents'>
+}
 
 const statusNames: Record<SubscriptionStatus, string> = { TRIAL: 'Período de teste', ACTIVE: 'Ativa', PAST_DUE: 'Em atraso', SUSPENDED: 'Suspensa', CANCELED: 'Cancelada' }
+const money = (cents: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(cents / 100)
+const planOptions = SUBSCRIPTION_PLANS.map((plan) => ({ value: plan.name, label: `${plan.name} · ${money(plan.monthlyAmountCents)}` }))
 const dateInput = (value?: string | null) => value ? new Date(value).toISOString().slice(0, 16) : ''
 const dateLabel = (value?: string | null) => value ? new Date(value).toLocaleDateString('pt-BR') : 'Não definido'
-const money = (cents: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(cents / 100)
+function updatePlanAmount(event: ChangeEvent<HTMLSelectElement>) {
+  const plan = getSubscriptionPlan(event.currentTarget.value)
+  const amount = event.currentTarget.form?.elements.namedItem('monthlyAmount')
+  if (plan && amount instanceof HTMLInputElement) amount.value = (plan.monthlyAmountCents / 100).toFixed(2)
+}
+const invitationUrl = (setupToken: string) => {
+  const url = new URL('/definir-senha', window.location.origin)
+  url.searchParams.set('token', setupToken)
+  return url.toString()
+}
+const crmProfileInvitationUrl = (setupToken: string) => {
+  const url = new URL('/crm/ativar', window.location.origin)
+  url.searchParams.set('token', setupToken)
+  return url.toString()
+}
 
 async function request<T>(path: string, token: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers)
+  headers.set('authorization', `Bearer ${token}`)
+  if (init?.body === undefined || init.body === null) headers.delete('content-type')
+  else if (!headers.has('content-type')) headers.set('content-type', 'application/json')
   const response = await fetch(`${apiUrl}${path}`, {
     ...init,
-    headers: { ...(init?.headers ?? {}), authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    headers,
   })
   const data = await response.json() as T & { error?: string }
   if (!response.ok) throw new Error(data.error ?? `Falha na API (${response.status}).`)
@@ -43,33 +90,160 @@ async function request<T>(path: string, token: string, init?: RequestInit): Prom
 export default function CrmApp() {
   const [token, setToken] = useState(() => localStorage.getItem(tokenKey) ?? '')
   const [tenants, setTenants] = useState<Tenant[]>([])
+  const [crmSession, setCrmSession] = useState<CrmSession>()
+  const [crmProfiles, setCrmProfiles] = useState<CrmProfile[]>([])
+  const [planRequests, setPlanRequests] = useState<PlanChangeRequest[]>([])
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [setupLink, setSetupLink] = useState('')
+  const [profileInviteLink, setProfileInviteLink] = useState('')
+  const [auditLogs, setAuditLogs] = useState<Record<string, TenantAuditEvent[]>>({})
+  const [auditTenant, setAuditTenant] = useState<string>()
   const [expanded, setExpanded] = useState<string>()
+  const [activeView, setActiveView] = useState<CrmView>('home')
+  const [dashboard, setDashboard] = useState<CrmDashboard>()
+  const [clientSearch, setClientSearch] = useState('')
+  const [darkMode, setDarkMode] = useState(() => localStorage.getItem('brubar-crm-theme') === 'dark')
+  const [compactMode, setCompactMode] = useState(() => localStorage.getItem('brubar-crm-density') === 'compact')
+  const [highContrast, setHighContrast] = useState(() => localStorage.getItem('brubar-crm-contrast') === 'high')
+  const [autoRefreshTickets, setAutoRefreshTickets] = useState(() => localStorage.getItem('brubar-crm-ticket-refresh') !== 'off')
+  const [announcementAudience, setAnnouncementAudience] = useState<'all' | 'tenant'>('all')
 
   async function loadTenants(currentToken = token) {
     const data = await request<{ tenants: Tenant[] }>('/api/crm/tenants', currentToken)
     setTenants(data.tenants)
   }
 
+  async function loadProfiles(currentToken = token) {
+    const data = await request<{ profiles: CrmProfile[] }>('/api/crm/profiles', currentToken)
+    setCrmProfiles(data.profiles)
+  }
+
+  async function loadDashboard(currentToken = token) {
+    const data = await request<CrmDashboard>('/api/crm/dashboard', currentToken)
+    setDashboard(data)
+  }
+
+  async function loadPlanRequests(currentToken = token) {
+    const data = await request<{ requests: PlanChangeRequest[] }>('/api/crm/plan-requests', currentToken)
+    setPlanRequests(data.requests)
+  }
+
+  useEffect(() => {
+    localStorage.setItem('brubar-crm-theme', darkMode ? 'dark' : 'light')
+    localStorage.setItem('brubar-crm-density', compactMode ? 'compact' : 'comfortable')
+    localStorage.setItem('brubar-crm-contrast', highContrast ? 'high' : 'standard')
+    localStorage.setItem('brubar-crm-ticket-refresh', autoRefreshTickets ? 'on' : 'off')
+  }, [autoRefreshTickets, compactMode, darkMode, highContrast])
+
   useEffect(() => {
     if (!token) return
     let active = true
-    request<{ tenants: Tenant[] }>('/api/crm/tenants', token)
-      .then((data) => { if (active) setTenants(data.tenants) })
+    request<CrmSession>('/api/crm/session', token)
+      .then(async (session) => {
+        if (!active) return
+        setCrmSession(session)
+        if (session.role === 'MASTER') {
+          try {
+            const [tenantData, profileData, dashboardData] = await Promise.all([
+              request<{ tenants: Tenant[] }>('/api/crm/tenants', token),
+              request<{ profiles: CrmProfile[] }>('/api/crm/profiles', token),
+              request<CrmDashboard>('/api/crm/dashboard', token),
+            ])
+            if (active) {
+              setTenants(tenantData.tenants)
+              setCrmProfiles(profileData.profiles)
+              setDashboard(dashboardData)
+            }
+          } catch (cause) {
+            if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível carregar os dados do CRM.')
+          }
+        }
+      })
       .catch((cause: unknown) => {
         if (!active) return
         localStorage.removeItem(tokenKey)
         setToken('')
+        setCrmSession(undefined)
+        setCrmProfiles([])
+        setDashboard(undefined)
         setError(cause instanceof Error ? cause.message : 'Não foi possível validar o acesso ao CRM.')
       })
     return () => { active = false }
   }, [token])
 
-  async function login(event: FormEvent<HTMLFormElement>) {
+  useEffect(() => {
+    if (!token || crmSession?.role !== 'MASTER' || activeView !== 'home') return
+    let active = true
+    const refresh = async () => {
+      try {
+        const data = await request<CrmDashboard>('/api/crm/dashboard', token)
+        if (active) {
+          setDashboard(data)
+          setError('')
+        }
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar o resumo do CRM.')
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 30000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [activeView, crmSession?.role, token])
+
+  useEffect(() => {
+    if (!token || crmSession?.role !== 'MASTER' || (activeView !== 'clients' && activeView !== 'team')) return
+    let active = true
+    const refresh = async () => {
+      try {
+        if (activeView === 'clients') {
+          const data = await request<{ tenants: Tenant[] }>('/api/crm/tenants', token)
+          if (active) setTenants(data.tenants)
+        } else {
+          const data = await request<{ profiles: CrmProfile[] }>('/api/crm/profiles', token)
+          if (active) setCrmProfiles(data.profiles)
+        }
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar os dados do CRM.')
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 30000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [activeView, crmSession?.role, token])
+
+  useEffect(() => {
+    if (!token || crmSession?.role !== 'MASTER' || activeView !== 'communications') return
+    let active = true
+    const refresh = async () => {
+      try {
+        const data = await request<{ requests: PlanChangeRequest[] }>('/api/crm/plan-requests', token)
+        if (active) {
+          setPlanRequests(data.requests)
+          setError('')
+        }
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível carregar as solicitações de upgrade.')
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 30000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [activeView, crmSession?.role, token])
+
+  async function login(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true); setError('')
     try {
@@ -77,6 +251,7 @@ export default function CrmApp() {
       const data = await response.json() as { token?: string; error?: string }
       if (!response.ok || !data.token) throw new Error(data.error ?? 'Não foi possível entrar.')
       localStorage.setItem(tokenKey, data.token)
+      setActiveView('home')
       setToken(data.token)
       setPassword('')
     } catch (cause) {
@@ -86,27 +261,27 @@ export default function CrmApp() {
     }
   }
 
-  async function createTenant(event: FormEvent<HTMLFormElement>) {
+  async function createTenant(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!token) return
     const form = event.currentTarget
     const data = new FormData(form)
     setBusy(true); setError(''); setNotice('')
     try {
-      await request('/api/crm/tenants', token, { method: 'POST', body: JSON.stringify({
+      const result = await request<{ setupToken: string }>('/api/crm/tenants', token, { method: 'POST', body: JSON.stringify({
         businessName: String(data.get('businessName') ?? ''),
         contactName: String(data.get('contactName') ?? ''),
         email: String(data.get('email') ?? ''),
         phone: String(data.get('phone') ?? ''),
-        password: String(data.get('password') ?? ''),
         planName: String(data.get('planName') ?? ''),
         monthlyAmountCents: Math.round(Number(data.get('monthlyAmount') ?? 0) * 100),
         trialDays: Number(data.get('trialDays') ?? 14),
         notes: String(data.get('notes') ?? '') || undefined,
       }) })
       form.reset()
-      setNotice('Cliente cadastrado. Crie o PostgreSQL no Render e vincule a URL interna abaixo.')
-      await loadTenants()
+      setSetupLink(invitationUrl(result.setupToken))
+      setNotice('Cliente cadastrado. O convite aparece somente agora e não é enviado por e-mail; copie-o e envie manualmente após vincular o banco.')
+      await Promise.all([loadTenants(), loadDashboard()])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível cadastrar o cliente.')
     } finally {
@@ -114,7 +289,125 @@ export default function CrmApp() {
     }
   }
 
-  async function linkDatabase(tenant: Tenant, event: FormEvent<HTMLFormElement>) {
+  async function createCrmProfile(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!token || crmSession?.role !== 'MASTER') return
+    const form = event.currentTarget
+    const data = new FormData(form)
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const result = await request<{ setupToken: string }>('/api/crm/profiles', token, {
+        method: 'POST',
+        body: JSON.stringify({ name: String(data.get('name') ?? ''), email: String(data.get('email') ?? ''), role: String(data.get('role') ?? 'OPERATIONS') }),
+      })
+      setProfileInviteLink(crmProfileInvitationUrl(result.setupToken))
+      setNotice('Perfil criado. O convite aparece somente agora, expira em 24 horas e não é enviado por e-mail; copie-o e envie manualmente.')
+      form.reset()
+      await loadProfiles()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível criar o perfil do CRM.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function updateCrmProfile(profile: CrmProfile, changes: { role?: CrmProfile['role']; active?: boolean }) {
+    if (!token || crmSession?.role !== 'MASTER') return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request(`/api/crm/profiles/${profile.id}`, token, { method: 'PATCH', body: JSON.stringify(changes) })
+      setNotice('Permissões do funcionário atualizadas. As sessões anteriores foram encerradas.')
+      await loadProfiles()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar as permissões.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resetCrmProfilePassword(profile: CrmProfile) {
+    if (!token || crmSession?.role !== 'MASTER') return
+    if (!window.confirm(`Gerar um convite de troca de senha para ${profile.email}? As sessões atuais serão encerradas.`)) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const result = await request<{ setupToken: string }>(`/api/crm/profiles/${profile.id}/reset-password`, token, { method: 'POST', body: '{}' })
+      setProfileInviteLink(crmProfileInvitationUrl(result.setupToken))
+      setNotice('Convite de troca de senha criado. O link expira em 24 horas e invalida as sessões atuais.')
+      await loadProfiles()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível gerar o convite para o perfil.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveContact(tenant: Tenant, event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request(`/api/crm/tenants/${tenant.id}`, token, { method: 'PATCH', body: JSON.stringify({
+        businessName: String(data.get('businessName') ?? ''),
+        contactName: String(data.get('contactName') ?? ''),
+        email: String(data.get('email') ?? ''),
+        phone: String(data.get('phone') ?? ''),
+      }) })
+      setNotice('Cadastro do cliente atualizado.')
+      await loadTenants()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar o cadastro.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resetPassword(tenant: Tenant) {
+    if (!window.confirm(`Gerar um convite de troca de senha para ${tenant.contactName}? Os acessos atuais serão encerrados.`)) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const result = await request<{ setupToken: string }>(`/api/crm/tenants/${tenant.id}/reset-password`, token, { method: 'POST', body: '{}' })
+      setSetupLink(invitationUrl(result.setupToken))
+      setNotice('Convite de redefinição gerado. Ele será exibido somente agora e expira em 24 horas.')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível gerar o convite de redefinição.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function loadAudit(tenant: Tenant) {
+    if (auditTenant === tenant.id) {
+      setAuditTenant(undefined)
+      return
+    }
+    setBusy(true); setError('')
+    try {
+      const result = await request<{ events: TenantAuditEvent[] }>(`/api/crm/tenants/${tenant.id}/audit`, token)
+      setAuditLogs((current) => ({ ...current, [tenant.id]: result.events }))
+      setAuditTenant(tenant.id)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível carregar o histórico.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function setArchived(tenant: Tenant, archived: boolean) {
+    const action = archived ? 'arquivar o cadastro e cancelar o acesso' : 'restaurar o cadastro como suspenso'
+    if (!window.confirm(`Deseja ${action} de ${tenant.businessName}? Os dados do negócio serão preservados.`)) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request(`/api/crm/tenants/${tenant.id}/archive`, token, { method: 'POST', body: JSON.stringify({ archived }) })
+      setNotice(archived ? 'Cliente arquivado. Os dados foram preservados.' : 'Cadastro restaurado como suspenso.')
+      await Promise.all([loadTenants(), loadDashboard()])
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível alterar o cadastro.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function linkDatabase(tenant: Tenant, event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
     const databaseUrl = String(data.get('databaseUrl') ?? '').trim()
@@ -126,14 +419,19 @@ export default function CrmApp() {
       setNotice('Banco vinculado e migrations aplicadas. O cliente já pode entrar no aplicativo.')
       await loadTenants()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Não foi possível vincular o banco.')
-      await loadTenants().catch(() => undefined)
+      const message = cause instanceof Error ? cause.message : 'Não foi possível vincular o banco.'
+      setError(message)
+      try {
+        await loadTenants()
+      } catch {
+        setError(`${message} Não foi possível atualizar o estado do cliente; tente atualizar o CRM.`)
+      }
     } finally {
       setBusy(false)
     }
   }
 
-  async function updateSubscription(tenant: Tenant, event: FormEvent<HTMLFormElement>) {
+  async function updateSubscription(tenant: Tenant, event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
     setBusy(true); setError(''); setNotice('')
@@ -147,7 +445,7 @@ export default function CrmApp() {
         notes: String(data.get('notes') ?? '') || null,
       }) })
       setNotice('Assinatura atualizada.')
-      await loadTenants()
+      await Promise.all([loadTenants(), loadDashboard()])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar a assinatura.')
     } finally {
@@ -155,7 +453,76 @@ export default function CrmApp() {
     }
   }
 
-  async function addPayment(tenant: Tenant, event: FormEvent<HTMLFormElement>) {
+  async function sendBillingAlert(tenant: Tenant, event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request(`/api/crm/tenants/${tenant.id}/billing-alert`, token, {
+        method: 'POST',
+        body: JSON.stringify({ message: String(data.get('message') ?? '') }),
+      })
+      setNotice(`Aviso de cobrança enviado para ${tenant.businessName}.`)
+      await loadTenants()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível enviar o aviso de cobrança.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resolveBillingAlert(tenant: Tenant) {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request(`/api/crm/tenants/${tenant.id}/billing-alert`, token, { method: 'DELETE' })
+      setNotice(`Aviso de cobrança de ${tenant.businessName} resolvido.`)
+      await loadTenants()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível resolver o aviso de cobrança.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function sendAnnouncement(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (crmSession?.role !== 'MASTER') return
+    const form = event.currentTarget
+    const data = new FormData(form)
+    const audience = String(data.get('audience') ?? 'all')
+    const body = {
+      title: String(data.get('title') ?? ''),
+      message: String(data.get('message') ?? ''),
+      audience,
+      ...(audience === 'tenant' ? { tenantId: String(data.get('tenantId') ?? '') } : {}),
+    }
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const result = await request<{ recipientCount: number }>('/api/crm/notifications', token, { method: 'POST', body: JSON.stringify(body) })
+      form.reset()
+      setAnnouncementAudience('all')
+      setNotice(`Comunicado enviado para ${result.recipientCount} estabelecimento(s).`)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível enviar o comunicado.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resolvePlanRequest(planRequest: PlanChangeRequest, decision: 'APPROVE' | 'REJECT') {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request(`/api/crm/plan-requests/${planRequest.id}`, token, { method: 'PATCH', body: JSON.stringify({ decision }) })
+      setNotice(decision === 'APPROVE' ? `Plano ${planRequest.requestedPlanName} aprovado para ${planRequest.tenant.businessName}.` : `Solicitação de ${planRequest.tenant.businessName} recusada.`)
+      await Promise.all([loadPlanRequests(), loadTenants(), loadDashboard()])
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível resolver a solicitação de upgrade.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function addPayment(tenant: Tenant, event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
     setBusy(true); setError(''); setNotice('')
@@ -170,7 +537,7 @@ export default function CrmApp() {
         note: String(data.get('note') ?? '') || undefined,
       }) })
       setNotice('Pagamento registrado e vencimento atualizado.')
-      await loadTenants()
+      await Promise.all([loadTenants(), loadDashboard()])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível registrar o pagamento.')
     } finally {
@@ -182,87 +549,401 @@ export default function CrmApp() {
     localStorage.removeItem(tokenKey)
     setToken('')
     setTenants([])
+    setCrmSession(undefined)
+    setCrmProfiles([])
+    setDashboard(undefined)
+    setActiveView('home')
   }
 
-  if (!apiUrl) return <main className="crm-page"><section className="crm-login"><h1>CRM Brubar</h1><p>Configure a URL da API em VITE_API_URL para abrir o CRM.</p></section></main>
-  if (!token) return <main className="crm-page"><form className="crm-login" onSubmit={(event) => void login(event)}>
+  const visibleTenants = tenants.filter((tenant) => `${tenant.businessName} ${tenant.contactName} ${tenant.email} ${tenant.phone}`.toLowerCase().includes(clientSearch.trim().toLowerCase()))
+  const viewDetails: Record<CrmView, { title: string; description: string }> = {
+    home: { title: 'Visão geral', description: 'Indicadores de assinaturas, recebimentos, cancelamentos e suporte.' },
+    tickets: { title: 'Tickets', description: 'Atenda os clientes e acompanhe cada conversa em um só lugar.' },
+    clients: { title: 'Clientes', description: 'Cadastros, assinaturas, acessos e bancos dos estabelecimentos.' },
+    team: { title: 'Equipe', description: 'Gerencie os acessos e as permissões dos funcionários do CRM.' },
+    communications: { title: 'Comunicados', description: 'Envie notificações aos estabelecimentos e acompanhe upgrades solicitados.' },
+    settings: { title: 'Configurações', description: 'Personalize a aparência e os recursos de uso do CRM.' },
+  }
+
+  if (!apiUrl) return <main className={`crm-page ${darkMode ? 'crm-theme-dark' : ''}`}><section className="crm-login"><h1>CRM Brubar</h1><p>Configure a URL da API em VITE_API_URL para abrir o CRM.</p></section></main>
+  if (!token) return <main className={`crm-page ${darkMode ? 'crm-theme-dark' : ''}`}><form className="crm-login" onSubmit={(event) => void login(event)}>
     <div className="crm-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div>
     <p className="eyebrow">PAINEL DO PROPRIETÁRIO</p><h1>CRM de assinaturas</h1>
-    <p className="crm-muted">Acesse para cadastrar clientes, controlar vencimentos e vincular os bancos dedicados do Render.</p>
-    <label>E-mail administrativo<input type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>
+    <p className="crm-muted">Área administrativa separada do aplicativo Brubar. Entre com o perfil mestre ou um perfil autorizado do CRM.</p>
+    <label>E-mail do perfil<input type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>
     <label>Senha<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
     {error && <p className="crm-error">{error}</p>}
     <button className="confirm-button" disabled={busy}>{busy ? 'Entrando...' : 'Entrar no CRM'} <ArrowRight size={17} /></button>
   </form></main>
+  if (!crmSession) return <main className={`crm-page ${darkMode ? 'crm-theme-dark' : ''}`}><section className="crm-login"><h1>Validando acesso</h1><p className="crm-muted">Verificando as permissões desta conta...</p>{error && <p className="crm-error">{error}</p>}</section></main>
+  if (crmSession.role !== 'MASTER') return <CrmStaffWorkspace token={token} session={crmSession} onLogout={logout} darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />
 
-  const activeCount = tenants.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE').length
-  const trialCount = tenants.filter((tenant) => tenant.subscriptionStatus === 'TRIAL').length
-  const overdueCount = tenants.filter((tenant) => tenant.subscriptionStatus === 'PAST_DUE').length
-  const monthlyRevenue = tenants.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE').reduce((total, tenant) => total + tenant.monthlyAmountCents, 0)
+  return <main className={`crm-page crm-dashboard crm-shell ${darkMode ? 'crm-theme-dark' : ''} ${compactMode ? 'crm-compact' : ''} ${highContrast ? 'crm-high-contrast' : ''}`}>
+    <CrmSidebar session={crmSession} activeView={activeView} onNavigate={setActiveView} onLogout={logout} />
+    <div className="crm-main">
+      <header className="crm-header crm-topbar">
+        <div><p className="eyebrow">ADMINISTRAÇÃO BRUBAR</p><h1>{viewDetails[activeView].title}</h1><p className="crm-muted">{viewDetails[activeView].description}</p></div>
+        <div className="crm-topbar-profile"><Crown size={16} /><span>{crmSession.email}</span></div>
+      </header>
+      {error && <p className="crm-banner error">{error}</p>}
+      {notice && <p className="crm-banner success">{notice}</p>}
+      {setupLink && <section className="crm-invitation">
+        <div><strong>Convite de senha — disponível somente nesta sessão</strong><span>Não enviamos este link por e-mail. Copie-o e envie manualmente ao responsável por um canal seguro. Expira em 24 horas e só pode ser usado uma vez.</span></div>
+        <input aria-label="Link seguro de definição de senha" readOnly value={setupLink} onFocus={(event) => event.currentTarget.select()} />
+        <button className="secondary-action" onClick={() => void navigator.clipboard.writeText(setupLink).then(() => setNotice('Convite copiado.')).catch(() => setError('Não foi possível acessar a área de transferência.'))}><Copy size={15} /> Copiar convite</button>
+        <button className="secondary-action" onClick={() => setSetupLink('')}>Fechar</button>
+      </section>}
+      {profileInviteLink && <section className="crm-invitation crm-profile-invitation">
+        <div><strong>Convite para o novo perfil do CRM</strong><span>Não enviamos este link por e-mail. Copie-o e envie manualmente por um canal seguro. Expira em 24 horas e só pode ser usado uma vez.</span></div>
+        <input aria-label="Convite de perfil do CRM" readOnly value={profileInviteLink} onFocus={(event) => event.currentTarget.select()} />
+        <button className="secondary-action" onClick={() => void navigator.clipboard.writeText(profileInviteLink).then(() => setNotice('Convite do CRM copiado.')).catch(() => setError('Não foi possível acessar a área de transferência.'))}><Copy size={15} /> Copiar convite</button>
+        <button className="secondary-action" onClick={() => setProfileInviteLink('')}>Fechar</button>
+      </section>}
 
-  return <main className="crm-page crm-dashboard">
-    <header className="crm-header"><div><p className="eyebrow">ADMINISTRAÇÃO BRUBAR</p><h1>Clientes e assinaturas</h1><p className="crm-muted">CRM manual: acompanhe os clientes e mantenha cada banco isolado no Render.</p></div><div className="crm-header-actions"><button className="secondary-action" onClick={() => void loadTenants()} disabled={busy}><RefreshCw size={15} /> Atualizar</button><button className="secondary-action" onClick={logout}><LogOut size={15} /> Sair</button></div></header>
-    {error && <p className="crm-banner error">{error}</p>}{notice && <p className="crm-banner success">{notice}</p>}
-    <section className="crm-metrics"><article><span>Clientes cadastrados</span><strong>{tenants.length}</strong></article><article><span>Assinaturas ativas</span><strong>{activeCount}</strong></article><article><span>Em teste</span><strong>{trialCount}</strong></article><article><span>Em atraso</span><strong>{overdueCount}</strong></article><article><span>Receita mensal ativa</span><strong>{money(monthlyRevenue)}</strong></article></section>
-    <section className="crm-panel"><div className="crm-section-title"><div><h2><Plus size={18} /> Novo cliente</h2><p>Crie o cadastro e as credenciais de acesso. O banco será vinculado após a criação manual no Render.</p></div></div>
-      <form className="crm-form" onSubmit={(event) => void createTenant(event)}>
-        <label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label>
-        <label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label>
-        <label>Senha inicial (10+ caracteres)<input name="password" type="password" minLength={10} maxLength={128} required /></label><label>Plano<input name="planName" defaultValue="Mensal" maxLength={80} required /></label>
-        <label>Valor mensal (R$)<input name="monthlyAmount" type="number" min="0" step="0.01" defaultValue="0" required /></label><label>Dias de teste<input name="trialDays" type="number" min="0" max="90" defaultValue="14" required /></label>
-        <label className="crm-full">Observações<textarea name="notes" rows={2} maxLength={2000} /></label>
-        <button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Cadastrar cliente'} <Plus size={17} /></button>
-      </form>
-    </section>
-    <section className="crm-client-list"><div className="crm-section-title"><div><h2>Carteira de clientes</h2><p>{tenants.length} cadastro(s)</p></div></div>
-      {!tenants.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>CRM pronto para começar</strong><span>Cadastre o primeiro estabelecimento acima.</span></div>}
-      {tenants.map((tenant) => {
-        const status = tenant.subscriptionStatus as SubscriptionStatus
-        const isOpen = expanded === tenant.id
-        const canLinkDatabase = tenant.databaseStatus === 'PENDING_DATABASE' || tenant.databaseStatus === 'FAILED'
-        const legacyOwner = tenants.find((item) => item.legacyImportKey === 'legacy-data')
-        const canImportLegacy = !legacyOwner || legacyOwner.id === tenant.id
-        return <article className="crm-client" key={tenant.id}>
-          <div className="crm-client-summary">
-            <div className="crm-client-name"><span className={`crm-status status-${status.toLowerCase()}`}>{statusNames[status] ?? status}</span><h3>{tenant.businessName}</h3><span>{tenant.contactName} · {tenant.email} · {tenant.phone}</span></div>
-            <div className="crm-client-plan"><strong>{tenant.planName}</strong><span>{money(tenant.monthlyAmountCents)}/mês</span></div>
-            <div className="crm-client-due"><span>Próximo vencimento</span><strong>{dateLabel(tenant.nextDueAt ?? tenant.trialEndsAt)}</strong></div>
-            <div className={`crm-db-state db-${tenant.databaseStatus.toLowerCase()}`}><Database size={16} /><span>{tenant.databaseStatus === 'ACTIVE' ? 'Banco vinculado' : tenant.databaseStatus === 'FAILED' ? 'Falha no vínculo' : tenant.databaseStatus === 'LINKING' ? 'Vinculando...' : 'Aguardando banco'}</span></div>
-            <button className="secondary-action" onClick={() => setExpanded(isOpen ? undefined : tenant.id)}>{isOpen ? 'Fechar' : 'Gerenciar'}</button>
+      {activeView === 'home' && <CrmOverview dashboard={dashboard} />}
+      {activeView === 'tickets' && <CrmSupportTickets token={token} autoRefresh={autoRefreshTickets} />}
+      {activeView === 'communications' && crmSession.role === 'MASTER' && <section className="crm-communications-grid">
+        <section className="crm-panel crm-announcement-panel">
+          <div className="crm-section-title"><div><h2><Bell size={18} /> Enviar notificação</h2><p>O comunicado aparece na central de notificações do Brubar, não como cobrança.</p></div></div>
+          <form className="crm-announcement-form" onSubmit={(event) => void sendAnnouncement(event)}>
+            <label>Destinatários<select name="audience" value={announcementAudience} onChange={(event) => setAnnouncementAudience(event.target.value as 'all' | 'tenant')}><option value="all">Todos os clientes ativos</option><option value="tenant">Um cliente específico</option></select></label>
+            {announcementAudience === 'tenant' && <label>Cliente<select name="tenantId" required defaultValue=""><option value="" disabled>Selecione um cliente</option>{tenants.filter((tenant) => !tenant.archivedAt && tenant.databaseStatus === 'ACTIVE').map((tenant) => <option key={tenant.id} value={tenant.id}>{tenant.businessName} · {tenant.email}</option>)}</select></label>}
+            <label>Título<input name="title" maxLength={100} required /></label>
+            <label>Mensagem<textarea name="message" rows={5} maxLength={2000} required /></label>
+            <button className="confirm-button" disabled={busy || !tenants.some((tenant) => !tenant.archivedAt && tenant.databaseStatus === 'ACTIVE')}>{busy ? 'Enviando...' : 'Enviar comunicado'} <Bell size={16} /></button>
+          </form>
+        </section>
+        <section className="crm-panel crm-upgrade-requests">
+          <div className="crm-section-title"><div><h2><ArrowRight size={18} /> Solicitações de upgrade</h2><p>A aprovação atualiza o plano e o valor mensal; não processa pagamentos.</p></div></div>
+          {!planRequests.length && <div className="crm-empty"><ShieldCheck size={24} /><strong>Nenhuma solicitação pendente</strong><span>Novos pedidos de upgrade aparecerão aqui.</span></div>}
+          {planRequests.map((planRequest) => <article className="crm-upgrade-request" key={planRequest.id}>
+            <div><strong>{planRequest.tenant.businessName}</strong><span>{planRequest.tenant.contactName} · {planRequest.tenant.email}</span><small>{planRequest.tenant.planName} ({money(planRequest.tenant.monthlyAmountCents)}/mês) → {planRequest.requestedPlanName} ({money(planRequest.requestedMonthlyAmountCents)}/mês)</small><small>Solicitado em {new Date(planRequest.requestedAt).toLocaleString('pt-BR')}</small></div>
+            <div><button className="confirm-button" disabled={busy} onClick={() => void resolvePlanRequest(planRequest, 'APPROVE')}>Aprovar</button><button className="secondary-action" disabled={busy} onClick={() => void resolvePlanRequest(planRequest, 'REJECT')}>Recusar</button></div>
+          </article>)}
+        </section>
+      </section>}
+      {activeView === 'clients' && <>
+        <section className="crm-panel">
+          <div className="crm-section-title"><div><h2><Plus size={18} /> Novo cliente</h2><p>Crie o acesso do estabelecimento. O responsável define a senha pelo convite; o banco é vinculado após a criação manual no Render.</p></div></div>
+          <form className="crm-form" onSubmit={(event) => void createTenant(event)}>
+            <label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label>
+            <label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label>
+            <label>Plano<select name="planName" defaultValue="Essencial" onChange={updatePlanAmount}>{planOptions.map((plan) => <option key={plan.value} value={plan.value}>{plan.label}</option>)}</select></label>
+            <label>Valor mensal (R$)<input name="monthlyAmount" type="number" min="0" step="0.01" defaultValue="49.90" required /></label><label>Dias de teste<input name="trialDays" type="number" min="0" max="90" defaultValue="14" required /></label>
+            <label className="crm-full">Observações<textarea name="notes" rows={2} maxLength={2000} /></label>
+            <button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Cadastrar cliente'} <Plus size={17} /></button>
+          </form>
+          <p className="crm-plan-note">Os planos Essencial, Pro e Premium usam os valores da tabela de assinatura. Recursos identificados como “em breve” ainda não estão disponíveis no produto.</p>
+        </section>
+        <section className="crm-client-list">
+          <div className="crm-section-title crm-client-list-heading"><div><h2><Store size={18} /> Carteira de clientes</h2><p>{tenants.length} cadastro(s)</p></div>
+            <label className="crm-search"><Search size={16} /><input type="search" aria-label="Buscar clientes" placeholder="Buscar por nome, contato ou e-mail" value={clientSearch} onChange={(event) => setClientSearch(event.target.value)} /></label>
           </div>
-          {isOpen && <div className="crm-client-details">
-            <form className="crm-subscription-form" onSubmit={(event) => void updateSubscription(tenant, event)}>
-              <h4>Assinatura e controle de acesso</h4>
-              <label>Plano<input name="planName" defaultValue={tenant.planName} required /></label><label>Valor mensal (R$)<input name="monthlyAmount" type="number" min="0" step="0.01" defaultValue={(tenant.monthlyAmountCents / 100).toFixed(2)} required /></label>
-              <label>Status<select name="subscriptionStatus" defaultValue={status}>{Object.entries(statusNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></label>
-              <label>Fim do teste<input name="trialEndsAt" type="datetime-local" defaultValue={dateInput(tenant.trialEndsAt)} /></label>
-              <label>Próximo vencimento<input name="nextDueAt" type="datetime-local" defaultValue={dateInput(tenant.nextDueAt)} /></label>
-              <label className="crm-full">Observações<textarea name="notes" rows={2} defaultValue={tenant.notes ?? ''} maxLength={2000} /></label>
-              <button className="secondary-action crm-full" disabled={busy}>Salvar assinatura</button>
-            </form>
-            <form className="crm-database-form" onSubmit={(event) => void linkDatabase(tenant, event)}>
-              <h4><Database size={16} /> Banco PostgreSQL do cliente</h4>
-              <p>Crie um PostgreSQL no Render na mesma região da API. Em Connect, copie a <strong>Internal Database URL</strong> e cole aqui. Ela será enviada à API por HTTPS, criptografada no cadastro e nunca exibida novamente.</p>
-              <label>URL interna do PostgreSQL<input name="databaseUrl" type="password" autoComplete="new-password" placeholder="postgresql://..." minLength={30} maxLength={2000} required /></label>
-              {tenant.databaseStatus === 'FAILED' && <p>O vínculo falhou. Corrija a causa no Render e tente novamente com o mesmo ID reservado.</p>}
-              {canLinkDatabase && canImportLegacy && <label className="crm-checkbox"><input type="checkbox" name="copyLegacyData" defaultChecked={tenant.legacyImportKey === 'legacy-data'} /> Importar dados antigos do banco compartilhado para meu estabelecimento (use somente na conta Brubar antiga)</label>}
-              {!canImportLegacy && <p>Os dados antigos já foram reservados para {legacyOwner?.businessName}.</p>}
-              <button className="secondary-action" disabled={busy || !canLinkDatabase}>{tenant.databaseStatus === 'ACTIVE' ? 'Banco vinculado' : tenant.databaseStatus === 'LINKING' ? 'Vinculando...' : 'Vincular banco e aplicar migrations'} <ArrowRight size={15} /></button>
-            </form>
-            <form className="crm-payment-form" onSubmit={(event) => void addPayment(tenant, event)}>
-              <h4>Registrar pagamento manual</h4>
-              <label>Valor (R$)<input name="amount" type="number" min="0.01" step="0.01" defaultValue={(tenant.monthlyAmountCents / 100).toFixed(2)} required /></label>
-              <label>Meio<select name="method"><option value="PIX">PIX</option><option value="TRANSFER">Transferência</option><option value="CASH">Dinheiro</option><option value="OTHER">Outro</option></select></label>
-              <label>Pago em<input name="paidAt" type="datetime-local" defaultValue={dateInput(new Date().toISOString())} required /></label>
-              <label>Válido até<input name="periodEndsAt" type="datetime-local" defaultValue={dateInput(tenant.nextDueAt)} required /></label>
-              <label>Referência<input name="reference" maxLength={120} placeholder="Comprovante/identificador" /></label>
-              <label>Observação<input name="note" maxLength={1000} /></label>
-              <button className="secondary-action" disabled={busy}>Registrar e ativar até o vencimento</button>
-              {!!tenant.payments?.length && <div className="crm-payment-history"><strong>Últimos pagamentos</strong>{tenant.payments.map((payment) => <span key={payment.id}>{dateLabel(payment.paidAt)} · {money(payment.amountCents)} · até {dateLabel(payment.periodEndsAt)}</span>)}</div>}
-            </form>
-          </div>}
-        </article>
-      })}
+          {!visibleTenants.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>{tenants.length ? 'Nenhum resultado' : 'CRM pronto para começar'}</strong><span>{tenants.length ? 'Tente outro nome ou e-mail.' : 'Cadastre o primeiro estabelecimento acima.'}</span></div>}
+          {visibleTenants.map((tenant) => {
+            const status = tenant.subscriptionStatus as SubscriptionStatus
+            const isOpen = expanded === tenant.id
+            const canLinkDatabase = tenant.databaseStatus === 'PENDING_DATABASE' || tenant.databaseStatus === 'FAILED'
+            const legacyOwner = tenants.find((item) => item.legacyImportKey === 'legacy-data')
+            const canImportLegacy = !legacyOwner || legacyOwner.id === tenant.id
+            return <article className="crm-client" key={tenant.id}>
+              <div className="crm-client-summary">
+                <div className="crm-client-name"><span className={`crm-status status-${status.toLowerCase()}`}>{tenant.archivedAt ? 'Arquivada' : statusNames[status] ?? status}</span><h3>{tenant.businessName}</h3><span>{tenant.contactName} · {tenant.email} · {tenant.phone}</span></div>
+                <div className="crm-client-plan"><strong>{tenant.planName}</strong><span>{money(tenant.monthlyAmountCents)}/mês</span></div>
+                <div className="crm-client-due"><span>Próximo vencimento</span><strong>{dateLabel(tenant.nextDueAt ?? tenant.trialEndsAt)}</strong></div>
+                <div className={`crm-db-state db-${tenant.databaseStatus.toLowerCase()}`}><Database size={16} /><span>{tenant.databaseStatus === 'ACTIVE' ? 'Banco vinculado' : tenant.databaseStatus === 'FAILED' ? 'Falha no vínculo' : tenant.databaseStatus === 'LINKING' ? 'Vinculando...' : 'Aguardando banco'}</span></div>
+                <button className="secondary-action" onClick={() => setExpanded(isOpen ? undefined : tenant.id)}>{isOpen ? 'Fechar' : 'Gerenciar'}</button>
+              </div>
+              {isOpen && <div className="crm-client-details">
+                <form className="crm-contact-form" onSubmit={(event) => void saveContact(tenant, event)}>
+                  <h4>Cadastro do cliente</h4>
+                  <label>Estabelecimento<input name="businessName" defaultValue={tenant.businessName} maxLength={120} required /></label>
+                  <label>Responsável<input name="contactName" defaultValue={tenant.contactName} maxLength={120} required /></label>
+                  <label>E-mail de acesso<input name="email" type="email" defaultValue={tenant.email} maxLength={254} required /></label>
+                  <label>Telefone<input name="phone" type="tel" defaultValue={tenant.phone} maxLength={40} required /></label>
+                  <button className="secondary-action crm-full" disabled={busy}>Salvar cadastro</button>
+                </form>
+                <section className="crm-admin-actions">
+                  <h4><UserRoundKey size={16} /> Acesso do cliente</h4>
+                  <p>A redefinição encerra as sessões atuais e cria um link de uso único. O Brubar nunca mostra a senha existente.</p>
+                  <button className="secondary-action" disabled={busy || Boolean(tenant.archivedAt)} onClick={() => void resetPassword(tenant)}><UserRoundKey size={15} /> Gerar link de redefinição</button>
+                  <p>O acesso temporário ao painel só pode ser iniciado pela conversa de um ticket autorizado pelo cliente.</p>
+                  <button className="secondary-action" disabled={busy} onClick={() => void loadAudit(tenant)}><Activity size={15} /> {auditTenant === tenant.id ? 'Fechar histórico' : 'Histórico administrativo'}</button>
+                  <button className="secondary-action" disabled={busy} onClick={() => void setArchived(tenant, !tenant.archivedAt)}>
+                    {tenant.archivedAt ? <><RotateCcw size={15} /> Restaurar cadastro</> : <><Archive size={15} /> Arquivar e cancelar</>}
+                  </button>
+                </section>
+                {auditTenant === tenant.id && <section className="crm-audit-list">
+                  <h4>Ações recentes</h4>
+                  {!auditLogs[tenant.id]?.length && <p>Nenhuma ação registrada.</p>}
+                  {auditLogs[tenant.id]?.map((event) => <article key={event.id}>
+                    <strong>{event.action.replace(/\./g, ' · ')}</strong>
+                    <span>{new Date(event.createdAt).toLocaleString('pt-BR')} · {event.actorEmail}</span>
+                    {event.details !== null && event.details !== undefined && <small>{JSON.stringify(event.details)}</small>}
+                  </article>)}
+                </section>}
+                <section className="crm-public-menu">
+                  <h4>Cardápio digital e QR Code</h4>
+                  <QRCodeSVG value={`${window.location.origin}/menu/${tenant.publicSlug}`} size={152} level="M" />
+                  <a href={`/menu/${tenant.publicSlug}`} target="_blank" rel="noreferrer">Abrir cardápio público</a>
+                  <button className="secondary-action" onClick={() => void navigator.clipboard.writeText(`${window.location.origin}/menu/${tenant.publicSlug}`).then(() => setNotice('Link do cardápio copiado.')).catch(() => setError('Não foi possível acessar a área de transferência.'))}><Copy size={15} /> Copiar link</button>
+                  {tenant.databaseStatus !== 'ACTIVE' && <p>O link ficará disponível ao público depois que o banco do cliente estiver vinculado e a assinatura ativa.</p>}
+                </section>
+                <form className="crm-subscription-form" onSubmit={(event) => void updateSubscription(tenant, event)}>
+                  <h4>Assinatura e controle de acesso</h4>
+                  <label>Plano<select name="planName" defaultValue={tenant.planName} onChange={updatePlanAmount}>{!planOptions.some((plan) => plan.value === tenant.planName) && <option value={tenant.planName}>{tenant.planName} (legado)</option>}{planOptions.map((plan) => <option key={plan.value} value={plan.value}>{plan.label}</option>)}</select></label><label>Valor mensal (R$)<input name="monthlyAmount" type="number" min="0" step="0.01" defaultValue={(tenant.monthlyAmountCents / 100).toFixed(2)} required /></label>
+                  <label>Status<select name="subscriptionStatus" defaultValue={status}>{Object.entries(statusNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></label>
+                  <label>Fim do teste<input name="trialEndsAt" type="datetime-local" defaultValue={dateInput(tenant.trialEndsAt)} /></label>
+                  <label>Próximo vencimento<input name="nextDueAt" type="datetime-local" defaultValue={dateInput(tenant.nextDueAt)} /></label>
+                  <label className="crm-full">Observações<textarea name="notes" rows={2} defaultValue={tenant.notes ?? ''} maxLength={2000} /></label>
+                  <button className="secondary-action crm-full" disabled={busy}>Salvar assinatura</button>
+                </form>
+                <section className="crm-billing-alert">
+                  <h4>Aviso de cobrança no Brubar</h4>
+                  <p>Este aviso aparece fixo na tela do cliente, separado da central de notificações, até ser resolvido.</p>
+                  {tenant.billingAlertMessage && <div className="crm-billing-alert-preview"><strong>Ativo desde {dateLabel(tenant.billingAlertCreatedAt)}</strong><span>{tenant.billingAlertMessage}</span><button type="button" className="secondary-action" disabled={busy} onClick={() => void resolveBillingAlert(tenant)}>Marcar como resolvido</button></div>}
+                  <form onSubmit={(event) => void sendBillingAlert(tenant, event)}>
+                    <label>Mensagem de cobrança<textarea name="message" rows={3} maxLength={1000} defaultValue={tenant.billingAlertMessage ?? ''} required /></label>
+                    <button className="secondary-action" disabled={busy || Boolean(tenant.archivedAt)}>{tenant.billingAlertMessage ? 'Atualizar aviso' : 'Enviar aviso de cobrança'}</button>
+                  </form>
+                </section>
+                <form className="crm-database-form" onSubmit={(event) => void linkDatabase(tenant, event)}>
+                  <h4><Database size={16} /> Banco PostgreSQL do cliente</h4>
+                  <p>{import.meta.env.DEV ? <>Em desenvolvimento, use somente a URL de um PostgreSQL local em <strong>localhost</strong>. Em produção, crie o banco no Render na mesma região da API e use a <strong>Internal Database URL</strong>. A URL é enviada à API, criptografada no cadastro e nunca exibida novamente.</> : <>Crie um PostgreSQL no Render na mesma região da API. Em Connect, copie a <strong>Internal Database URL</strong> e cole aqui. Ela será enviada à API por HTTPS, criptografada no cadastro e nunca exibida novamente.</>}</p>
+                  <label>URL interna do PostgreSQL<input name="databaseUrl" type="password" autoComplete="new-password" placeholder="postgresql://..." minLength={30} maxLength={2000} required /></label>
+                  {tenant.databaseStatus === 'FAILED' && <p>O vínculo falhou. Corrija a causa no Render e tente novamente com o mesmo ID reservado.</p>}
+                  {canLinkDatabase && canImportLegacy && <label className="crm-checkbox"><input type="checkbox" name="copyLegacyData" defaultChecked={tenant.legacyImportKey === 'legacy-data'} /> Importar dados antigos do banco compartilhado para meu estabelecimento (use somente na conta Brubar antiga)</label>}
+                  {!canImportLegacy && <p>Os dados antigos já foram reservados para {legacyOwner?.businessName}.</p>}
+                  <button className="secondary-action" disabled={busy || !canLinkDatabase}>{tenant.databaseStatus === 'ACTIVE' ? 'Banco vinculado' : tenant.databaseStatus === 'LINKING' ? 'Vinculando...' : 'Vincular banco e aplicar migrations'} <ArrowRight size={15} /></button>
+                </form>
+                <form className="crm-payment-form" onSubmit={(event) => void addPayment(tenant, event)}>
+                  <h4>Registrar pagamento manual</h4>
+                  <label>Valor (R$)<input name="amount" type="number" min="0.01" step="0.01" defaultValue={(tenant.monthlyAmountCents / 100).toFixed(2)} required /></label>
+                  <label>Meio<select name="method"><option value="PIX">PIX</option><option value="TRANSFER">Transferência</option><option value="CASH">Dinheiro</option><option value="OTHER">Outro</option></select></label>
+                  <label>Pago em<input name="paidAt" type="datetime-local" defaultValue={dateInput(new Date().toISOString())} required /></label>
+                  <label>Válido até<input name="periodEndsAt" type="datetime-local" defaultValue={dateInput(tenant.nextDueAt)} required /></label>
+                  <label>Referência<input name="reference" maxLength={120} placeholder="Comprovante/identificador" /></label>
+                  <label>Observação<input name="note" maxLength={1000} /></label>
+                  <button className="secondary-action" disabled={busy}>Registrar e ativar até o vencimento</button>
+                  {!!tenant.payments?.length && <div className="crm-payment-history"><strong>Últimos pagamentos</strong>{tenant.payments.map((payment) => <span key={payment.id}>{dateLabel(payment.paidAt)} · {money(payment.amountCents)} · até {dateLabel(payment.periodEndsAt)}</span>)}</div>}
+                </form>
+              </div>}
+            </article>
+          })}
+        </section>
+      </>}
+      {activeView === 'team' && <section className="crm-panel crm-profiles-panel">
+        <div className="crm-section-title"><div><h2><Crown size={18} /> Acessos da equipe</h2><p>Somente o perfil mestre cria e gerencia funcionários. A API valida cada permissão.</p></div></div>
+        <div className="crm-profile-master"><Crown size={17} /><div><span>Perfil mestre</span><strong>{crmSession.email}</strong></div><span className="crm-profile-badge">Mestre</span></div>
+        <form className="crm-profile-form" onSubmit={(event) => void createCrmProfile(event)}>
+          <label>Nome do funcionário<input name="name" maxLength={120} required /></label>
+          <label>E-mail<input name="email" type="email" maxLength={254} required /></label>
+          <label>Permissão<select name="role" defaultValue="OPERATIONS"><option value="OPERATIONS">Cadastro e suporte</option><option value="SUPPORT">Somente suporte</option></select></label>
+          <button className="confirm-button" disabled={busy}>{busy ? 'Criando...' : 'Criar acesso de funcionário'} <UserPlus size={17} /></button>
+        </form>
+        <div className="crm-profile-list">
+          {!crmProfiles.length && <p>Nenhum funcionário adicional criado.</p>}
+          {crmProfiles.map((profile) => <article key={profile.id}>
+            <div><strong>{profile.name}</strong><span>{profile.email}</span></div>
+            <span className={`crm-profile-badge ${profile.active ? '' : 'is-inactive'}`}>{!profile.active ? 'Desativado' : profile.setupTokenExpiresAt ? 'Senha pendente' : profile.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</span>
+            <select className="crm-profile-role-select" aria-label={`Permissão de ${profile.name}`} value={profile.role} disabled={busy || !profile.active} onChange={(event) => void updateCrmProfile(profile, { role: event.target.value as CrmProfile['role'] })}><option value="OPERATIONS">Cadastro e suporte</option><option value="SUPPORT">Somente suporte</option></select>
+            <button className="crm-profile-reset" disabled={busy} onClick={() => void resetCrmProfilePassword(profile)}><UserRoundKey size={14} /> Redefinir senha</button>
+            <button className="crm-profile-reset" disabled={busy} onClick={() => void updateCrmProfile(profile, { active: !profile.active })}>{profile.active ? 'Desativar' : 'Reativar'}</button>
+          </article>)}
+        </div>
+      </section>}
+      {activeView === 'settings' && <CrmSettingsPanel darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />}
+    </div>
+  </main>
+}
+
+function CrmSidebar({ session, activeView, onNavigate, onLogout }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void }) {
+  const entries = [
+    { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
+    { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
+    { id: 'clients' as const, label: 'Clientes', icon: <Store size={18} />, visible: session.role !== 'SUPPORT' },
+    { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
+    { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
+    { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+  ]
+  return <aside className="crm-sidebar">
+    <a className="crm-sidebar-brand" href="/crm" aria-label="Brubar CRM início"><span className="crm-sidebar-mark">B</span><span>BRU<b>BAR!</b><small>PAINEL DE GESTÃO</small></span></a>
+    <div className="crm-sidebar-caption">MENU PRINCIPAL</div>
+    <nav className="crm-sidebar-nav" aria-label="Navegação do CRM">
+      {entries.filter((entry) => entry.visible).map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span></button>)}
+    </nav>
+    <div className="crm-sidebar-bottom">
+      <div className="crm-sidebar-identity"><span className="crm-sidebar-avatar">{session.name.slice(0, 1).toUpperCase()}</span><div><strong>{session.name}</strong><small>{session.role === 'MASTER' ? 'Perfil mestre' : session.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</small></div></div>
+      <button className="crm-sidebar-logout" type="button" onClick={onLogout}><LogOut size={17} /><span>Sair da conta</span></button>
+    </div>
+  </aside>
+}
+
+function CrmOverview({ dashboard }: { dashboard?: CrmDashboard }) {
+  if (!dashboard) return <section className="crm-panel crm-dashboard-loading"><Activity size={20} /><span>Carregando os indicadores...</span></section>
+  return <>
+    <section className="crm-overview-metrics">
+      <article><span>Assinaturas ativas</span><strong>{dashboard.metrics.activeTenants}</strong><small>Com acesso vigente</small></article>
+      <article><span>Receita recorrente mensal</span><strong>{money(dashboard.metrics.monthlyRecurringRevenueCents)}</strong><small>Previsão baseada nas assinaturas ativas</small></article>
+      <article><span>Recebido em 12 meses</span><strong>{money(dashboard.metrics.subscriptionRevenueCents)}</strong><small>Pagamentos registrados no CRM</small></article>
+      <article><span>Cancelamentos em 12 meses</span><strong>{dashboard.metrics.cancellations}</strong><small>Assinaturas canceladas no período</small></article>
+      <article><span>Tickets em aberto</span><strong>{dashboard.metrics.openTickets}</strong><small>Abertos, em atendimento ou aguardando</small></article>
     </section>
+    <div className="crm-dashboard-section-heading"><div><p className="eyebrow">ACOMPANHAMENTO</p><h2>Indicadores dos últimos 12 meses</h2></div><span>Atualiza automaticamente</span></div>
+    <section className="crm-dashboard-charts">
+      <CrmMonthlyChart title="Recebimentos de assinaturas" description="Valores pagos e registrados no CRM" months={dashboard.months} valueKey="subscriptionRevenueCents" tone="revenue" />
+      <CrmMonthlyChart title="Atividade de tickets" description="Novos tickets recebidos por mês" months={dashboard.months} valueKey="tickets" tone="tickets" />
+      <CrmMonthlyChart title="Cancelamentos" description={`${dashboard.metrics.cancellations} cancelamento(s) de assinatura no período`} months={dashboard.months} valueKey="cancellations" tone="cancellations" />
+    </section>
+    <p className="crm-dashboard-disclaimer"><ChartNoAxesColumnIncreasing size={16} /> Este painel mostra a receita de assinaturas do Brubar, não lucro líquido. As vendas dos estabelecimentos ficam em bancos separados e não são agregadas aqui.</p>
+  </>
+}
+
+function CrmMonthlyChart({ title, description, months, valueKey, tone }: { title: string; description: string; months: DashboardMonth[]; valueKey: 'subscriptionRevenueCents' | 'tickets' | 'cancellations'; tone: 'revenue' | 'tickets' | 'cancellations' }) {
+  const maximum = Math.max(1, ...months.map((month) => month[valueKey]))
+  const formatValue = (value: number) => valueKey === 'subscriptionRevenueCents'
+    ? new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', notation: 'compact', maximumFractionDigits: 1 }).format(value / 100)
+    : String(value)
+  return <article className={`crm-chart-card crm-chart-${tone}`}>
+    <div className="crm-chart-heading"><div><h3>{title}</h3><p>{description}</p></div></div>
+    <div className="crm-chart-plot" role="img" aria-label={`${title}, por mês`}>
+      {months.map((month) => {
+        const value = month[valueKey]
+        const height = value ? Math.max(8, value / maximum * 100) : 2
+        return <div className="crm-chart-column" key={month.key} title={`${month.label}: ${valueKey === 'subscriptionRevenueCents' ? money(value) : value}`}>
+          <span className="crm-chart-value">{formatValue(value)}</span>
+          <div className="crm-chart-track">{value > 0 && <span className="crm-chart-bar" style={{ height: `${height}%` }} />}</div>
+          <span className="crm-chart-month">{month.label}</span>
+        </div>
+      })}
+    </div>
+  </article>
+}
+
+function CrmSettingsPanel({ darkMode, setDarkMode, compactMode, setCompactMode, highContrast, setHighContrast, autoRefreshTickets, setAutoRefreshTickets }: { darkMode: boolean; setDarkMode: (value: boolean) => void; compactMode: boolean; setCompactMode: (value: boolean) => void; highContrast: boolean; setHighContrast: (value: boolean) => void; autoRefreshTickets: boolean; setAutoRefreshTickets: (value: boolean) => void }) {
+  function resetPreferences() {
+    setDarkMode(false)
+    setCompactMode(false)
+    setHighContrast(false)
+    setAutoRefreshTickets(true)
+  }
+  return <div className="crm-settings-grid">
+    <section className="crm-panel crm-settings-panel">
+      <div className="crm-section-title"><div><h2><Settings size={18} /> Preferências de visualização</h2><p>As preferências ficam salvas neste navegador para a sua conta.</p></div></div>
+      <div className="crm-theme-control"><div><strong>Tema do CRM</strong><span>Escolha uma aparência confortável para trabalhar.</span></div><div className="crm-theme-options"><button type="button" className={!darkMode ? 'is-selected' : ''} onClick={() => setDarkMode(false)}>Claro</button><button type="button" className={darkMode ? 'is-selected' : ''} onClick={() => setDarkMode(true)}>Noturno</button></div></div>
+      <label className="crm-setting-toggle"><span><strong>Modo compacto</strong><small>Reduz os espaços para mostrar mais conteúdo.</small></span><input type="checkbox" checked={compactMode} onChange={(event) => setCompactMode(event.target.checked)} /></label>
+      <label className="crm-setting-toggle"><span><strong>Alto contraste</strong><small>Realça textos, bordas e estados importantes.</small></span><input type="checkbox" checked={highContrast} onChange={(event) => setHighContrast(event.target.checked)} /></label>
+      <label className="crm-setting-toggle"><span><strong>Atualização automática dos tickets</strong><small>Busca novas mensagens a cada 10 segundos.</small></span><input type="checkbox" checked={autoRefreshTickets} onChange={(event) => setAutoRefreshTickets(event.target.checked)} /></label>
+      <button type="button" className="secondary-action crm-reset-preferences" onClick={resetPreferences}>Restaurar preferências padrão</button>
+    </section>
+    <section className="crm-panel crm-settings-help">
+      <div className="crm-section-title"><div><h2><ShieldCheck size={18} /> Ajuda e segurança</h2><p>Atalhos operacionais para manter o suporte organizado.</p></div></div>
+      <ul>
+        <li>Use a busca na aba <strong>Clientes</strong> para localizar estabelecimentos por nome, responsável ou e-mail.</li>
+        <li>Atenda as solicitações pela conversa na aba <strong>Tickets</strong>; não envie senhas por mensagem.</li>
+        <li>O acesso ao painel do cliente só pode ser iniciado após autorização em um ticket e expira em até 30 minutos.</li>
+        <li>Convites de acesso são de uso único e expiram em 24 horas. Copie-os somente para o responsável correto.</li>
+      </ul>
+    </section>
+  </div>
+}
+
+function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, compactMode, setCompactMode, highContrast, setHighContrast, autoRefreshTickets, setAutoRefreshTickets }: { token: string; session: CrmSession; onLogout: () => void; darkMode: boolean; setDarkMode: (value: boolean) => void; compactMode: boolean; setCompactMode: (value: boolean) => void; highContrast: boolean; setHighContrast: (value: boolean) => void; autoRefreshTickets: boolean; setAutoRefreshTickets: (value: boolean) => void }) {
+  const [tenants, setTenants] = useState<OperationalTenant[]>([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [setupLink, setSetupLink] = useState('')
+  const [activeView, setActiveView] = useState<CrmView>(session.role === 'OPERATIONS' ? 'clients' : 'tickets')
+  const [clientSearch, setClientSearch] = useState('')
+
+  async function loadTenants() {
+    if (session.role !== 'OPERATIONS') return
+    const data = await request<{ tenants: OperationalTenant[] }>('/api/crm/tenants', token)
+    setTenants(data.tenants)
+  }
+
+  useEffect(() => {
+    if (session.role !== 'OPERATIONS' || activeView !== 'clients') return
+    let active = true
+    const refresh = async () => {
+      try {
+        const data = await request<{ tenants: OperationalTenant[] }>('/api/crm/tenants', token)
+        if (active) setTenants(data.tenants)
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível carregar os cadastros.')
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 30000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [activeView, session.role, token])
+
+  async function createTenant(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const values = new FormData(form)
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const result = await request<{ setupToken: string }>('/api/crm/tenants', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          businessName: String(values.get('businessName') ?? ''),
+          contactName: String(values.get('contactName') ?? ''),
+          email: String(values.get('email') ?? ''),
+          phone: String(values.get('phone') ?? ''),
+        }),
+      })
+      setSetupLink(invitationUrl(result.setupToken))
+      setNotice('Cadastro criado com plano Básico e período de teste padrão. O convite aparece somente agora e não é enviado por e-mail; copie-o e envie manualmente após vincular o banco.')
+      form.reset()
+      await loadTenants()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível cadastrar o cliente.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const visibleTenants = tenants.filter((tenant) => `${tenant.businessName} ${tenant.contactName} ${tenant.email} ${tenant.phone}`.toLowerCase().includes(clientSearch.trim().toLowerCase()))
+  const title = activeView === 'clients' ? 'Clientes' : activeView === 'settings' ? 'Configurações' : 'Tickets'
+  const description = activeView === 'clients' ? 'Cadastre clientes e encontre rapidamente os estabelecimentos atendidos.' : activeView === 'settings' ? 'Personalize a aparência e os recursos de uso do CRM.' : 'Atenda os clientes e acompanhe cada conversa em um só lugar.'
+
+  return <main className={`crm-page crm-dashboard crm-shell ${darkMode ? 'crm-theme-dark' : ''} ${compactMode ? 'crm-compact' : ''} ${highContrast ? 'crm-high-contrast' : ''}`}>
+    <CrmSidebar session={session} activeView={activeView} onNavigate={setActiveView} onLogout={onLogout} />
+    <div className="crm-main">
+      <header className="crm-header crm-topbar"><div><p className="eyebrow">EQUIPE BRUBAR</p><h1>{title}</h1><p className="crm-muted">{description}</p></div><div className="crm-topbar-profile"><Users size={16} /><span>{session.name}</span></div></header>
+      {error && <p className="crm-banner error">{error}</p>}
+      {notice && <p className="crm-banner success">{notice}</p>}
+      {setupLink && <section className="crm-invitation">
+        <div><strong>Convite para definir senha</strong><span>Não enviamos este link por e-mail. Copie-o e envie manualmente por um canal seguro. Expira em 24 horas e só pode ser usado uma vez.</span></div>
+        <input aria-label="Link seguro de definição de senha" readOnly value={setupLink} onFocus={(event) => event.currentTarget.select()} />
+        <button className="secondary-action" onClick={() => void navigator.clipboard.writeText(setupLink).then(() => setNotice('Convite copiado.')).catch(() => setError('Não foi possível copiar o convite.'))}><Copy size={15} /> Copiar</button>
+        <button className="secondary-action" onClick={() => setSetupLink('')}>Fechar</button>
+      </section>}
+      {activeView === 'tickets' && <CrmSupportTickets token={token} autoRefresh={autoRefreshTickets} />}
+      {activeView === 'clients' && session.role === 'OPERATIONS' && <>
+        <section className="crm-panel crm-staff-registration">
+          <div className="crm-section-title"><div><h2><Plus size={18} /> Cadastrar estabelecimento</h2><p>Planos, pagamentos, banco e cancelamento ficam restritos ao perfil mestre.</p></div></div>
+          <form className="crm-form" onSubmit={(event) => void createTenant(event)}>
+            <label>Estabelecimento<input name="businessName" maxLength={120} required /></label>
+            <label>Responsável<input name="contactName" maxLength={120} required /></label>
+            <label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label>
+            <label>Telefone<input name="phone" type="tel" maxLength={40} required /></label>
+            <button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Cadastrar e gerar convite'} <UserPlus size={17} /></button>
+          </form>
+        </section>
+        <section className="crm-client-list crm-staff-client-list">
+          <div className="crm-section-title crm-client-list-heading"><div><h2>Cadastros atribuídos à equipe</h2><p>{tenants.length} estabelecimento(s) · dados de contato essenciais</p></div><label className="crm-search"><Search size={16} /><input type="search" aria-label="Buscar clientes" placeholder="Buscar por nome, contato ou e-mail" value={clientSearch} onChange={(event) => setClientSearch(event.target.value)} /></label></div>
+          {!visibleTenants.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>{tenants.length ? 'Nenhum resultado' : 'Nenhum cadastro ainda'}</strong><span>{tenants.length ? 'Tente outro nome ou e-mail.' : 'Os clientes cadastrados aparecerão aqui.'}</span></div>}
+          {visibleTenants.map((tenant) => <article className="crm-staff-tenant" key={tenant.id}><div><strong>{tenant.businessName}</strong><span>{tenant.contactName} · {tenant.email} · {tenant.phone}</span></div><small>Cadastrado em {dateLabel(tenant.createdAt)}</small></article>)}
+        </section>
+        <p className="crm-staff-privacy">Use os dados somente para atendimento e cadastro. Não copie informações pessoais para canais externos nem registre senhas em tickets. Os acessos são auditados.</p>
+      </>}
+      {activeView === 'settings' && <CrmSettingsPanel darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />}
+    </div>
   </main>
 }

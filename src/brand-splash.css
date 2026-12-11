@@ -1,0 +1,224 @@
+.brubar-intro {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  min-height: 100vh;
+  min-height: 100svh;
+  place-items: center;
+  overflow: hidden;
+  padding: clamp(20px, 5vw, 48px);
+  background: #101214;
+  color: #fff;
+  font-family: 'DM Sans', sans-serif;
+}
+
+.brubar-intro::before,
+.brubar-intro::after {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  content: '';
+}
+
+.brubar-intro::before {
+  background:
+    radial-gradient(ellipse at 50% 44%, #ff6b0038, transparent 38%),
+    radial-gradient(ellipse at 50% 100%, #a6380b26, transparent 55%);
+  animation: brubar-atmosphere 5s ease-in-out infinite alternate;
+}
+
+.brubar-intro::after {
+  background: radial-gradient(circle, #fff4e8 0%, #ff9a3d 3%, #ff6b00 8%, #ff6b0066 17%, transparent 48%);
+  opacity: 0;
+  transform: scale(.12);
+}
+
+.brubar-intro.is-ending::before {
+  animation: brubar-atmosphere-out 1.45s ease-out forwards;
+}
+
+.brubar-intro.is-ending::after {
+  animation: brubar-final-flare 1.45s ease-out forwards;
+}
+
+.brubar-intro-card {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  justify-items: center;
+  width: min(100%, 520px);
+  gap: clamp(20px, 4vh, 32px);
+  perspective: 1000px;
+  text-align: center;
+}
+
+.brubar-intro-card::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: -1;
+  width: min(78vw, 520px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(circle, #ff6b0038 0%, #ff6b001a 38%, transparent 70%);
+  content: '';
+  filter: blur(8px);
+  opacity: .8;
+  transform: translate(-50%, -50%) scale(.78);
+  animation: brubar-aura 4s ease-in-out infinite alternate;
+}
+
+.brubar-intro-card.is-ending::before {
+  animation: brubar-aura-burst 1.45s ease-out forwards;
+}
+
+.brubar-intro-logo {
+  display: block;
+  width: clamp(190px, 42vw, 320px);
+  height: auto;
+  border-radius: 24%;
+  box-shadow: 0 24px 100px #ff6b0040;
+  animation: brubar-logo-arrive 1s cubic-bezier(.2, .75, .25, 1) both;
+  backface-visibility: hidden;
+  will-change: transform, opacity, filter;
+}
+
+.brubar-intro-card.is-ending .brubar-intro-logo {
+  animation: brubar-logo-finale 1.45s cubic-bezier(.16, 1, .3, 1) forwards;
+}
+
+.brubar-sound-wave {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  gap: 5px;
+}
+
+.brubar-sound-wave i {
+  width: 4px;
+  height: 8px;
+  border-radius: 5px;
+  background: #ff6b00;
+  opacity: .7;
+}
+
+.brubar-sound-wave.is-playing i {
+  animation: brubar-wave .72s ease-in-out infinite alternate;
+}
+
+.brubar-sound-wave.is-playing i:nth-child(2),
+.brubar-sound-wave.is-playing i:nth-child(4) {
+  animation-delay: .18s;
+}
+
+.brubar-sound-wave.is-playing i:nth-child(3) {
+  animation-delay: .36s;
+}
+
+.brubar-audio-start {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 10px 15px;
+  border-radius: 9px;
+  font: 700 12px 'DM Sans', sans-serif;
+  border: 0;
+  background: #ff6b00;
+  color: #fff;
+}
+
+.brubar-login-page {
+  min-height: 100vh;
+  min-height: 100svh;
+  padding: clamp(16px, 4vw, 32px);
+}
+
+.brubar-login-card {
+  width: min(100%, 460px);
+  animation: brubar-login-reveal 600ms ease-out both;
+}
+
+.brubar-login-card .setup-form .confirm-button {
+  width: 100%;
+  margin: 8px 0 0;
+}
+
+@keyframes brubar-atmosphere {
+  from { opacity: .45; transform: scale(.92); }
+  to { opacity: .9; transform: scale(1.12); }
+}
+
+@keyframes brubar-atmosphere-out {
+  to { opacity: 0; transform: scale(1.45); }
+}
+
+@keyframes brubar-aura {
+  from { opacity: .45; transform: translate(-50%, -50%) scale(.72); }
+  to { opacity: .95; transform: translate(-50%, -50%) scale(1.05); }
+}
+
+@keyframes brubar-aura-burst {
+  35% { opacity: 1; transform: translate(-50%, -50%) scale(1.08); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(1.85); }
+}
+
+@keyframes brubar-logo-arrive {
+  from { opacity: 0; transform: translateY(34px) scale(.78) rotateX(10deg); filter: blur(9px) brightness(.7); }
+  65% { opacity: 1; transform: translateY(-6px) scale(1.04) rotateX(-2deg); filter: blur(0) brightness(1.18); }
+  to { opacity: 1; transform: translateY(0) scale(1) rotateX(0); filter: blur(0) brightness(1); }
+}
+
+@keyframes brubar-logo-finale {
+  0% { opacity: 1; transform: translateY(0) translateZ(0) scale(1); filter: brightness(1); }
+  28% { opacity: 1; transform: translateY(-8px) translateZ(80px) scale(1.12); filter: brightness(1.45) drop-shadow(0 0 28px #ff6b00); }
+  62% { opacity: 1; transform: translateY(-18px) translateZ(230px) scale(1.55); filter: brightness(1.8) drop-shadow(0 0 65px #ff6b00); }
+  to { opacity: 0; transform: translateY(-24px) translateZ(460px) scale(2.4); filter: brightness(2.2) blur(8px) drop-shadow(0 0 90px #ff6b00); }
+}
+
+@keyframes brubar-final-flare {
+  22% { opacity: .65; transform: scale(.3); }
+  to { opacity: 0; transform: scale(1.65); }
+}
+
+@keyframes brubar-login-reveal {
+  from { opacity: 0; transform: translateY(18px) scale(.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes brubar-wave {
+  from { height: 7px; opacity: .55; }
+  to { height: 29px; opacity: 1; }
+}
+
+@media (max-width: 480px) {
+  .brubar-intro {
+    padding: 18px;
+  }
+
+  .brubar-intro-card {
+    gap: 24px;
+  }
+
+  .brubar-intro-logo {
+    width: clamp(170px, 58vw, 250px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brubar-sound-wave.is-playing i {
+    animation: none;
+    height: 16px;
+  }
+
+  .brubar-intro::before,
+  .brubar-intro::after,
+  .brubar-intro-card::before,
+  .brubar-intro-logo,
+  .brubar-login-card {
+    animation-duration: 180ms !important;
+  }
+}
