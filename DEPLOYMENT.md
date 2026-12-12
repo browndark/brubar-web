@@ -61,6 +61,46 @@ VITE_SHARED_PROVISIONING=true
 O botão de provisionamento deve ser usado somente em staging.
 O processo verifica banco existente antes de criar.
 
+## Executar piloto de bancos separados
+
+Configure estas variáveis apenas no ambiente staging:
+
+```text
+NODE_ENV=staging
+SHARED_POSTGRES_ADMIN_URL=postgresql://usuario_admin:senha@host:5432/brubar
+VITE_SHARED_PROVISIONING=true
+```
+
+O usuário administrativo precisa:
+
+- `CREATEDB`
+- `CREATEROLE`
+- Permissão para alterar owners de database staging
+- Conectividade administrativa na instância
+
+Não use o usuário operacional da aplicação como administrador.
+
+Depois de provisionar dois tenants de piloto:
+
+```powershell
+$env:STAGING_DATABASE_A_URL="postgresql://role-a:senha@host:5432/brubar_tenant_a"
+$env:STAGING_DATABASE_B_URL="postgresql://role-b:senha@host:5432/brubar_tenant_b"
+npm run staging:cross-tenant
+```
+
+O comando cria uma tabela temporária na sessão A e verifica que a sessão B não consegue vê-la.
+Ele não altera dados permanentes.
+
+Para rollback de staging:
+
+1. Desative o tenant no CRM.
+2. Faça backup lógico do database staging.
+3. Remova a URL criptografada do tenant no banco central.
+4. Confirme que não existem conexões ativas.
+5. Remova apenas o database staging piloto.
+6. Remova o role específico.
+7. Preserve o banco central e os bancos de produção.
+
 ## Produção
 
 Antes do deploy:

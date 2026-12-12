@@ -2314,6 +2314,8 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
       )
       await admin.$executeRawUnsafe(`ALTER DATABASE "${shared.databaseName}" OWNER TO "${roleName}"`)
     }
+    await admin.$executeRawUnsafe(`REVOKE CONNECT ON DATABASE "${shared.databaseName}" FROM PUBLIC`)
+    await admin.$executeRawUnsafe(`GRANT CONNECT ON DATABASE "${shared.databaseName}" TO "${roleName}"`)
     const tenantCredentialUrl = buildTenantCredentialUrl(shared.databaseUrl, roleName, rolePassword, 5)
     if (!tenantCredentialUrl) {
       throw new Error('Could not generate the tenant database credential URL.')
