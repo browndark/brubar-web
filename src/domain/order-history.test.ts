@@ -22,8 +22,8 @@ function order(overrides: Partial<Order>): Order {
 }
 
 describe('order history retention and summaries', () => {
-  it('expires completed and canceled history at 20 days but keeps active orders', () => {
-    const expiredAt = new Date(now - 20 * 24 * 60 * 60 * 1000).toISOString()
+  it('expires completed and canceled history at 90 days but keeps active orders', () => {
+    const expiredAt = new Date(now - 90 * 24 * 60 * 60 * 1000).toISOString()
     expect(isOrderHistoryExpired(order({ closedAt: expiredAt }), now)).toBe(true)
     expect(isOrderHistoryExpired(order({ status: 'CANCELED', productionStatus: 'CANCELED', closedAt: expiredAt }), now)).toBe(true)
     expect(isOrderHistoryExpired(order({ status: 'OPEN', productionStatus: 'PREPARING', closedAt: expiredAt }), now)).toBe(false)

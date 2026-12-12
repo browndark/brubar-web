@@ -153,6 +153,13 @@ function App() {
 
   useEffect(() => { if (authenticatedUser) void db.users.put(authenticatedUser) }, [authenticatedUser])
   useEffect(() => {
+    const appearance = establishment?.appearance
+    if (!appearance) return
+    document.documentElement.dataset.brubarTheme = appearance.theme
+    document.documentElement.dataset.brubarContrast = appearance.contrast
+    document.documentElement.style.setProperty('--brubar-brightness', String(appearance.brightness / 100))
+  }, [establishment?.appearance])
+  useEffect(() => {
     if (!accountApiUrl || authenticatedUser) return
     let active = true
     void fetch(`${accountApiUrl}/api/auth/session`, { credentials: 'include' })
@@ -490,6 +497,11 @@ function App() {
     if (!establishment) return
     const data = new FormData(event.currentTarget)
     const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Number(data.get('brightness')) }
+    const startupSoundEnabled = data.get('startupSound') === 'on'
+    localStorage.setItem('brubar-startup-sound', startupSoundEnabled ? 'on' : 'off')
+    document.documentElement.dataset.brubarTheme = appearance.theme
+    document.documentElement.dataset.brubarContrast = appearance.contrast
+    document.documentElement.style.setProperty('--brubar-brightness', String(appearance.brightness / 100))
     const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate')) / 100, appearance }
     await db.settings.put(updated)
     await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
@@ -498,7 +510,7 @@ function App() {
   async function clearAppCache() { const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.update())) } showNotice('Cache do app limpo. Seus dados foram preservados.') }
   async function resetLocalData() { if (!window.confirm('Isso apagará mesas, produtos, pedidos, pagamentos e configurações deste dispositivo. Continuar?')) return; await db.delete(); localStorage.clear(); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.unregister())) } window.location.reload() }
 
-  const profileAvailable = isSyncConfigured() && hasTenantSession() && !supportMode
+  const profileAvailable = !supportMode
   const unreadNotifications = notifications.filter((notification) => !notification.readAt).length
   if (!establishment) {
     if (!isSyncConfigured()) return <SetupScreen onSubmit={finishSetup} />
@@ -683,7 +695,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         <article><span>Cancelamentos</span><strong>{summary.canceledOrders.length}</strong></article>
       </div>
       {summary.orders.length === 0
-        ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste dia" text="Escolha outra data dentro dos últimos 20 dias." />
+        ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste dia" text="Escolha outra data dentro dos últimos 90 dias." />
         : <div className="history-table-wrap">
           <table className="history-table">
             <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th></tr></thead>
@@ -706,7 +718,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
             })}</tbody>
           </table>
         </div>}
-      <p className="history-retention-note">Após 20 dias do encerramento, o pedido e os pagamentos associados são removidos automaticamente deste estabelecimento.</p>
+      <p className="history-retention-note">Após 90 dias do encerramento, o pedido e os pagamentos associados são removidos automaticamente deste estabelecimento.</p>
     </div>
   </section>
 }
@@ -832,6 +844,10 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
     let active = true
     const audio = audioRef.current
     if (!audio) return
+    if (localStorage.getItem('brubar-startup-sound') === 'off') {
+      finishIntro()
+      return
+    }
     audio.muted = false
     void audio.play()
       .then(() => { if (active) setAudioState('playing') })
@@ -881,9 +897,10 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { 
       <section className="settings-section">
         <div><h3>Aparência e acessibilidade</h3><p>Use alto contraste em telas com muita luz. O brilho afeta somente esta aplicação.</p></div>
         <div className="settings-grid">
-          <label>Tema<select name="theme" defaultValue={appearance.theme}><option value="light">Claro</option><option value="dark">Escuro</option></select></label>
-          <label>Contraste<select name="contrast" defaultValue={appearance.contrast}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label>
-          <label className="full-field">Brilho <strong className="range-value">{appearance.brightness}%</strong><input name="brightness" type="range" min="70" max="120" defaultValue={appearance.brightness} /></label>
+          <label>Tema<select name="theme" defaultValue={appearance.theme} onChange={(event) => { document.documentElement.dataset.brubarTheme = event.currentTarget.value }}><option value="light">Claro</option><option value="dark">Escuro</option></select></label>
+          <label>Contraste<select name="contrast" defaultValue={appearance.contrast} onChange={(event) => { document.documentElement.dataset.brubarContrast = event.currentTarget.value }}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label>
+          <label className="full-field">Brilho <strong className="range-value">{appearance.brightness}%</strong><input name="brightness" type="range" min="70" max="120" defaultValue={appearance.brightness} onChange={(event) => { document.documentElement.style.setProperty('--brubar-brightness', String(Number(event.currentTarget.value) / 100)); const label = event.currentTarget.parentElement?.querySelector('.range-value'); if (label) label.textContent = `${event.currentTarget.value}%` }} /></label>
+          <label className="startup-audio-setting full-field"><span><strong>Som de abertura</strong><small>Silencie a animação inicial do aplicativo.</small></span><input name="startupSound" type="checkbox" defaultChecked={localStorage.getItem('brubar-startup-sound') !== 'off'} /></label>
         </div>
       </section>
       <button className="confirm-button settings-save" type="submit">Salvar configurações <Check size={18} /></button>
@@ -899,7 +916,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { 
 }
 
 function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: { profile?: AccountProfile; busy: boolean; error: string; onPlanChange: (planName: string) => void; onCancel: (reason: string) => void }) {
-  if (!profile) return <section className="module-page subscription-page"><p className="eyebrow">MINHA ASSINATURA</p><h2>Sua assinatura</h2>{error ? <p className="account-action-error" role="alert">{error}</p> : <p>Carregando os dados da assinatura...</p>}</section>
+  if (!profile) return <section className="module-page subscription-page"><header className="subscription-heading"><div><p className="eyebrow">MINHA ASSINATURA</p><h2>Minha assinatura</h2><p>Planos disponíveis neste dispositivo.</p></div><div className="subscription-status-chip status-trial"><span>Situação</span><strong>Local</strong></div></header>{error && <p className="account-action-error" role="alert">{error}</p>}<div className="subscription-cards">{SUBSCRIPTION_PLANS.map((plan, index) => <article className={`subscription-card${plan.name === 'Essencial' ? ' is-current' : ''}`} key={plan.name}>{plan.name === 'Essencial' && <span className="subscription-ribbon">Plano atual</span>}<div className="subscription-plan-title"><span>{index === 0 ? '✦' : index === 1 ? '↗' : '♛'}</span><h3>{plan.name}</h3></div><p>{plan.description}</p><div className="subscription-price">{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div><ul>{plan.features.map((feature) => <li key={feature.key}>{feature.status === 'AVAILABLE' ? <Check size={16} /> : <span aria-hidden="true">◯</span>}<span>{feature.name}</span></li>)}</ul></article>)}</div></section>
   const tenant = profile.tenant
   const currentDate = tenant.nextDueAt ?? tenant.trialEndsAt
   const currentStatus = tenant.subscriptionStatus === 'ACTIVE' ? 'Ativa' : tenant.subscriptionStatus === 'TRIAL' ? 'Em período de teste' : tenant.subscriptionStatus === 'PAST_DUE' ? 'Pagamento pendente' : tenant.subscriptionStatus === 'SUSPENDED' ? 'Suspensa' : tenant.subscriptionStatus === 'CANCELED' ? 'Cancelada' : tenant.subscriptionStatus

@@ -923,6 +923,7 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
   const input = z.object({
     requestId: z.uuid(),
     customerName: z.string().trim().min(1).max(120),
+    tableId: z.string().trim().min(1).max(120).optional(),
     items: z.array(z.object({ productId: z.string().min(1).max(120), quantity: z.number().int().min(1).max(30) })).min(1).max(40),
   }).parse(request.body)
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
@@ -956,7 +957,7 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
     const order = {
       id: randomUUID(),
       publicRequestId: input.requestId,
-      tableId: `qr:${tenant.publicSlug}`,
+      tableId: input.tableId ? `qr:${tenant.publicSlug}:${input.tableId}` : `qr:${tenant.publicSlug}`,
       attendantName: input.customerName,
       items,
       openedAt: openedAt.toISOString(),
@@ -993,9 +994,31 @@ app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   if (entitlements.features.digital_orders !== 'AVAILABLE') return entitlementDenied(reply, 'digital_orders')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
-    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: `qr:${tenant.publicSlug}` } })
+    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: { startsWith: `qr:${tenant.publicSlug}` } } })
     if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
     return { orderId: order.id, customerName: order.attendantName, status: order.productionStatus, totalCents: order.totalCents, openedAt: order.openedAt, items: order.items }
+  } finally {
+    releaseTenantClient(tenant.id)
+  }
+})
+
+app.post('/api/public/:slug/orders/:orderId/complete', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
+  if (!await persistentRateLimit(request, reply, `public-complete:${request.ip}:${params.orderId}`, 20, 10 * 60 * 1000)) return
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
+  try {
+    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: { startsWith: `qr:${tenant.publicSlug}` } } })
+    if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+    const closedAt = new Date()
+    const completed = await entry.client.order.update({ where: { id: order.id }, data: { productionStatus: 'COMPLETED', closedAt } })
+    await entry.client.syncChange.upsert({
+      where: { eventId: `${completed.id}:completed` },
+      create: { establishmentId: tenant.id, eventId: `${completed.id}:completed`, entityType: 'Order', entityId: completed.id, operation: 'UPDATE', payload: toPrismaJsonValue({ id: completed.id, productionStatus: 'COMPLETED', closedAt: closedAt.toISOString(), tableId: completed.tableId, status: completed.status }) },
+      update: {},
+    })
+    return { orderId: completed.id, status: 'COMPLETED' }
   } finally {
     releaseTenantClient(tenant.id)
   }

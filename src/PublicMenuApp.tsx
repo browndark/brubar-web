@@ -70,16 +70,32 @@ export default function PublicMenuApp({ slug, orderId }: { slug: string; orderId
     setBusy(true); setError('')
     try {
       const requestId = crypto.randomUUID()
+      const tableId = new URLSearchParams(window.location.search).get('mesa')?.trim() || undefined
       const response = await fetch(`${apiUrl}/api/public/${encodeURIComponent(slug)}/orders`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ requestId, customerName, items: cart.map(({ product, quantity }) => ({ productId: product.id, quantity })) }),
+        body: JSON.stringify({ requestId, customerName, tableId, items: cart.map(({ product, quantity }) => ({ productId: product.id, quantity })) }),
       })
       const result = await response.json() as { orderId?: string; error?: string }
       if (!response.ok || !result.orderId) throw new Error(result.error ?? 'Não foi possível enviar o pedido.')
       window.location.assign(`/pedido/${encodeURIComponent(slug)}/${encodeURIComponent(result.orderId)}`)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível enviar o pedido.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function completePublicOrder() {
+    if (!orderId || busy) return
+    setBusy(true); setError('')
+    try {
+      const response = await fetch(`${apiUrl}/api/public/${encodeURIComponent(slug)}/orders/${encodeURIComponent(orderId)}/complete`, { method: 'POST' })
+      const result = await response.json() as { status?: PublicOrderStatus; error?: string }
+      if (!response.ok) throw new Error(result.error ?? 'Não foi possível concluir o pedido.')
+      setOrderStatus(result.status ?? 'COMPLETED')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível concluir o pedido.')
     } finally {
       setBusy(false)
     }
@@ -94,6 +110,8 @@ export default function PublicMenuApp({ slug, orderId }: { slug: string; orderId
       <div className={`public-status status-${(orderStatus ?? 'RECEIVED').toLowerCase()}`}><Clock3 size={22} /><strong>{orderStatus ? statusLabels[orderStatus] : 'Consultando pedido...'}</strong></div>
       {!!orderItems.length && <div className="public-order-items">{orderItems.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><strong>{formatCurrency(item.priceCents * item.quantity)}</strong></div>)}</div>}
       {orderStatus && <p className="public-total">Total: <strong>{formatCurrency(orderTotal)}</strong></p>}
+      {orderStatus === 'READY' && <button className="confirm-button" type="button" disabled={busy} onClick={() => void completePublicOrder()}>{busy ? 'Concluindo...' : 'Recebi meu pedido'}</button>}
+      {orderStatus === 'COMPLETED' && <p className="public-hint">Pedido concluído e enviado ao histórico.</p>}
       <p className="public-hint">Esta página atualiza automaticamente. O pagamento e a entrega são combinados com o estabelecimento.</p>
     </section>
   </main>

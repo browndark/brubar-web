@@ -1,4 +1,4 @@
-export const ORDER_HISTORY_RETENTION_DAYS = 20
+export const ORDER_HISTORY_RETENTION_DAYS = 90
 export const ORDER_HISTORY_RETENTION_MS = ORDER_HISTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000
 
 export type HistoricalOrderRecord = {
