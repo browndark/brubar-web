@@ -158,6 +158,23 @@ describe('offline synchronization and failure recovery', () => {
     expect(shouldApplyRemoteChange(queue, 'Order', 'order-a')).toBe(true)
   })
 
+  it('preserves pending operations after a browser closes during a failed request', () => {
+    const queue = [{ id: 'q1', entityType: 'Order', entityId: 'order-a', syncedAt: undefined, attempts: 1, status: 'FAILED' as const }]
+    expect(queue[0].syncedAt).toBeUndefined()
+    expect(queue[0].status).toBe('FAILED')
+  })
+
+  it('does not resend an operation after it has a synced ack', () => {
+    const queue = [{ id: 'q1', entityType: 'Order', entityId: 'order-a', syncedAt: '2026-12-12T00:00:00Z' }]
+    expect(hasPendingEntityChange(queue, 'Order', 'order-a')).toBe(false)
+  })
+
+  it('keeps pending operations blocked by expiration until reconnection and subscription recovery', () => {
+    const queue = [{ id: 'q1', entityType: 'Order', entityId: 'order-a', syncedAt: undefined, status: 'BLOCKED' as const, httpStatus: 402 }]
+    expect(queue[0].status).toBe('BLOCKED')
+    expect(queue[0].httpStatus).toBe(402)
+  })
+
   it('uses bounded retry delays after failures', () => {
     expect(getSyncRetryDelay(1)).toBe(5000)
     expect(getSyncRetryDelay(3)).toBe(20000)

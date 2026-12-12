@@ -36,6 +36,13 @@ export function shouldApplyRemoteChange<T extends { entityType: string; entityId
   return !hasPendingEntityChange(queue, entityType, entityId)
 }
 
+export type SyncHttpFailure = 'RETRY' | 'CONFLICT' | 'BLOCKED' | 'AUTH'
+export function classifySyncHttpStatus(status: number): SyncHttpFailure {
+  if (status === 409) return 'CONFLICT'
+  if (status === 402) return 'BLOCKED'
+  if (status === 401 || status === 403) return 'AUTH'
+  return 'RETRY'
+}
 export function getSyncRetryDelay(attempts: number) {
   return Math.min(60 * 60 * 1000, 5000 * (2 ** Math.min(Math.max(attempts - 1, 0), 7)))
 }

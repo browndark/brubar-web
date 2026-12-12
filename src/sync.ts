@@ -1,4 +1,4 @@
-import { activateTenantLocalDatabase, db, type SyncQueueItem } from './db'
+import { activateTenantLocalDatabase, deactivateTenantLocalDatabase, db, type SyncQueueItem } from './db'
 import { getSyncRetryDelay, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
 
 const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
@@ -79,6 +79,8 @@ export async function logoutTenant() {
   localStorage.removeItem(restrictedAccountKey)
   localStorage.removeItem('brubar-support-mode')
   localStorage.removeItem('brubar-authenticated-user')
+  await deactivateTenantLocalDatabase()
+  tenantCsrfToken = ''
   window.dispatchEvent(new Event('brubar-tenant-session'))
 }
 
@@ -125,7 +127,15 @@ export async function confirmTenantMfa(mfaToken: string, code: string, setup: bo
   return { user: data.user, databaseSwitched, publicSlug: data.publicSlug, subscriptionActive: data.subscriptionActive, recoveryCodes: data.recoveryCodes }
 }
 
-async function markSyncFailure(items: SyncQueueItem[], cause: unknown) {
+export type SyncHttpFailure = 'RETRY' | 'CONFLICT' | 'BLOCKED' | 'AUTH'
+export function classifySyncHttpStatus(status: number): SyncHttpFailure {
+  if (status === 409) return 'CONFLICT'
+  if (status === 402) return 'BLOCKED'
+  if (status === 401 || status === 403) return 'AUTH'
+  return 'RETRY'
+}
+
+async function markSyncFailure(items: SyncQueueItem[], cause: unknown, httpStatus?: number) {
   await db.transaction('rw', db.syncQueue, async () => {
     for (const item of items) {
       const attempts = item.attempts + 1
@@ -134,6 +144,8 @@ async function markSyncFailure(items: SyncQueueItem[], cause: unknown) {
         attempts,
         nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
         lastError: cause instanceof Error ? cause.message : 'Falha desconhecida ao sincronizar.',
+        httpStatus,
+        status: httpStatus ? (classifySyncHttpStatus(httpStatus) === 'CONFLICT' ? 'CONFLICT' : classifySyncHttpStatus(httpStatus) === 'BLOCKED' || classifySyncHttpStatus(httpStatus) === 'AUTH' ? 'BLOCKED' : 'FAILED') : 'FAILED',
       })
     }
   })
@@ -141,6 +153,14 @@ async function markSyncFailure(items: SyncQueueItem[], cause: unknown) {
 
 export async function getPendingSyncCount() {
   return db.syncQueue.filter((item) => !item.syncedAt).count()
+}
+
+export async function getSyncHealth() {
+  const pending = await db.syncQueue.filter((item) => !item.syncedAt).count()
+  const conflicts = await db.syncConflicts.filter((item) => !item.resolvedAt).count()
+  const blocked = await db.syncQueue.filter((item) => !item.syncedAt && item.status === 'BLOCKED').count()
+  const failed = await db.syncQueue.filter((item) => !item.syncedAt && item.status === 'FAILED').count()
+  return { pending, conflicts, blocked, failed }
 }
 
 async function pushPending() {
@@ -166,7 +186,7 @@ async function pushPending() {
   }
   if (!response.ok) {
     const cause = new Error(`Sync push failed: ${response.status}`)
-    await markSyncFailure(orderedPending, cause)
+    await markSyncFailure(orderedPending, cause, response.status)
     throw cause
   }
   const result = await response.json() as { accepted?: number }
@@ -177,7 +197,21 @@ async function pushPending() {
 async function applyRemoteChange(change: SyncQueueItem & { createdAt: string; payload: unknown }) {
   const payload = typeof change.payload === 'string' ? JSON.parse(change.payload) as Record<string, unknown> : change.payload as Record<string, unknown>
   const queue = await db.syncQueue.toArray()
-  if (!shouldApplyRemoteChange(queue, change.entityType, change.entityId)) return
+  if (!shouldApplyRemoteChange(queue, change.entityType, change.entityId)) {
+    const pending = queue.find((item) => !item.syncedAt && item.entityType === change.entityType && item.entityId === change.entityId)
+    if (pending) {
+      await db.syncConflicts.put({
+        id: crypto.randomUUID(),
+        entityType: change.entityType,
+        entityId: change.entityId,
+        localPayload: pending.payload,
+        remotePayload: typeof change.payload === 'string' ? change.payload : JSON.stringify(change.payload),
+        createdAt: new Date().toISOString(),
+      })
+      await db.syncQueue.update(pending.id, { status: 'CONFLICT', lastError: 'Conflito detectado com uma alteração remota. Operação mantida localmente.', httpStatus: 409 })
+    }
+    return
+  }
   if (change.entityType === 'Establishment') {
     if (change.operation !== 'DELETE') await db.settings.put(payload as never)
   }

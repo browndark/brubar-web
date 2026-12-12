@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { getSyncRetryDelay, hasPendingEntityChange, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
+import { classifySyncHttpStatus, getSyncRetryDelay, hasPendingEntityChange, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
+import { getLocalDatabaseName } from './db'
+
+describe('tenant local database isolation', () => {
+  it('uses separate IndexedDB names for tenants and logout', () => {
+    expect(getLocalDatabaseName('tenant-a')).toBe('brubar-local-tenant-a')
+    expect(getLocalDatabaseName('tenant-b')).toBe('brubar-local-tenant-b')
+    expect(getLocalDatabaseName()).toBe('brubar-local-logged-out')
+  })
+})
 
 describe('sync cursor storage', () => {
   it('restarts from the beginning for legacy timestamp-only cursors', () => {
@@ -30,6 +39,15 @@ describe('sync cursor storage', () => {
   it('allows remote changes after the local queue item is confirmed', () => {
     const queue = [{ id: 'q1', entityType: 'Order', entityId: 'order-1', syncedAt: '2026-12-12T00:00:00.000Z' }]
     expect(shouldApplyRemoteChange(queue, 'Order', 'order-1')).toBe(true)
+  })
+
+  it('classifies subscription, authentication, conflict and partial API failures', () => {
+    expect(classifySyncHttpStatus(402)).toBe('BLOCKED')
+    expect(classifySyncHttpStatus(401)).toBe('AUTH')
+    expect(classifySyncHttpStatus(403)).toBe('AUTH')
+    expect(classifySyncHttpStatus(409)).toBe('CONFLICT')
+    expect(classifySyncHttpStatus(500)).toBe('RETRY')
+    expect(classifySyncHttpStatus(503)).toBe('RETRY')
   })
 
   it('uses bounded exponential backoff for sync retries', () => {

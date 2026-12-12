@@ -4,11 +4,13 @@ export type TableStatus = 'FREE' | 'OCCUPIED' | 'WAITING_PAYMENT' | 'CLOSED'
 export type VenueTable = { id: string; name: string; sector: string; status: TableStatus; attendantName?: string; openedAt?: string; totalCents: number }
 export type Product = { id: string; section: 'FOOD' | 'DRINK'; category: string; name: string; description: string; priceCents: number; favorite: boolean; active: boolean; createdAt: string; updatedAt: string }
 export type ProductionStatus = 'RECEIVED' | 'PREPARING' | 'READY' | 'COMPLETED' | 'CANCELED'
-export type Order = { id: string; tableId: string; attendantName: string; items: Array<Product & { quantity: number; notes?: string }>; openedAt: string; discountCents: number; serviceChargeRate: number; status: 'OPEN' | 'PAID' | 'CANCELED'; productionStatus: ProductionStatus; totalCents?: number; closedAt?: string; paymentMethod?: string; kanbanHiddenAt?: string }
+export type Order = { id: string; tableId: string; attendantName: string; items: Array<Product & { quantity: number; notes?: string }>; openedAt: string; updatedAt?: string; discountCents: number; serviceChargeRate: number; status: 'OPEN' | 'PAID' | 'CANCELED'; productionStatus: ProductionStatus; totalCents?: number; closedAt?: string; paymentMethod?: string; kanbanHiddenAt?: string }
 export type PaymentMethod = 'PIX' | 'CASH' | 'DEBIT' | 'CREDIT' | 'OTHER'
 export type Payment = { id: string; orderId: string; method: PaymentMethod; amountCents: number; receivedCents?: number; changeCents?: number; createdAt: string }
 export type Review = { id: string; orderId: string; attendantName: string; rating: number; comment?: string; createdAt: string }
-export type SyncQueueItem = { id: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string; nextRetryAt?: string; lastError?: string }
+export type SyncQueueStatus = 'PENDING' | 'FAILED' | 'CONFLICT' | 'BLOCKED'
+export type SyncQueueItem = { id: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string; nextRetryAt?: string; lastError?: string; status?: SyncQueueStatus; httpStatus?: number }
+export type SyncConflict = { id: string; entityType: string; entityId: string; localPayload: string; remotePayload: string; createdAt: string; resolvedAt?: string }
 export type AppearanceSettings = { theme: 'light' | 'dark'; contrast: 'standard' | 'high'; brightness: number }
 export type RetentionPolicy = { establishmentId: string; operationalDays: number; archiveDays: number; financialDays: number; updatedAt: string }
 export type FinancialLedger = { id: string; orderId: string; establishmentId: string; closedAt: string; status: string; paymentMethod: string | null; subtotalCents: number; discountCents: number; serviceChargeCents: number; totalCents: number; itemCount: number; archivedAt: string }
@@ -26,6 +28,7 @@ class BrubarDatabase extends Dexie {
   reviews!: Table<Review, string>
   retentionPolicies!: Table<RetentionPolicy, string>
   financialLedger!: Table<FinancialLedger, string>
+  syncConflicts!: Table<SyncConflict, string>
 
   constructor(databaseName = 'brubar-local') {
     super(databaseName)
@@ -35,12 +38,17 @@ class BrubarDatabase extends Dexie {
     this.version(4).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt', settings: 'id', users: 'id, establishmentId, email' })
     this.version(5).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt', settings: 'id', users: 'id, establishmentId, email' })
     this.version(6).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt', settings: 'id', users: 'id, establishmentId, email', retentionPolicies: 'establishmentId, updatedAt', financialLedger: 'id, orderId, establishmentId, closedAt, paymentMethod' })
+    this.version(7).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt, status', settings: 'id', users: 'id, establishmentId, email', retentionPolicies: 'establishmentId, updatedAt', financialLedger: 'id, orderId, establishmentId, closedAt, paymentMethod', syncConflicts: 'id, entityType, entityId, createdAt, resolvedAt' })
   }
 }
 
+export function getLocalDatabaseName(tenantId?: string) {
+  return tenantId ? `brubar-local-${tenantId}` : 'brubar-local-logged-out'
+}
+
 const localTenantIdKey = 'brubar-tenant-id'
-const localTenantId = localStorage.getItem(localTenantIdKey)
-export const db = new BrubarDatabase(localTenantId ? `brubar-local-${localTenantId}` : 'brubar-local')
+const localTenantId = typeof localStorage !== 'undefined' ? localStorage.getItem(localTenantIdKey) : null
+export let db = new BrubarDatabase(localTenantId ? getLocalDatabaseName(localTenantId) : getLocalDatabaseName())
 
 export async function activateTenantLocalDatabase(tenantId: string, preserveLegacyData = true) {
   const activeTenantId = localStorage.getItem(localTenantIdKey)
@@ -48,7 +56,7 @@ export async function activateTenantLocalDatabase(tenantId: string, preserveLega
   if (!activeTenantId && preserveLegacyData) {
     const target = new BrubarDatabase(`brubar-local-${tenantId}`)
     await target.open()
-    const [venueTables, products, orders, syncQueue, settings, users, payments, reviews] = await Promise.all([
+    const [venueTables, products, orders, syncQueue, settings, users, payments, reviews, retentionPolicies, financialLedger, syncConflicts] = await Promise.all([
       db.venueTables.toArray(),
       db.products.toArray(),
       db.orders.toArray(),
@@ -57,8 +65,11 @@ export async function activateTenantLocalDatabase(tenantId: string, preserveLega
       db.users.toArray(),
       db.payments.toArray(),
       db.reviews.toArray(),
+      db.retentionPolicies.toArray(),
+      db.financialLedger.toArray(),
+      db.syncConflicts.toArray(),
     ])
-    await target.transaction('rw', [target.venueTables, target.products, target.orders, target.syncQueue, target.settings, target.users, target.payments, target.reviews], async () => {
+    await target.transaction('rw', [target.venueTables, target.products, target.orders, target.syncQueue, target.settings, target.users, target.payments, target.reviews, target.retentionPolicies, target.financialLedger, target.syncConflicts], async () => {
       await target.venueTables.bulkPut(venueTables)
       await target.products.bulkPut(products)
       await target.orders.bulkPut(orders)
@@ -67,11 +78,26 @@ export async function activateTenantLocalDatabase(tenantId: string, preserveLega
       await target.users.bulkPut(users)
       await target.payments.bulkPut(payments)
       await target.reviews.bulkPut(reviews)
+      await target.retentionPolicies.bulkPut(retentionPolicies)
+      await target.financialLedger.bulkPut(financialLedger)
+      await target.syncConflicts.bulkPut(syncConflicts)
     })
     target.close()
   }
   localStorage.setItem(localTenantIdKey, tenantId)
+  const previousDb = db
+  db = new BrubarDatabase(getLocalDatabaseName(tenantId))
+  await db.open()
+  previousDb.close()
   return true
+}
+
+export async function deactivateTenantLocalDatabase() {
+  const previousDb = db
+  localStorage.removeItem(localTenantIdKey)
+  db = new BrubarDatabase(getLocalDatabaseName())
+  await db.open()
+  previousDb.close()
 }
 
 export async function enqueueSync(entityType: string, entityId: string, operation: SyncQueueItem['operation'], payload: unknown) {

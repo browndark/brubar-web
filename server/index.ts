@@ -24,6 +24,8 @@ app.setErrorHandler((error, _request, reply) => {
   const fastifyError = error as { code?: string; validation?: unknown }
   if (fastifyError.code === 'FST_ERR_CTP_INVALID_JSON_BODY') return reply.code(400).send({ error: 'JSON inválido.' })
   if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Dados inválidos.', details: error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })) })
+  const statusCode = (error as { statusCode?: number }).statusCode
+  if (statusCode === 409) return reply.code(409).send({ error: 'Conflito entre alterações da comanda.', code: 'SYNC_CONFLICT' })
   app.log.warn({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Request handling failed')
   return reply.code(500).send({ error: 'Erro interno temporário.' })
 })
@@ -92,6 +94,7 @@ const orderSchema = z.object({
   productionStatus: z.enum(['RECEIVED', 'PREPARING', 'READY', 'COMPLETED', 'CANCELED']),
   totalCents: z.number().optional(),
   closedAt: z.iso.datetime().optional(),
+  updatedAt: z.iso.datetime().optional(),
   paymentMethod: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']).optional(),
   kanbanHiddenAt: z.iso.datetime().optional(),
 })
@@ -770,7 +773,13 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
       await tx.product.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt), updatedAt: new Date(value.updatedAt) }, update: { section: value.section, category: value.category, name: value.name, description: value.description, priceCents: value.priceCents, favorite: value.favorite, active: value.active, updatedAt: new Date(value.updatedAt) } })
     } else if (change.entityType === 'Order') {
       const value = orderSchema.parse(payload)
-      await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
+      const existing = await tx.order.findUnique({ where: { id: value.id }, select: { updatedAt: true } })
+      if (value.updatedAt && existing && existing.updatedAt.getTime() > Date.parse(value.updatedAt)) {
+        const conflict = new Error('Comanda foi alterada em outro dispositivo.') as Error & { statusCode: number }
+        conflict.statusCode = 409
+        throw conflict
+      }
+      await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
     } else if (change.entityType === 'Payment') {
       const value = paymentSchema.parse(payload)
       await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })

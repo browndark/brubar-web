@@ -14,6 +14,7 @@ import './settings.css'
 import './order-status.css'
 import './brand-splash.css'
 import './history.css'
+import './sync-offline.css'
 import './customer-account.css'
 
 type View = 'tables' | 'orders' | 'menu' | 'kitchen' | 'history' | 'support' | 'profile' | 'settings'
@@ -72,6 +73,7 @@ type AppNotification = { id: string; title: string; message: string; senderEmail
 const statusLabel: Record<TableStatus, string> = { FREE: 'Livre', OCCUPIED: 'Ocupada', WAITING_PAYMENT: 'Conta solicitada', CLOSED: 'Fechada' }
 const productionLabel: Record<ProductionStatus, string> = { RECEIVED: 'Recebido', PREPARING: 'Preparando', READY: 'Pronto', COMPLETED: 'Finalizado', CANCELED: 'Cancelado' }
 const makeId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
+const stampOrder = <T extends Order>(order: T): T & { updatedAt: string } => ({ ...order, updatedAt: new Date().toISOString() })
 const toOrderLines = (items: Order['items']) => items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents }))
 const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', '.')) * 100)
 const authUserKey = 'brubar-authenticated-user'
@@ -152,6 +154,8 @@ function App() {
   const orders = useLiveQuery(() => db.orders.orderBy('openedAt').reverse().toArray(), []) ?? []
   const payments = useLiveQuery(() => db.payments.orderBy('createdAt').reverse().toArray(), []) ?? []
   const pendingSyncCount = useLiveQuery(() => db.syncQueue.filter((item) => !item.syncedAt).count(), []) ?? 0
+  const conflictCount = useLiveQuery(() => db.syncConflicts.filter((item) => !item.resolvedAt).count(), []) ?? 0
+  const blockedSyncCount = useLiveQuery(() => db.syncQueue.filter((item) => !item.syncedAt && item.status === 'BLOCKED').count(), []) ?? 0
   const [view, setView] = useState<View>(() => hasRestrictedSubscription() ? 'profile' : 'tables')
   const [clock, setClock] = useState(0)
   const [selectedTableId, setSelectedTableId] = useState<string>()
@@ -395,7 +399,7 @@ function App() {
 
   async function openTable(table: VenueTable) {
     const existing = checkoutOrders.find((item) => item.tableId === table.id)
-    if (!existing) { const order: Order = { id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' }; await db.orders.add(order); await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }); await enqueueSync('Order', order.id, 'CREATE', order); await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }) }
+    if (!existing) { const order = stampOrder({ id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order); await db.orders.add(order); await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }); await enqueueSync('Order', order.id, 'CREATE', order); await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }) }
     setSelectedTableId(table.id); setCheckoutOpen(false)
   }
 
@@ -412,11 +416,11 @@ function App() {
   }
 
   async function toggleProduct(product: Product) { const updated = { ...product, active: !product.active, updatedAt: new Date().toISOString() }; await db.products.put(updated); await enqueueSync('Product', product.id, 'UPDATE', updated); showNotice(updated.active ? 'Produto ativado' : 'Produto desativado') }
-  async function addProduct(product: Product) { if (!activeOrder) return; const found = activeOrder.items.find((item) => item.id === product.id); const items = found ? activeOrder.items.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item) : [...activeOrder.items, { ...product, quantity: 1 }]; await db.orders.update(activeOrder.id, { items }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', { ...activeOrder, items }); showNotice(`${product.name} adicionado`) }
-  async function changeQuantity(productId: string, delta: number) { if (!activeOrder) return; const items = activeOrder.items.map((item) => item.id === productId ? { ...item, quantity: item.quantity + delta } : item).filter((item) => item.quantity > 0); await db.orders.update(activeOrder.id, { items }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', { ...activeOrder, items }) }
+  async function addProduct(product: Product) { if (!activeOrder) return; const found = activeOrder.items.find((item) => item.id === product.id); const items = found ? activeOrder.items.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item) : [...activeOrder.items, { ...product, quantity: 1 }]; const updatedOrder = stampOrder({ ...activeOrder, items }); await db.orders.update(activeOrder.id, { items, updatedAt: updatedOrder.updatedAt }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', updatedOrder); showNotice(`${product.name} adicionado`) }
+  async function changeQuantity(productId: string, delta: number) { if (!activeOrder) return; const items = activeOrder.items.map((item) => item.id === productId ? { ...item, quantity: item.quantity + delta } : item).filter((item) => item.quantity > 0); const updatedOrder = stampOrder({ ...activeOrder, items }); await db.orders.update(activeOrder.id, { items, updatedAt: updatedOrder.updatedAt }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', updatedOrder) }
   async function updateProduction(order: Order, productionStatus: ProductionStatus) {
     const closedAt = ['COMPLETED', 'CANCELED'].includes(productionStatus) ? new Date().toISOString() : order.closedAt
-    const updated = { ...order, productionStatus, status: productionStatus === 'CANCELED' ? 'CANCELED' as const : order.status, closedAt }
+    const updated = stampOrder({ ...order, productionStatus, status: productionStatus === 'CANCELED' ? 'CANCELED' as const : order.status, closedAt })
     await db.orders.put(updated)
     await enqueueSync('Order', order.id, 'UPDATE', updated)
     if (!hasSyncSession || !navigator.onLine) {
@@ -433,7 +437,7 @@ function App() {
   }
   async function archiveKitchenOrder(order: Order) {
     const archivedAt = new Date().toISOString()
-    const updated = { ...order, closedAt: order.closedAt ?? archivedAt, kanbanHiddenAt: archivedAt }
+    const updated = stampOrder({ ...order, closedAt: order.closedAt ?? archivedAt, kanbanHiddenAt: archivedAt })
     await db.orders.put(updated)
     await enqueueSync('Order', order.id, 'UPDATE', updated)
     if (!hasSyncSession || !navigator.onLine) {
@@ -461,7 +465,7 @@ function App() {
       changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents,
       createdAt: new Date().toISOString(),
     }
-    const paidOrder = { ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, paymentMethod: payment.method }
+    const paidOrder = stampOrder({ ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, paymentMethod: payment.method })
     const table = tables.find((item) => item.id === activeOrder.tableId)
     await db.transaction('rw', db.orders, db.payments, db.venueTables, async () => {
       await db.payments.add(payment)
@@ -550,7 +554,25 @@ function App() {
     await enqueueSync('RetentionPolicy', policy.establishmentId, 'UPDATE', policy)
     showNotice('Configurações e retenção salvas')
   }
+  async function resolveLocalConflicts() {
+    const conflicts = await db.syncConflicts.filter((item) => !item.resolvedAt).toArray()
+    await db.transaction('rw', db.syncConflicts, db.syncQueue, async () => {
+      for (const conflict of conflicts) {
+        await db.syncConflicts.update(conflict.id, { resolvedAt: new Date().toISOString() })
+        const pending = await db.syncQueue.where('entityId').equals(conflict.entityId).filter((item) => !item.syncedAt).first()
+        if (pending) await db.syncQueue.update(pending.id, { status: 'PENDING', httpStatus: undefined, nextRetryAt: undefined, lastError: 'Conflito encerrado mantendo a operação local.' })
+      }
+    })
+    showNotice(conflicts.length ? 'Conflitos encerrados mantendo os dados locais.' : 'Não há conflitos para resolver.')
+  }
+
   async function clearAppCache() { const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.update())) } showNotice('Cache do app limpo. Seus dados foram preservados.') }
+  async function retryPendingSync() {
+    const items = (await db.syncQueue.toArray()).filter((item) => !item.syncedAt)
+    await db.syncQueue.bulkPut(items.map((item) => ({ ...item, status: 'PENDING' as const, httpStatus: undefined, nextRetryAt: undefined, lastError: undefined })))
+    setSyncState('syncing')
+    try { await synchronize(); setSyncState('synced'); showNotice('Operações pendentes reprocessadas.') } catch { setSyncState('offline'); showNotice('Ainda não foi possível sincronizar. Operações preservadas.') }
+  }
   async function resetLocalData() { if (!window.confirm('Isso apagará mesas, produtos, pedidos, pagamentos e configurações deste dispositivo. Continuar?')) return; await db.delete(); localStorage.clear(); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.unregister())) } window.location.reload() }
 
   const profileAvailable = !supportMode
@@ -573,7 +595,7 @@ function App() {
   return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${(establishment.appearance?.brightness ?? 100) / 100}` } as CSSProperties}>
     <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode && !subscriptionRestricted} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
     <main className="main-content">
-      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}</div>
+      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}{blockedSyncCount > 0 && <strong className="sync-pending-count sync-blocked">{blockedSyncCount} bloqueada(s)</strong>}{conflictCount > 0 && <button type="button" className="sync-pending-count sync-conflict sync-recovery-button" onClick={() => void resolveLocalConflicts()}>{conflictCount} conflito(s) · manter local</button>}</div>
         {profileAvailable && <div className="notification-control">
           <button type="button" className="notification-trigger" aria-label={`Notificações${unreadNotifications ? `: ${unreadNotifications} não lidas` : ''}`} aria-expanded={notificationPanelOpen} onClick={() => setNotificationPanelOpen((open) => !open)}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</button>
           {notificationPanelOpen && <section className="notification-panel" aria-label="Central de notificações">
@@ -596,7 +618,7 @@ function App() {
       {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
       {view === 'support' && <SupportTickets />}
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
-      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />}
+      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
     </main>
     {activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />}
     {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
@@ -975,7 +997,7 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
   </main>
 }
 
-function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { establishment: Establishment; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void }) {
+function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRetrySync }: { establishment: Establishment; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void; onRetrySync: () => void }) {
   const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
   const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
   const policy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
@@ -1016,6 +1038,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { 
       <div><h3>Dados deste dispositivo</h3><p>O Brubar salva a operação localmente para funcionar sem internet.</p></div>
       <div className="settings-actions">
         <button type="button" className="secondary-action" onClick={onClearCache}>Limpar cache do app</button>
+        <button type="button" className="secondary-action" onClick={onRetrySync}>Reprocessar operações pendentes</button>
         {!isSyncConfigured() && <button type="button" className="danger-action" onClick={onResetData}>Apagar dados e refazer cadastro</button>}
       </div>
     </section>

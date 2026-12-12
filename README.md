@@ -11,6 +11,7 @@ PWA offline-first para operação de salão e gestão SaaS de clientes. O navega
 - [DEPLOYMENT.md](docs/DEPLOYMENT.md): execução local e processo de deploy.
 - [CHANGELOG.md](docs/CHANGELOG.md): histórico de implementação.
 - [OFFLINE-FIRST.md](docs/OFFLINE-FIRST.md): comportamento offline e sincronização.
+- [OFFLINE_TEST_RESULTS.md](docs/OFFLINE_TEST_RESULTS.md): cenários simulados e resultados automatizados.
 - [RETENTION_POLICY.md](docs/RETENTION_POLICY.md): retenção, ledger financeiro e LGPD operacional.
 - [BACKUP.md](docs/BACKUP.md): backup, restauração e recuperação de desastres.
 - [PRIVACY.md](docs/PRIVACY.md): documento LGPD pendente de revisão jurídica.

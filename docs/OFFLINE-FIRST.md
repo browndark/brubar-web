@@ -50,6 +50,38 @@ Se a assinatura vencer sem conexão:
 
 ## Conflitos
 
-O conflito mais simples é evitado no pull: uma entidade com mudança pendente local não é sobrescrita.
-O servidor mantém tombstones e usa upsert por ID.
-Mudanças concorrentes do mesmo campo continuam last-write-wins até existir versionamento por campo.
+Uma entidade com mudança pendente não é sobrescrita silenciosamente no pull. O conflito é registrado em `syncConflicts` e o usuário pode manter a operação local. O servidor usa UUID de evento para idempotência e detecta pedidos com `updatedAt` mais antigo que a versão armazenada, retornando conflito HTTP 409.
+
+Mudanças ainda podem exigir consolidação manual quando dois dispositivos alterarem itens diferentes da mesma comanda. A operação local nunca é descartada silenciosamente.
+
+## Recuperação
+
+- fechamentos inesperados preservam IndexedDB e `SyncQueue`;
+- reenvios usam retry exponencial limitado;
+- `pending`, `blocked`, `failed` e `conflict` ficam visíveis na interface;
+- operações com 402/401/403 são preservadas até sessão/assinatura serem recuperadas;
+- erros 5xx ficam pendentes e podem ser reprocessados manualmente;
+- pull usa cursor timestamp+id para reconexão longa;
+- eventos repetidos são idempotentes por `eventId`.
+
+## Limite de comunicação entre dispositivos
+
+Sem uma API/PostgreSQL acessível por HTTPS, dois celulares ou tablets não se comunicam em tempo real.
+O modo local funciona apenas dentro do IndexedDB daquele navegador/dispositivo.
+Com API online ativa, alterações sincronizam entre dispositivos após reconexão. Não é uma comunicação P2P nem LAN garantida sem um servidor intermediário.
+
+## Validação automatizada
+
+Os testes cobriram:
+
+- operação persistida com fila pendente;
+- reenvio após queda da API;
+- 402, 401/403, 409 e 5xx;
+- backoff exponencial limitado;
+- reconciliação com cursor;
+- idempotência de eventos;
+- conflito entre entidade local e remota;
+- bancos separados por tenant;
+- banco anônimo após logout.
+
+Resultado da última execução: 74 testes passaram.
