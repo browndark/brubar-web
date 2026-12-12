@@ -35,6 +35,10 @@
 - Teste unitário de credenciais e nomes separados por tenant.
 - Consulta local PostgreSQL confirmou que o usuário operacional não possui `SUPERUSER`, `CREATEDB` ou `CREATEROLE`.
 - Provisionamento staging requer credencial administrativa separada; o usuário atual não foi usado para provisionar banco.
+- Script `npm run staging:cross-tenant` disponível para testar dois bancos reais em staging.
+- O piloto real não foi executado: o usuário informou que ainda não possui instância staging configurada.
+- Provisionamento real, acesso cruzado real, rollback real e teste de limites permanecem pendentes até a credencial administrativa ser configurada fora do repositório.
+- Rollback, backup e remoção de role/database documentados sem execução automática.
 - Render Free suporta apenas uma instância Postgres, expira em 30 dias e não oferece backups ou pool gerenciado.
 - O staging compartilhado está preparado para instância separada/paga; não está ativo em produção.
 - Documentação técnica LGPD.
