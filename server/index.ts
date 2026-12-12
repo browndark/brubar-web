@@ -1,5 +1,7 @@
 import 'dotenv/config'
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -10,7 +12,7 @@ import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
 import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantDatabaseRole, normalizeTenantDatabaseUrl } from './database-url.ts'
 import { calculateCheckout } from '../src/domain/finance.ts'
-import { isOrderHistoryExpired, ORDER_HISTORY_RETENTION_MS } from '../src/domain/order-history.ts'
+import { normalizeRetentionPolicy } from '../src/domain/order-history.ts'
 import { getPasswordPolicyFailures } from '../src/domain/password-policy.ts'
 import { SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
 import { InMemoryRateLimiter } from './rate-limit.ts'
@@ -31,7 +33,7 @@ const MFA_SETUP_SESSION_MS = 5 * 60 * 1000
 const crmStatusSchema = z.enum(['TRIAL', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'])
 const changeSchema = z.object({
   id: z.uuid(),
-  entityType: z.enum(['Establishment', 'VenueTable', 'Product', 'Order', 'Payment', 'Review', 'AdminUser']),
+  entityType: z.enum(['Establishment', 'VenueTable', 'Product', 'Order', 'Payment', 'Review', 'AdminUser', 'RetentionPolicy', 'FinancialLedger']),
   entityId: z.string().min(1),
   operation: z.enum(['CREATE', 'UPDATE', 'DELETE']),
   payload: z.unknown(),
@@ -94,6 +96,27 @@ const paymentSchema = z.object({
   receivedCents: z.number().optional(),
   changeCents: z.number().optional(),
   createdAt: z.iso.datetime(),
+})
+const retentionPolicySchema = z.object({
+  establishmentId: z.literal('establishment'),
+  operationalDays: z.number().int().min(30).max(365),
+  archiveDays: z.number().int().min(30).max(2555),
+  financialDays: z.number().int().min(365).max(2555),
+  updatedAt: z.iso.datetime(),
+})
+const financialLedgerSchema = z.object({
+  id: z.string().min(1),
+  orderId: z.string().min(1),
+  establishmentId: z.literal('establishment'),
+  closedAt: z.iso.datetime(),
+  status: z.string().min(1),
+  paymentMethod: z.string().nullable(),
+  subtotalCents: z.number().int().min(0),
+  discountCents: z.number().int().min(0),
+  serviceChargeCents: z.number().int().min(0),
+  totalCents: z.number().int().min(0),
+  itemCount: z.number().int().min(0),
+  archivedAt: z.iso.datetime(),
 })
 const reviewSchema = z.object({
   id: z.string(),
@@ -638,23 +661,28 @@ function ensureTenantDatabaseMigrated(tenantId: string, encryptedUrl: string) {
 
 async function recordExpiredDelete(client: TenantClient, tenantId: string, eventId: string, entityType: 'Order' | 'Payment', entityId: string) {
   await client.$transaction(async (tx) => {
-    const relatedPayments = entityType === 'Order'
-      ? await tx.payment.findMany({ where: { orderId: entityId }, select: { id: true } })
-      : []
     await tx.syncChange.upsert({
       where: { eventId },
       create: { eventId, establishmentId: tenantId, entityType, entityId, operation: 'DELETE', payload: toPrismaJsonValue({ id: entityId }) },
       update: {},
     })
-    if (relatedPayments.length) {
-      await tx.syncChange.createMany({
-        data: relatedPayments.map((payment) => ({ establishmentId: tenantId, eventId: randomUUID(), entityType: 'Payment', entityId: payment.id, operation: 'DELETE', payload: toPrismaJsonValue({ id: payment.id }) })),
-      })
-      await tx.payment.deleteMany({ where: { id: { in: relatedPayments.map((payment) => payment.id) } } })
-    } else if (entityType === 'Payment') {
-      await tx.payment.deleteMany({ where: { id: entityId } })
+    if (entityType === 'Order') {
+      const order = await tx.order.findUnique({ where: { id: entityId } })
+      if (order) {
+        const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
+        const payment = payments[0]
+        const items = Array.isArray(order.items) ? order.items as Array<{ quantity?: number; priceCents?: number }> : []
+        const itemCount = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
+        const subtotalCents = items.reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.priceCents) || 0), 0)
+        const totalCents = order.totalCents ?? subtotalCents
+        await tx.financialLedger.upsert({
+          where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
+          create: { id: `ledger:${order.id}`, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: new Date() },
+          update: { closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
+        })
+        await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', items: [] } })
+      }
     }
-    if (entityType === 'Order') await tx.order.deleteMany({ where: { id: entityId } })
   })
 }
 
@@ -672,7 +700,7 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
   const payload = toPrismaJsonValue(z.record(z.string(), z.unknown()).parse(payloadValue))
   if (change.operation !== 'DELETE' && change.entityType === 'Order') {
     const order = orderSchema.parse(payload)
-    if (isOrderHistoryExpired(order) || await hasRecentDeleteTombstone(client, 'Order', order.id)) {
+    if (await hasRecentDeleteTombstone(client, 'Order', order.id)) {
       await recordExpiredDelete(client, tenantId, change.id, 'Order', order.id)
       return
     }
@@ -680,7 +708,7 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
   if (change.operation !== 'DELETE' && change.entityType === 'Payment') {
     const payment = paymentSchema.parse(payload)
     const order = await client.order.findUnique({ where: { id: payment.orderId }, select: { status: true, productionStatus: true, openedAt: true, closedAt: true, tableId: true } })
-    if (!order || isOrderHistoryExpired(order) || await hasRecentDeleteTombstone(client, 'Payment', payment.id)) {
+    if (!order || await hasRecentDeleteTombstone(client, 'Payment', payment.id)) {
       await recordExpiredDelete(client, tenantId, change.id, 'Payment', payment.id)
       return
     }
@@ -694,8 +722,29 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
     if (change.operation === 'DELETE') {
       if (change.entityType === 'VenueTable') await tx.venueTable.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
       if (change.entityType === 'Product') await tx.product.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      if (change.entityType === 'Order') await tx.order.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      if (change.entityType === 'Payment') await tx.payment.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+      if (change.entityType === 'Order') {
+        const order = await tx.order.findUnique({ where: { id: change.entityId } })
+        if (order) {
+          const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
+          const payment = payments[0]
+          const items = Array.isArray(order.items) ? order.items as Array<{ quantity?: number; priceCents?: number }> : []
+          const itemCount = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
+          const subtotalCents = items.reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.priceCents) || 0), 0)
+          const totalCents = order.totalCents ?? subtotalCents
+          await tx.financialLedger.upsert({
+            where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
+            create: { id: `ledger:${order.id}`, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: new Date() },
+            update: { closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
+          })
+          await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', closedAt: order.closedAt ?? new Date(), items: [] } })
+        }
+      }
+      if (change.entityType === 'Payment') {
+        const payment = await tx.payment.findUnique({ where: { id: change.entityId } })
+        if (payment) {
+          await tx.financialLedger.updateMany({ where: { establishmentId: 'establishment', orderId: payment.orderId }, data: { paymentMethod: payment.method, totalCents: payment.amountCents } })
+        }
+      }
       if (change.entityType === 'Review') await tx.review.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
       return
     }
@@ -718,6 +767,20 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
     } else if (change.entityType === 'Payment') {
       const value = paymentSchema.parse(payload)
       await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })
+    } else if (change.entityType === 'RetentionPolicy') {
+      const value = retentionPolicySchema.parse(payload)
+      await tx.retentionPolicy.upsert({
+        where: { establishmentId: 'establishment' },
+        create: { establishmentId: 'establishment', operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
+        update: { operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
+      })
+    } else if (change.entityType === 'FinancialLedger') {
+      const value = financialLedgerSchema.parse(payload)
+      await tx.financialLedger.upsert({
+        where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: value.orderId } },
+        create: { id: value.id, establishmentId: 'establishment', orderId: value.orderId, closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
+        update: { closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
+      })
     } else if (change.entityType === 'Review') {
       const value = reviewSchema.parse(payload)
       await tx.review.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, attendantName: value.attendantName, rating: value.rating, comment: value.comment, createdAt: new Date(value.createdAt) } })
@@ -725,8 +788,10 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
   })
 }
 
-async function purgeTenantHistory(client: TenantClient, tenantId: string, now = new Date()) {
-  const cutoff = new Date(now.getTime() - ORDER_HISTORY_RETENTION_MS)
+async function purgeTenantHistory(client: TenantClient, now = new Date()) {
+  const policy = await client.retentionPolicy.findUnique({ where: { establishmentId: 'establishment' } })
+  const operationalDays = normalizeRetentionPolicy({ operationalDays: policy?.operationalDays, archiveDays: policy?.archiveDays, financialDays: policy?.financialDays }).operationalDays
+  const cutoff = new Date(now.getTime() - operationalDays * 24 * 60 * 60 * 1000)
   const expiredOrders = await client.order.findMany({
     where: {
       AND: [
@@ -734,25 +799,34 @@ async function purgeTenantHistory(client: TenantClient, tenantId: string, now = 
         { OR: [{ closedAt: { lt: cutoff } }, { closedAt: null, openedAt: { lt: cutoff } }] },
       ],
     },
-    select: { id: true },
+    include: { establishment: { select: { id: true } } },
   })
-  const orderIds = expiredOrders.map((order) => order.id)
-  const expiredPayments = orderIds.length
-    ? await client.payment.findMany({ where: { orderId: { in: orderIds } }, select: { id: true } })
-    : []
-  const deleteEvents = [
-    ...expiredOrders.map((order) => ({ establishmentId: tenantId, eventId: randomUUID(), entityType: 'Order', entityId: order.id, operation: 'DELETE', payload: toPrismaJsonValue({ id: order.id }) })),
-    ...expiredPayments.map((payment) => ({ establishmentId: tenantId, eventId: randomUUID(), entityType: 'Payment', entityId: payment.id, operation: 'DELETE', payload: toPrismaJsonValue({ id: payment.id }) })),
-  ]
+
   await client.$transaction(async (tx) => {
-    if (deleteEvents.length) await tx.syncChange.createMany({ data: deleteEvents })
-    if (expiredPayments.length) await tx.payment.deleteMany({ where: { id: { in: expiredPayments.map((payment) => payment.id) } } })
-    if (orderIds.length) await tx.order.deleteMany({ where: { id: { in: orderIds } } })
-    if (orderIds.length) await tx.syncChange.deleteMany({ where: { entityType: 'Order', entityId: { in: orderIds }, operation: { not: 'DELETE' }, createdAt: { lt: now } } })
-    if (expiredPayments.length) await tx.syncChange.deleteMany({ where: { entityType: 'Payment', entityId: { in: expiredPayments.map((payment) => payment.id) }, operation: { not: 'DELETE' }, createdAt: { lt: now } } })
-    await tx.syncChange.deleteMany({ where: { entityType: { in: ['Order', 'Payment'] }, operation: 'DELETE', createdAt: { lt: cutoff } } })
+    for (const order of expiredOrders) {
+      const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
+      const payment = payments[0]
+      const items = Array.isArray(order.items) ? order.items as Array<{ quantity?: number; priceCents?: number }> : []
+      const itemCount = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
+      const subtotalCents = items.reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.priceCents) || 0), 0)
+      const totalCents = order.totalCents ?? subtotalCents
+      const ledgerId = `ledger:${order.id}`
+      await tx.financialLedger.upsert({
+        where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
+        create: { id: ledgerId, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: order.status, paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: now },
+        update: { closedAt: order.closedAt ?? order.openedAt, status: order.status, paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
+      })
+      await tx.order.update({
+        where: { id: order.id },
+        data: { attendantName: 'Cliente anonimizado', items: [], kanbanHiddenAt: order.kanbanHiddenAt ?? now },
+      })
+      await tx.review.updateMany({
+        where: { orderId: order.id },
+        data: { attendantName: 'Atendente anonimizado', comment: null },
+      })
+    }
   })
-  return orderIds.length
+  return expiredOrders.length
 }
 
 let historyRetentionRun: Promise<void> | undefined
@@ -769,7 +843,7 @@ function runTenantHistoryRetention() {
       try {
         const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
         try {
-          const removed = await purgeTenantHistory(entry.client, tenant.id)
+          const removed = await purgeTenantHistory(entry.client)
           if (removed) app.log.info({ tenantId: tenant.id, removed }, 'Expired order history purged')
         } finally {
           releaseTenantClient(tenant.id)
@@ -1022,6 +1096,20 @@ app.post('/api/public/:slug/orders/:orderId/complete', async (request, reply) =>
   } finally {
     releaseTenantClient(tenant.id)
   }
+})
+
+app.get('/api/crm/backups', async (request, reply) => {
+  const claims = bearerClaims(request)
+  if (claims?.kind !== CRM_TOKEN_KIND || claims.crmRole !== 'MASTER' || await isSessionRevoked(claims)) return reply.code(403).send({ error: 'Backup audit requires master access.' })
+  const runs = await prisma.backupRun.findMany({ orderBy: { startedAt: 'desc' }, take: 100 })
+  return { runs, retentionDays: backupRetentionDays, backupRoot: process.env.BACKUP_OBJECT_LABEL ?? 'separate-storage-required' }
+})
+
+app.post('/api/crm/backups/run', async (request, reply) => {
+  const claims = bearerClaims(request)
+  if (claims?.kind !== CRM_TOKEN_KIND || claims.crmRole !== 'MASTER' || await isSessionRevoked(claims)) return reply.code(403).send({ error: 'Manual backup requires master access.' })
+  const result = await runAllBackups()
+  return reply.send(result)
 })
 
 app.post('/api/crm/login', async (request, reply) => {
@@ -2623,6 +2711,52 @@ async function authenticatedTenantAccount(request: Parameters<typeof bearerClaim
   return tenant
 }
 
+app.get('/api/auth/history', async (request, reply) => {
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  const query = z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    pageSize: z.coerce.number().int().min(10).max(100).default(25),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+    search: z.string().trim().max(120).optional(),
+    status: z.enum(['TODOS', 'PAGO', 'CANCELADO', 'COMPLETED']).default('TODOS'),
+    payment: z.enum(['TODOS', 'PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']).default('TODOS'),
+  }).parse(request.query)
+  const and: Record<string, unknown>[] = []
+  if (query.from || query.to) {
+    and.push({ OR: [
+      { closedAt: { ...(query.from ? { gte: new Date(`${query.from}T00:00:00.000Z`) } : {}), ...(query.to ? { lte: new Date(`${query.to}T23:59:59.999Z`) } : {}) } },
+      { closedAt: null, openedAt: { ...(query.from ? { gte: new Date(`${query.from}T00:00:00.000Z`) } : {}), ...(query.to ? { lte: new Date(`${query.to}T23:59:59.999Z`) } : {}) } },
+    ] })
+  }
+  if (query.search) and.push({ OR: [{ attendantName: { contains: query.search, mode: 'insensitive' } }, { tableId: { contains: query.search, mode: 'insensitive' } }] })
+  const where: Record<string, unknown> = and.length ? { AND: and } : {}
+  if (query.status === 'PAGO') and.push({ status: 'PAID' })
+  if (query.status === 'CANCELADO') and.push({ OR: [{ status: 'CANCELED' }, { productionStatus: 'CANCELED' }] })
+  if (query.status === 'COMPLETED') and.push({ productionStatus: 'COMPLETED' })
+  if (query.payment !== 'TODOS') and.push({ paymentMethod: query.payment })
+
+  try {
+    const [total, orders] = await Promise.all([
+      authenticated.client.order.count({ where: where as never }),
+      authenticated.client.order.findMany({ where: where as never, orderBy: [{ closedAt: 'desc' }, { openedAt: 'desc' }], skip: (query.page - 1) * query.pageSize, take: query.pageSize }),
+    ])
+    const orderIds = orders.map((order) => order.id)
+    const payments = await authenticated.client.payment.findMany({ where: { orderId: { in: orderIds } }, orderBy: { createdAt: 'desc' } })
+    return {
+      page: query.page,
+      pageSize: query.pageSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
+      orders: orders.map((order) => ({ ...order, items: order.items, closedAt: order.closedAt?.toISOString() ?? null, openedAt: order.openedAt.toISOString() })),
+      payments,
+    }
+  } finally {
+    releaseTenantClient(authenticated.tenant.id)
+  }
+})
+
 app.get('/api/auth/profile', async (request, reply) => {
   const tenant = await authenticatedTenantAccount(request, reply)
   if (!tenant) return
@@ -2930,6 +3064,130 @@ app.get('/api/sync/pull', async (request, reply) => {
   }
 })
 
+const backupRoot = path.resolve(process.env.BACKUP_ROOT ?? 'backups')
+const backupRetentionDays = Math.min(365, Math.max(7, Number(process.env.BACKUP_RETENTION_DAYS ?? '30') || 30))
+
+function backupEncryptionKey() {
+  const configured = process.env.BACKUP_ENCRYPTION_KEY ?? ''
+  if (Buffer.byteLength(configured) < 32) throw new Error('Configure BACKUP_ENCRYPTION_KEY with at least 32 bytes.')
+  return createHash('sha256').update(configured).digest()
+}
+
+function encryptBackupBuffer(buffer: Buffer) {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', backupEncryptionKey(), iv)
+  const ciphertext = Buffer.concat([cipher.update(buffer), cipher.final()])
+  return Buffer.concat([Buffer.from('BRUBAR1'), iv, cipher.getAuthTag(), ciphertext])
+}
+
+async function writeEncryptedBackup(scope: 'administrative' | 'tenant', tenantId: string | null, payload: unknown) {
+  const now = new Date()
+  const runId = randomUUID()
+  const directory = path.join(backupRoot, scope, tenantId ?? 'administrative')
+  await mkdir(directory, { recursive: true })
+  const buffer = encryptBackupBuffer(Buffer.from(JSON.stringify(payload, null, 2)))
+  const artifactPath = path.join(directory, `${runId}.brubar-backup`)
+  await writeFile(artifactPath, buffer)
+  const artifactSha256 = createHash('sha256').update(buffer).digest('hex')
+  const expiresAt = new Date(now.getTime() + backupRetentionDays * 24 * 60 * 60 * 1000)
+  await prisma.backupRun.create({
+    data: { id: runId, scope, tenantId, status: 'SUCCESS', storageLocation: artifactPath, encrypted: true, artifactSha256, sizeBytes: buffer.length, startedAt: now, completedAt: new Date(), expiresAt },
+  })
+  await recordCrmAudit(tenantId, 'backup.success', { scope, runId, artifactSha256, sizeBytes: buffer.length, expiresAt: expiresAt.toISOString() }, prisma, 'system')
+  return { runId, artifactPath, sha256: artifactSha256, sizeBytes: buffer.length, expiresAt }
+}
+
+async function failBackupRun(scope: 'administrative' | 'tenant', tenantId: string | null, error: unknown) {
+  const runId = randomUUID()
+  const errorMessage = error instanceof Error ? error.message : 'Unknown backup failure'
+  await prisma.backupRun.create({ data: { id: runId, scope, tenantId, status: 'FAILURE', encrypted: true, startedAt: new Date(), completedAt: new Date(), errorMessage } })
+  await recordCrmAudit(tenantId, 'backup.failure', { scope, runId, errorMessage }, prisma, 'system')
+  return { runId, errorMessage }
+}
+
+async function runAdministrativeBackup() {
+  try {
+    const payload = {
+      format: 'brubar-administrative-backup-v1',
+      createdAt: new Date().toISOString(),
+      tenants: await prisma.tenant.findMany({ orderBy: { createdAt: 'asc' } }),
+      plans: await prisma.subscriptionPlan.findMany({ orderBy: [{ sortOrder: 'asc' }] }),
+      couponRedemptions: await prisma.commercialCoupon.findMany({ orderBy: { createdAt: 'desc' } }),
+      tenantPayments: await prisma.tenantPayment.findMany({ orderBy: { paidAt: 'desc' } }),
+      crmProfiles: await prisma.crmProfile.findMany({ orderBy: { createdAt: 'asc' } }),
+      supportTickets: await prisma.supportTicket.findMany({ orderBy: { createdAt: 'desc' } }),
+      auditLogs: await prisma.crmAuditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 10000 }),
+    }
+    return await writeEncryptedBackup('administrative', null, payload)
+  } catch (error) {
+    return await failBackupRun('administrative', null, error)
+  }
+}
+
+async function runTenantBackup(tenantId: string) {
+  try {
+    const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } })
+    if (!tenant || !tenant.encryptedDatabaseUrl) throw new Error('Tenant database is not linked.')
+    await ensureTenantDatabaseMigrated(tenant.id, tenant.encryptedDatabaseUrl)
+    const context = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
+    try {
+      const payload = {
+        format: 'brubar-tenant-backup-v1',
+        tenantId,
+        createdAt: new Date().toISOString(),
+        establishment: await context.client.establishment.findMany(),
+        users: await context.client.adminUser.findMany(),
+        tables: await context.client.venueTable.findMany(),
+        products: await context.client.product.findMany(),
+        orders: await context.client.order.findMany(),
+        payments: await context.client.payment.findMany(),
+        reviews: await context.client.review.findMany(),
+        retentionPolicies: await context.client.retentionPolicy.findMany(),
+        financialLedger: await context.client.financialLedger.findMany(),
+      }
+      return await writeEncryptedBackup('tenant', tenantId, payload)
+    } finally {
+      releaseTenantClient(tenant.id)
+    }
+  } catch (error) {
+    return await failBackupRun('tenant', tenantId, error)
+  }
+}
+
+async function runAllBackups() {
+  const administrative = await runAdministrativeBackup()
+  const tenants = await prisma.tenant.findMany({ where: { archivedAt: null, databaseStatus: 'ACTIVE', encryptedDatabaseUrl: { not: null } }, select: { id: true } })
+  const tenantResults = []
+  for (const tenant of tenants) tenantResults.push(await runTenantBackup(tenant.id))
+  await applyBackupRetention()
+  return { administrative, tenants: tenantResults }
+}
+
+async function applyBackupRetention() {
+  let removed = 0
+  if (!await stat(backupRoot).then(() => true).catch(() => false)) return 0
+  const cutoff = Date.now() - backupRetentionDays * 24 * 60 * 60 * 1000
+  for (const scope of ['tenant', 'administrative']) {
+    const scopePath = path.join(backupRoot, scope)
+    if (!await stat(scopePath).then(() => true).catch(() => false)) continue
+    for (const entry of await readdir(scopePath)) {
+      const folderPath = path.join(scopePath, entry)
+      const folderInfo = await stat(folderPath).catch(() => undefined)
+      if (!folderInfo?.isDirectory()) continue
+      for (const file of await readdir(folderPath)) {
+        const filePath = path.join(folderPath, file)
+        const fileInfo = await stat(filePath).catch(() => undefined)
+        if (fileInfo?.isFile() && fileInfo.mtimeMs < cutoff) {
+          await unlink(filePath)
+          removed++
+        }
+      }
+    }
+  }
+  await prisma.backupRun.updateMany({ where: { expiresAt: { lt: new Date() } }, data: { status: 'EXPIRED' } })
+  return removed
+}
+
 async function purgeExpiredRevokedSessions() {
   await prisma.revokedSession.deleteMany({ where: { expiresAt: { lte: new Date() } } })
 }
@@ -2961,6 +3219,11 @@ const historyRetentionTimer = setInterval(() => {
   void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Scheduled history retention failed'))
 }, 24 * 60 * 60 * 1000)
 historyRetentionTimer.unref()
+const backupTimer = setInterval(() => {
+  if (process.env.BACKUP_ENABLED !== 'true') return
+  void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Scheduled backup run failed'))
+}, 24 * 60 * 60 * 1000)
+backupTimer.unref()
 const subscriptionLifecycleTimer = setInterval(() => {
   void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Subscription lifecycle update failed'))
 }, 60 * 60 * 1000)
@@ -2971,11 +3234,13 @@ const revokedSessionCleanupTimer = setInterval(() => {
 revokedSessionCleanupTimer.unref()
 void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup history retention failed'))
 void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup subscription lifecycle update failed'))
+if (process.env.BACKUP_ENABLED === 'true') void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Startup backup run failed'))
 
 async function shutdown() {
   clearInterval(tenantClientReaper)
   clearInterval(historyRetentionTimer)
   clearInterval(subscriptionLifecycleTimer)
+  clearInterval(backupTimer)
   clearInterval(revokedSessionCleanupTimer)
   await app.close()
   await Promise.all([...tenantClients.values()].map(({ client }) => client.$disconnect()))

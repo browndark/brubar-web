@@ -15,7 +15,12 @@
     "api": "tsx server/index.ts",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev --name init",
-    "db:deploy": "prisma migrate deploy"
+    "db:deploy": "prisma migrate deploy",
+    "backup:tenant": "node scripts/backup-recovery.mjs tenant",
+    "backup:administrative": "node scripts/backup-recovery.mjs administrative",
+    "backup:verify": "node scripts/backup-recovery.mjs verify",
+    "backup:restore-test": "node scripts/backup-recovery.mjs restore-test",
+    "backup:retention": "node scripts/backup-recovery.mjs retention"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",

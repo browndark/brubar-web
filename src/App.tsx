@@ -3,9 +3,9 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { Bell, Check, ChevronLeft, Coffee, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, WifiOff, X } from 'lucide-react'
 import { calculateCheckout, formatCurrency } from './domain/finance'
 import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display'
-import { buildDailyHistorySummary, historyDate, isOrderHistoryExpired, isSaleHistoryOrder, localDateKey, ORDER_HISTORY_RETENTION_DAYS } from './domain/order-history'
+import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
-import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
+import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest } from './sync'
 import SupportTickets from './SupportTickets'
 import './App.css'
@@ -100,18 +100,42 @@ function storedUser(): AdminUser | undefined {
 async function hashPassword(password: string) { const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password)); return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('') }
 
 async function purgeExpiredLocalHistory(now = Date.now()) {
-  const expiredOrders = (await db.orders.toArray()).filter((order) => isOrderHistoryExpired(order, now))
+  const savedPolicy = await db.retentionPolicies.get('establishment')
+  const policy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
+  const cutoff = now - policy.operationalDays * dayInMilliseconds
+  const expiredOrders = (await db.orders.toArray()).filter((order) => {
+    if (!isHistoricalOrder(order)) return false
+    const timestamp = Date.parse(historyDate(order) instanceof Date ? (historyDate(order) as Date).toISOString() : String(historyDate(order)))
+    return Number.isFinite(timestamp) && timestamp < cutoff
+  })
   if (!expiredOrders.length) return 0
-  const expiredOrderIds = expiredOrders.map((order) => order.id)
-  const expiredPayments = await db.payments.where('orderId').anyOf(expiredOrderIds).toArray()
+
   const createdAt = new Date(now).toISOString()
-  const changes: SyncQueueItem[] = [
-    ...expiredOrders.map((order) => ({ id: crypto.randomUUID(), entityType: 'Order', entityId: order.id, operation: 'DELETE' as const, payload: JSON.stringify({ id: order.id }), attempts: 0, createdAt })),
-    ...expiredPayments.map((payment) => ({ id: crypto.randomUUID(), entityType: 'Payment', entityId: payment.id, operation: 'DELETE' as const, payload: JSON.stringify({ id: payment.id }), attempts: 0, createdAt })),
-  ]
-  await db.transaction('rw', db.orders, db.payments, db.syncQueue, async () => {
-    await db.orders.bulkDelete(expiredOrderIds)
-    await db.payments.bulkDelete(expiredPayments.map((payment) => payment.id))
+  const changes: SyncQueueItem[] = []
+  await db.transaction('rw', db.orders, db.payments, db.reviews, db.financialLedger, db.syncQueue, async () => {
+    for (const order of expiredOrders) {
+      const snapshot = createFinancialLedgerSnapshot(order)
+      const payment = await db.payments.where('orderId').equals(order.id).first()
+      const ledger: FinancialLedger = {
+        id: crypto.randomUUID(),
+        orderId: order.id,
+        establishmentId: 'establishment',
+        closedAt: snapshot.closedAt instanceof Date ? snapshot.closedAt.toISOString() : String(snapshot.closedAt),
+        status: snapshot.status,
+        paymentMethod: payment?.method ?? order.paymentMethod ?? null,
+        subtotalCents: snapshot.subtotalCents,
+        discountCents: snapshot.discountCents,
+        serviceChargeCents: snapshot.serviceChargeCents,
+        totalCents: snapshot.totalCents,
+        itemCount: snapshot.itemCount,
+        archivedAt: createdAt,
+      }
+      await db.financialLedger.put(ledger)
+      await db.orders.update(order.id, { attendantName: 'Cliente anonimizado', items: [] })
+      await db.reviews.where('orderId').equals(order.id).modify((review) => { review.attendantName = 'Atendente anonimizado'; review.comment = undefined })
+      changes.push({ id: crypto.randomUUID(), entityType: 'FinancialLedger', entityId: ledger.id, operation: 'CREATE', payload: JSON.stringify(ledger), attempts: 0, createdAt })
+      changes.push({ id: crypto.randomUUID(), entityType: 'Order', entityId: order.id, operation: 'UPDATE', payload: JSON.stringify({ ...order, attendantName: 'Cliente anonimizado', items: [] }), attempts: 0, createdAt })
+    }
     await db.syncQueue.bulkAdd(changes)
   })
   return expiredOrders.length
@@ -505,7 +529,17 @@ function App() {
     const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate')) / 100, appearance }
     await db.settings.put(updated)
     await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
-    showNotice('Configurações salvas')
+    const operationalDays = Number(data.get('operationalRetention'))
+    const policy: RetentionPolicy = {
+      establishmentId: 'establishment',
+      operationalDays: normalizeRetentionPolicy({ operationalDays, archiveDays: Number(data.get('archiveRetention')), financialDays: Number(data.get('financialRetention')) }).operationalDays,
+      archiveDays: normalizeRetentionPolicy({ operationalDays, archiveDays: Number(data.get('archiveRetention')), financialDays: Number(data.get('financialRetention')) }).archiveDays,
+      financialDays: normalizeRetentionPolicy({ operationalDays, archiveDays: Number(data.get('archiveRetention')), financialDays: Number(data.get('financialRetention')) }).financialDays,
+      updatedAt: new Date().toISOString(),
+    }
+    await db.retentionPolicies.put(policy)
+    await enqueueSync('RetentionPolicy', policy.establishmentId, 'UPDATE', policy)
+    showNotice('Configurações e retenção salvas')
   }
   async function clearAppCache() { const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.update())) } showNotice('Cache do app limpo. Seus dados foram preservados.') }
   async function resetLocalData() { if (!window.confirm('Isso apagará mesas, produtos, pedidos, pagamentos e configurações deste dispositivo. Continuar?')) return; await db.delete(); localStorage.clear(); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.unregister())) } window.location.reload() }
@@ -667,19 +701,55 @@ function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tab
 }
 
 function HistoryView({ establishment, orders, tables, payments }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[] }) {
-  const [selectedDate, setSelectedDate] = useState(() => localDateKey(new Date()))
+  const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
+  const retentionPolicy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
+  const [selectedDate] = useState(() => localDateKey(new Date()))
   const [today] = useState(() => localDateKey(new Date()))
-  const [minimumDate] = useState(() => localDateKey(new Date(Date.now() - ORDER_HISTORY_RETENTION_DAYS * dayInMilliseconds)))
+  const [minimumDate] = useState(() => localDateKey(new Date(Date.now() - retentionPolicy.operationalDays * dayInMilliseconds)))
+  const [fromDate, setFromDate] = useState(() => minimumDate)
+  const [toDate, setToDate] = useState(() => today)
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState('TODOS')
+  const [paymentFilter, setPaymentFilter] = useState('TODOS')
+  const [page, setPage] = useState(1)
+  const [comparisonYear, setComparisonYear] = useState(new Date().getFullYear())
   const summary = buildDailyHistorySummary(orders, selectedDate)
-  const paymentByOrder = new Map(payments.map((payment) => [payment.orderId, payment]))
   const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
   const dateLabel = selectedDate ? new Date(`${selectedDate}T12:00:00`).toLocaleDateString('pt-BR', { dateStyle: 'long' }) : ''
+  const periodSummary = buildPeriodHistorySummary(orders, fromDate, toDate)
+  const paymentByOrder = new Map(payments.map((payment) => [payment.orderId, payment]))
+  const filteredOrders = periodSummary.orders.filter((order) => {
+    const table = tables.find((item) => item.id === order.tableId)
+    const payment = paymentByOrder.get(order.id)
+    const haystack = `${order.attendantName} ${order.tableId} ${table?.name ?? ''}`.toLowerCase()
+    if (search.trim() && !haystack.includes(search.trim().toLowerCase())) return false
+    if (statusFilter !== 'TODOS' && !(statusFilter === 'PAGO' ? order.status === 'PAID' : statusFilter === 'CANCELADO' ? order.status === 'CANCELED' || order.productionStatus === 'CANCELED' : order.productionStatus === statusFilter)) return false
+    if (paymentFilter !== 'TODOS' && (order.paymentMethod ?? payment?.method) !== paymentFilter) return false
+    return true
+  })
+  const paginated = paginateHistory(filteredOrders, page, 25)
+  const comparison = buildMonthlyHistoryComparison(orders, comparisonYear)
+  function exportCsv() {
+    const csv = buildHistoryCsv(filteredOrders, paymentByOrder)
+    const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `brubar-historico-${fromDate}-a-${toDate}.csv`
+    anchor.click()
+    URL.revokeObjectURL(url)
+  }
   return <section className="module-page history-page">
     <div className="module-toolbar history-controls">
-      <div><p className="eyebrow">CONTROLE DO ESTABELECIMENTO</p><h2>Histórico de pedidos</h2><p>Consulte vendas, cancelamentos e o movimento do dia. Os registros ficam disponíveis por {ORDER_HISTORY_RETENTION_DAYS} dias.</p></div>
+      <div><p className="eyebrow">CONTROLE DO ESTABELECIMENTO</p><h2>Histórico de pedidos</h2><p>Consulte vendas, cancelamentos e o movimento por período. Dados financeiros são preservados; dados pessoais antigos são anonimizados conforme a retenção configurada.</p></div>
       <div className="history-actions">
-        <label>Dia do resumo<input aria-label="Dia do resumo" type="date" min={minimumDate} max={today} value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /></label>
-        <button className="primary-button" type="button" onClick={() => window.print()}><ReceiptText size={18} /> Gerar PDF do dia</button>
+        <label>De<input aria-label="Data inicial" type="date" min={minimumDate} max={today} value={fromDate} onChange={(event) => { setFromDate(event.target.value); setPage(1) }} /></label>
+        <label>Até<input aria-label="Data final" type="date" min={minimumDate} max={today} value={toDate} onChange={(event) => { setToDate(event.target.value); setPage(1) }} /></label>
+        <label>Pesquisar<input aria-label="Pesquisar histórico" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1) }} placeholder="Mesa, cliente ou pedido" /></label>
+        <label>Status<select aria-label="Filtrar status" value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value); setPage(1) }}><option>TODOS</option><option>PAGO</option><option>CANCELADO</option><option>COMPLETED</option></select></label>
+        <label>Pagamento<select aria-label="Filtrar pagamento" value={paymentFilter} onChange={(event) => { setPaymentFilter(event.target.value); setPage(1) }}><option>TODOS</option><option>PIX</option><option>CASH</option><option>DEBIT</option><option>CREDIT</option><option>OTHER</option></select></label>
+        <button className="secondary-action" type="button" onClick={exportCsv}>Exportar CSV</button>
+        <button className="primary-button" type="button" onClick={() => window.print()}><ReceiptText size={18} /> Gerar PDF</button>
       </div>
     </div>
     <div id="history-print-area" className="history-print-area">
@@ -688,18 +758,24 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         <h2>Resumo diário e histórico</h2>
         <span>{dateLabel}</span>
       </header>
+      <div className="history-period-summary"><strong>Período</strong><span>{formatCurrency(periodSummary.totalSalesCents)} em vendas · {periodSummary.salesOrders.length} vendas · {periodSummary.canceledOrders.length} cancelamentos</span></div>
       <div className="history-summary-grid">
         <article><span>Faturamento bruto</span><strong>{formatCurrency(summary.totalSalesCents)}</strong></article>
         <article><span>Pedidos vendidos/finalizados</span><strong>{summary.salesOrders.length}</strong></article>
         <article><span>Ticket médio</span><strong>{formatCurrency(summary.averageTicketCents)}</strong></article>
         <article><span>Cancelamentos</span><strong>{summary.canceledOrders.length}</strong></article>
       </div>
-      {summary.orders.length === 0
-        ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste dia" text="Escolha outra data dentro dos últimos 90 dias." />
+      <div className="history-comparison">
+        <div><strong>Comparação anual</strong><label>Ano<select value={comparisonYear} onChange={(event) => setComparisonYear(Number(event.target.value))}>{[comparisonYear - 2, comparisonYear - 1, comparisonYear].map((year) => <option key={year} value={year}>{year}</option>)}</select></label></div>
+        <div className="history-month-grid">{comparison.months.map((month) => <article key={month.month}><span>{month.month.slice(5)}</span><strong>{formatCurrency(month.totalSalesCents)}</strong><small>{month.salesCount} venda(s)</small></article>)}</div>
+        <p>{comparison.variationPercent === null ? 'Sem ano anterior para comparar.' : `${comparison.variationPercent >= 0 ? '+' : ''}${comparison.variationPercent.toFixed(2)}% contra ${comparisonYear - 1}.`}</p>
+      </div>
+      {paginated.items.length === 0
+        ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste período" text={`Escolha uma data dentro da janela operacional de ${retentionPolicy.operationalDays} dias.`} />
         : <div className="history-table-wrap">
           <table className="history-table">
             <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th></tr></thead>
-            <tbody>{summary.orders.map((order) => {
+            <tbody>{paginated.items.map((order) => {
               const payment = paymentByOrder.get(order.id)
               const table = tables.find((item) => item.id === order.tableId)
               const isQrOrder = order.tableId.startsWith('qr:')
@@ -718,7 +794,8 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
             })}</tbody>
           </table>
         </div>}
-      <p className="history-retention-note">Após 90 dias do encerramento, o pedido e os pagamentos associados são removidos automaticamente deste estabelecimento.</p>
+      <div className="history-pagination"><button type="button" disabled={paginated.page <= 1} onClick={() => setPage(paginated.page - 1)}>Anterior</button><span>Página {paginated.page} de {paginated.totalPages} · {paginated.total} registro(s)</span><button type="button" disabled={paginated.page >= paginated.totalPages} onClick={() => setPage(paginated.page + 1)}>Próxima</button></div>
+      <p className="history-retention-note">Dados operacionais antigos são anonimizados após {retentionPolicy.operationalDays} dias. Totais, pagamentos e ledger financeiro são preservados por até {retentionPolicy.financialDays} dias para relatórios e obrigação contábil.</p>
     </div>
   </section>
 }
@@ -881,6 +958,8 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
 
 function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { establishment: Establishment; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void }) {
   const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
+  const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
+  const policy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
   return <section className="module-page settings-page">
     <div className="module-toolbar"><div><p className="eyebrow">PREFERÊNCIAS DO SISTEMA</p><h2>Configurações</h2><p>Ajuste os dados do negócio e a leitura da tela para cada ambiente.</p></div></div>
     <form className="settings-form" onSubmit={onSubmit}>
@@ -901,6 +980,15 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { 
           <label>Contraste<select name="contrast" defaultValue={appearance.contrast} onChange={(event) => { document.documentElement.dataset.brubarContrast = event.currentTarget.value }}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label>
           <label className="full-field">Brilho <strong className="range-value">{appearance.brightness}%</strong><input name="brightness" type="range" min="70" max="120" defaultValue={appearance.brightness} onChange={(event) => { document.documentElement.style.setProperty('--brubar-brightness', String(Number(event.currentTarget.value) / 100)); const label = event.currentTarget.parentElement?.querySelector('.range-value'); if (label) label.textContent = `${event.currentTarget.value}%` }} /></label>
           <label className="startup-audio-setting full-field"><span><strong>Som de abertura</strong><small>Silencie a animação inicial do aplicativo.</small></span><input name="startupSound" type="checkbox" defaultChecked={localStorage.getItem('brubar-startup-sound') !== 'off'} /></label>
+        </div>
+      </section>
+      <section className="settings-section">
+        <div><h3>Retenção e proteção financeira</h3><p>Os dados pessoais são retirados da operação antiga. Totais, pagamentos e relatórios financeiros são preservados em ledger.</p></div>
+        <div className="settings-grid">
+          <label>Operação detalhada (dias)<input name="operationalRetention" type="number" min="30" max="365" defaultValue={policy.operationalDays} /></label>
+          <label>Arquivo operacional (dias)<input name="archiveRetention" type="number" min="30" max="2555" defaultValue={policy.archiveDays} /></label>
+          <label className="full-field">Retenção financeira (dias)<input name="financialRetention" type="number" min="365" max="2555" defaultValue={policy.financialDays} /></label>
+          <p className="settings-info full-field">Padrão seguro: 90 dias de operação detalhada e 2555 dias de registros financeiros. Ajustes não apagam histórico automaticamente nem migram dados existentes.</p>
         </div>
       </section>
       <button className="confirm-button settings-save" type="submit">Salvar configurações <Check size={18} /></button>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Order } from '../db'
-import { buildDailyHistorySummary, isHistoricalOrder, isOrderHistoryExpired, localDateKey } from './order-history'
+import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, isHistoricalOrder, isOrderHistoryExpired, localDateKey, normalizeRetentionPolicy, paginateHistory } from './order-history'
 
 const now = Date.parse('2026-12-10T12:00:00.000Z')
 
@@ -51,6 +51,42 @@ describe('order history retention and summaries', () => {
 
   it('does not classify open orders as history', () => {
     expect(isHistoricalOrder(order({ status: 'OPEN', productionStatus: 'PREPARING' }))).toBe(false)
+  })
+
+  it('normalizes a configurable retention policy without losing financial retention', () => {
+    expect(normalizeRetentionPolicy({ operationalDays: 7, archiveDays: 30, financialDays: 2555 })).toEqual({ operationalDays: 30, archiveDays: 30, financialDays: 2555 })
+  })
+
+  it('builds monthly and annual comparisons', () => {
+    const comparison = buildMonthlyHistoryComparison([
+      order({ id: 'm1', closedAt: '2026-01-10T12:00:00.000Z', totalCents: 1000 }),
+      order({ id: 'm2', closedAt: '2026-02-10T12:00:00.000Z', totalCents: 3000 }),
+      order({ id: 'p1', closedAt: '2025-02-10T12:00:00.000Z', totalCents: 1500 }),
+    ], 2026)
+    expect(comparison.months[0].totalSalesCents).toBe(1000)
+    expect(comparison.months[1].totalSalesCents).toBe(3000)
+    expect(comparison.currentYearCents).toBe(4000)
+    expect(comparison.previousYearCents).toBe(1500)
+    expect(comparison.variationPercent).toBeGreaterThan(0)
+  })
+
+  it('filters periods, paginates and creates CSV safely', () => {
+    const period = buildPeriodHistorySummary([
+      order({ id: 'a', closedAt: '2026-12-01T12:00:00.000Z', totalCents: 1000 }),
+      order({ id: 'b', closedAt: '2026-12-10T12:00:00.000Z', totalCents: 2000 }),
+    ], '2026-12-01', '2026-12-05')
+    expect(period.salesOrders.map(({ id }) => id)).toEqual(['a'])
+    const page = paginateHistory([1, 2, 3, 4, 5], 2, 2)
+    expect(page.items).toEqual([3, 4])
+    expect(page.totalPages).toBe(3)
+    expect(buildHistoryCsv([order({ id: 'csv', attendantName: 'João, Silva', closedAt: '2026-12-10T12:00:00.000Z', totalCents: 1000 })])).toContain('"')
+  })
+
+  it('creates an immutable financial snapshot from a terminal order', () => {
+    const snapshot = createFinancialLedgerSnapshot(order({ id: 'ledger', items: [{ id: 'p', section: 'FOOD', category: 'Geral', name: 'X', description: '', priceCents: 2500, favorite: false, active: true, createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(), quantity: 1 }], totalCents: 2750 }))
+    expect(snapshot.orderId).toBe('ledger')
+    expect(snapshot.totalCents).toBe(2750)
+    expect(snapshot.itemCount).toBe(1)
   })
 
   it('keeps archived completed and canceled orders in the daily history', () => {

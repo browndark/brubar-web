@@ -22,21 +22,52 @@ model SyncChange {
 }
 
 model Establishment {
-  id                 String     @id
-  name               String
-  phone              String
-  address            String?
-  serviceChargeRate  Float
-  currency           String     @default("BRL")
-  appearance         Json?
-  createdAt          DateTime   @default(now())
-  updatedAt          DateTime   @updatedAt
-  users              AdminUser[]
-  venueTables        VenueTable[]
-  products           Product[]
-  orders             Order[]
-  payments           Payment[]
-  reviews            Review[]
+  id                String            @id
+  name              String
+  phone             String
+  address           String?
+  serviceChargeRate Float
+  currency          String            @default("BRL")
+  appearance        Json?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+  users             AdminUser[]
+  venueTables       VenueTable[]
+  products          Product[]
+  orders            Order[]
+  payments          Payment[]
+  reviews           Review[]
+  retentionPolicy   RetentionPolicy?
+  financialLedger   FinancialLedger[]
+}
+
+model RetentionPolicy {
+  establishmentId String        @id
+  operationalDays Int           @default(90)
+  archiveDays     Int           @default(2555)
+  financialDays   Int           @default(2555)
+  updatedAt       DateTime      @updatedAt
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+}
+
+model FinancialLedger {
+  id                 String        @id
+  establishmentId    String
+  orderId            String
+  closedAt           DateTime
+  status             String
+  paymentMethod      String?
+  subtotalCents      Int
+  discountCents      Int           @default(0)
+  serviceChargeCents Int           @default(0)
+  totalCents         Int
+  itemCount          Int
+  archivedAt         DateTime      @default(now())
+  establishment      Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@unique([establishmentId, orderId])
+  @@index([establishmentId, closedAt])
+  @@index([establishmentId, paymentMethod])
 }
 
 model AdminUser {
@@ -87,23 +118,23 @@ model Product {
 }
 
 model Order {
-  id                   String        @id
-  publicRequestId      String?       @unique
-  establishmentId      String
-  tableId              String
-  attendantName        String
-  items                Json
-  openedAt             DateTime
-  discountCents        Int           @default(0)
-  serviceChargeRate    Float         @default(0.1)
-  status               String
-  productionStatus     String
-  totalCents           Int?
-  closedAt             DateTime?
-  paymentMethod        String?
-  kanbanHiddenAt       DateTime?
-  updatedAt            DateTime      @updatedAt
-  establishment        Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  id                String        @id
+  publicRequestId   String?       @unique
+  establishmentId   String
+  tableId           String
+  attendantName     String
+  items             Json
+  openedAt          DateTime
+  discountCents     Int           @default(0)
+  serviceChargeRate Float         @default(0.1)
+  status            String
+  productionStatus  String
+  totalCents        Int?
+  closedAt          DateTime?
+  paymentMethod     String?
+  kanbanHiddenAt    DateTime?
+  updatedAt         DateTime      @updatedAt
+  establishment     Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
 
   @@index([establishmentId, status])
   @@index([establishmentId, tableId])
@@ -139,46 +170,46 @@ model Review {
 }
 
 model Tenant {
-  id                    String          @id @default(uuid())
-  businessName          String
-  contactName           String
-  email                 String          @unique
-  phone                 String
-  publicSlug            String          @unique
-  passwordHash          String
-  authVersion           Int             @default(0)
-  passwordSetupTokenHash String?        @unique
-  passwordSetupExpiresAt DateTime?
-  archivedAt            DateTime?
-  planName              String
-  monthlyAmountCents    Int
-  subscriptionStatus    String          @default("TRIAL")
-  trialEndsAt           DateTime?
-  nextDueAt             DateTime?
-  databaseStatus        String          @default("PENDING_DATABASE")
-  databaseResourceId    String?         @unique
-  encryptedDatabaseUrl  String?
-  legacyImportKey       String?         @unique
-  notes                 String?
-  createdAt             DateTime        @default(now())
-  updatedAt             DateTime        @updatedAt
-  payments              TenantPayment[]
-  supportTickets        SupportTicket[]
-  notifications         CrmNotification[]
-  planChangeRequests    PlanChangeRequest[]
-  billingAlertMessage   String?
-  billingAlertCreatedAt DateTime?
+  id                      String              @id @default(uuid())
+  businessName            String
+  contactName             String
+  email                   String              @unique
+  phone                   String
+  publicSlug              String              @unique
+  passwordHash            String
+  authVersion             Int                 @default(0)
+  passwordSetupTokenHash  String?             @unique
+  passwordSetupExpiresAt  DateTime?
+  archivedAt              DateTime?
+  planName                String
+  monthlyAmountCents      Int
+  subscriptionStatus      String              @default("TRIAL")
+  trialEndsAt             DateTime?
+  nextDueAt               DateTime?
+  databaseStatus          String              @default("PENDING_DATABASE")
+  databaseResourceId      String?             @unique
+  encryptedDatabaseUrl    String?
+  legacyImportKey         String?             @unique
+  notes                   String?
+  createdAt               DateTime            @default(now())
+  updatedAt               DateTime            @updatedAt
+  payments                TenantPayment[]
+  supportTickets          SupportTicket[]
+  notifications           CrmNotification[]
+  planChangeRequests      PlanChangeRequest[]
+  billingAlertMessage     String?
+  billingAlertCreatedAt   DateTime?
   cancellationRequestedAt DateTime?
   cancellationReason      String?
-  discountPercentBps      Int       @default(0)
-  discountAmountCents     Int       @default(0)
+  discountPercentBps      Int                 @default(0)
+  discountAmountCents     Int                 @default(0)
   couponCode              String?
-  onboardingStatus        String    @default("PENDING")
-  onboardingStep          Int       @default(1)
+  onboardingStatus        String              @default("PENDING")
+  onboardingStep          Int                 @default(1)
   onboardingError         String?
   onboardingCompletedAt   DateTime?
-  planId                String?
-  plan                  SubscriptionPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
+  planId                  String?
+  plan                    SubscriptionPlan?   @relation(fields: [planId], references: [id], onDelete: SetNull)
 
   @@index([subscriptionStatus, nextDueAt])
   @@index([databaseStatus])
@@ -203,44 +234,44 @@ model SubscriptionPlan {
 }
 
 model CommercialCoupon {
-  id                 String   @id @default(uuid())
-  code               String   @unique
-  name               String
-  kind               String
-  percentBps         Int      @default(0)
-  amountCents        Int      @default(0)
-  maxRedemptions     Int      @default(0)
-  redemptionCount    Int      @default(0)
-  expiresAt          DateTime?
-  active             Boolean  @default(true)
-  tenantId           String?
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  id              String    @id @default(uuid())
+  code            String    @unique
+  name            String
+  kind            String
+  percentBps      Int       @default(0)
+  amountCents     Int       @default(0)
+  maxRedemptions  Int       @default(0)
+  redemptionCount Int       @default(0)
+  expiresAt       DateTime?
+  active          Boolean   @default(true)
+  tenantId        String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   @@index([active, expiresAt])
   @@index([tenantId])
 }
 
 model TenantPayment {
-  id                String   @id @default(uuid())
+  id                String    @id @default(uuid())
   tenantId          String
   amountCents       Int
   method            String
-  status            String   @default("CONFIRMED")
-  provider          String   @default("MANUAL")
+  status            String    @default("CONFIRMED")
+  provider          String    @default("MANUAL")
   providerPaymentId String?
-  idempotencyKey    String?  @unique
-  gatewayEventId    String?  @unique
-  paymentKind       String   @default("SUBSCRIPTION")
-  prorationCents    Int      @default(0)
+  idempotencyKey    String?   @unique
+  gatewayEventId    String?   @unique
+  paymentKind       String    @default("SUBSCRIPTION")
+  prorationCents    Int       @default(0)
   confirmedAt       DateTime?
-  paidAt            DateTime @default(now())
+  paidAt            DateTime  @default(now())
   periodStartsAt    DateTime?
   periodEndsAt      DateTime?
   reference         String?
   note              String?
-  createdAt         DateTime @default(now())
-  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdAt         DateTime  @default(now())
+  tenant            Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, paidAt])
   @@index([provider, providerPaymentId])
@@ -248,13 +279,13 @@ model TenantPayment {
 }
 
 model PaymentWebhookEvent {
-  id          String   @id @default(uuid())
+  id          String    @id @default(uuid())
   provider    String
   eventId     String
   tenantId    String?
   eventType   String
   processedAt DateTime?
-  receivedAt  DateTime @default(now())
+  receivedAt  DateTime  @default(now())
 
   @@unique([provider, eventId])
   @@index([provider, receivedAt])
@@ -262,12 +293,12 @@ model PaymentWebhookEvent {
 }
 
 model RevokedSession {
-  sessionHash String   @id
-  kind        String
-  tenantId    String?
+  sessionHash  String   @id
+  kind         String
+  tenantId     String?
   crmProfileId String?
-  expiresAt   DateTime
-  revokedAt   DateTime @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime @default(now())
 
   @@index([expiresAt])
   @@index([tenantId, revokedAt])
@@ -283,49 +314,68 @@ model SecurityRateLimit {
 }
 
 model MasterMfaEnrollment {
-  id                 String   @id @default("master")
-  secretEncrypted    String
-  enabled            Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  id              String   @id @default("master")
+  secretEncrypted String
+  enabled         Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 }
 
 model MasterMfaRecoveryCode {
-  id       String    @id @default(uuid())
-  codeHash String    @unique
-  usedAt   DateTime?
-  createdAt DateTime @default(now())
+  id        String    @id @default(uuid())
+  codeHash  String    @unique
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   @@index([usedAt, createdAt])
 }
 
 model CrmNotification {
-  id         String   @id @default(uuid())
-  tenantId   String
-  title      String
-  message    String
+  id          String    @id @default(uuid())
+  tenantId    String
+  title       String
+  message     String
   senderEmail String
-  createdAt  DateTime @default(now())
-  readAt     DateTime?
-  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+  readAt      DateTime?
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, createdAt])
   @@index([tenantId, readAt])
 }
 
 model PlanChangeRequest {
-  id                         String    @id @default(uuid())
-  tenantId                   String
-  requestedPlanName          String
+  id                          String    @id @default(uuid())
+  tenantId                    String
+  requestedPlanName           String
   requestedMonthlyAmountCents Int
-  status                     String    @default("PENDING")
-  requestedAt                DateTime  @default(now())
-  resolvedAt                 DateTime?
-  resolvedBy                 String?
-  tenant                     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  status                      String    @default("PENDING")
+  requestedAt                 DateTime  @default(now())
+  resolvedAt                  DateTime?
+  resolvedBy                  String?
+  tenant                      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([status, requestedAt])
   @@index([tenantId, status])
+}
+
+model BackupRun {
+  id              String    @id @default(uuid())
+  scope           String
+  tenantId        String?
+  status          String
+  storageLocation String?
+  encrypted       Boolean   @default(true)
+  artifactSha256  String?
+  sizeBytes       Int?
+  startedAt       DateTime  @default(now())
+  completedAt     DateTime?
+  expiresAt       DateTime?
+  errorMessage    String?
+
+  @@index([scope, startedAt])
+  @@index([tenantId, startedAt])
+  @@index([status, startedAt])
 }
 
 model CrmAuditLog {
@@ -353,21 +403,21 @@ model CrmProfile {
 }
 
 model SupportTicket {
-  id                           String                 @id @default(uuid())
-  tenantId                     String
-  subject                      String
-  category                     String
-  status                       String                 @default("OPEN")
-  privacyNoticeAcknowledgedAt  DateTime               @default(now())
-  supportApprovedAt            DateTime?
-  supportAccessUsedAt          DateTime?
-  activeSupportTokenId         String?
-  supportSessionExpiresAt      DateTime?
-  createdAt                    DateTime               @default(now())
-  updatedAt                    DateTime               @updatedAt
-  resolvedAt                   DateTime?
-  tenant                       Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict)
-  messages                     SupportTicketMessage[]
+  id                          String                 @id @default(uuid())
+  tenantId                    String
+  subject                     String
+  category                    String
+  status                      String                 @default("OPEN")
+  privacyNoticeAcknowledgedAt DateTime               @default(now())
+  supportApprovedAt           DateTime?
+  supportAccessUsedAt         DateTime?
+  activeSupportTokenId        String?
+  supportSessionExpiresAt     DateTime?
+  createdAt                   DateTime               @default(now())
+  updatedAt                   DateTime               @updatedAt
+  resolvedAt                  DateTime?
+  tenant                      Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  messages                    SupportTicketMessage[]
 
   @@index([tenantId, status, updatedAt])
   @@index([status, updatedAt])

@@ -164,9 +164,16 @@ async function applyRemoteChange(change: SyncQueueItem & { createdAt: string; pa
   }
   if (change.entityType === 'VenueTable') { if (change.operation === 'DELETE') await db.venueTables.delete(change.entityId); else await db.venueTables.put(payload as never) }
   if (change.entityType === 'Product') { if (change.operation === 'DELETE') await db.products.delete(change.entityId); else await db.products.put(payload as never) }
-  if (change.entityType === 'Order') { if (change.operation === 'DELETE') await db.orders.delete(change.entityId); else await db.orders.put(payload as never) }
-  if (change.entityType === 'Payment') { if (change.operation === 'DELETE') await db.payments.delete(change.entityId); else await db.payments.put(payload as never) }
+  if (change.entityType === 'Order') {
+    if (change.operation === 'DELETE') {
+      const order = await db.orders.get(change.entityId)
+      if (order) await db.orders.update(change.entityId, { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', items: [] })
+    } else await db.orders.put(payload as never)
+  }
+  if (change.entityType === 'Payment') { if (change.operation !== 'DELETE') await db.payments.put(payload as never) }
   if (change.entityType === 'Review') { if (change.operation === 'DELETE') await db.reviews.delete(change.entityId); else await db.reviews.put(payload as never) }
+  if (change.entityType === 'RetentionPolicy') { if (change.operation !== 'DELETE') await db.retentionPolicies.put(payload as never) }
+  if (change.entityType === 'FinancialLedger') { if (change.operation !== 'DELETE') await db.financialLedger.put(payload as never) }
 }
 
 async function pullRemote() {
