@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { Bell, Check, ChevronLeft, Coffee, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, Volume2, WifiOff, X } from 'lucide-react'
+import { Bell, Check, ChevronLeft, Coffee, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, WifiOff, X } from 'lucide-react'
 import { calculateCheckout, formatCurrency } from './domain/finance'
 import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display'
 import { buildDailyHistorySummary, historyDate, isOrderHistoryExpired, isSaleHistoryOrder, localDateKey, ORDER_HISTORY_RETENTION_DAYS } from './domain/order-history'
@@ -75,7 +75,6 @@ const makeId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
 const toOrderLines = (items: Order['items']) => items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents }))
 const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', '.')) * 100)
 const authUserKey = 'brubar-authenticated-user'
-const startupAudioMutedKey = 'brubar-startup-audio-muted'
 const dayInMilliseconds = 24 * 60 * 60 * 1000
 const featureLabels: Record<string, string> = {
   kitchen: 'Painel da cozinha',
@@ -139,7 +138,6 @@ function App() {
   const [syncState, setSyncState] = useState<'offline' | 'syncing' | 'synced'>('offline')
   const [hasSyncSession, setHasSyncSession] = useState(hasTenantSession)
   const [subscriptionRestricted, setSubscriptionRestricted] = useState(hasRestrictedSubscription)
-  const [startupAudioMuted, setStartupAudioMuted] = useState(() => localStorage.getItem(startupAudioMutedKey) === 'true')
   const [accountProfile, setAccountProfile] = useState<AccountProfile>()
   const [notifications, setNotifications] = useState<AppNotification[]>([])
   const [notificationPanelOpen, setNotificationPanelOpen] = useState(false)
@@ -444,9 +442,6 @@ function App() {
     const data = new FormData(event.currentTarget)
     const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Number(data.get('brightness')) }
     const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate')) / 100, appearance }
-    const muteAudio = data.get('startupAudioMuted') === 'on'
-    localStorage.setItem(startupAudioMutedKey, String(muteAudio))
-    setStartupAudioMuted(muteAudio)
     await db.settings.put(updated)
     await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
     showNotice('Configurações salvas')
@@ -458,9 +453,9 @@ function App() {
   const unreadNotifications = notifications.filter((notification) => !notification.readAt).length
   if (!establishment) {
     if (!isSyncConfigured()) return <SetupScreen onSubmit={finishSetup} />
-    return <LoginScreen onLogin={login} allowWorkspaceReset={false} audioMuted={startupAudioMuted} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
+    return <LoginScreen onLogin={login} allowWorkspaceReset={false} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
   }
-  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} audioMuted={startupAudioMuted} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
+  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
   const activeProducts = products.filter((product) => product.active)
   const cachedEntitlements = getCachedEntitlements()
   const kitchenAvailable = accountProfile?.tenant.plan
@@ -497,7 +492,7 @@ function App() {
       {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
       {view === 'support' && <SupportTickets />}
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} onAdvanceOnboarding={(step) => void advanceOnboarding(step)} />}
-      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} startupAudioMuted={startupAudioMuted} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />}
+      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />}
     </main>
     {activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />}
     {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
@@ -730,12 +725,12 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
 }
 
 function SetupScreen({ onSubmit }: { onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
-function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, audioMuted }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean; audioMuted: boolean }) {
+function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean }) {
   const [mode, setMode] = useState<'login' | 'reset'>('login')
   const [error, setError] = useState('')
   const [introComplete, setIntroComplete] = useState(false)
 
-  if (!introComplete) return <BrandIntro audioMuted={audioMuted} onComplete={() => setIntroComplete(true)} />
+  if (!introComplete) return <BrandIntro onComplete={() => setIntroComplete(true)} />
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -770,10 +765,10 @@ function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, audioMute
   </div></main>
 }
 
-function BrandIntro({ onComplete, audioMuted }: { onComplete: () => void; audioMuted: boolean }) {
+function BrandIntro({ onComplete }: { onComplete: () => void }) {
   const audioRef = useRef<HTMLAudioElement>(null)
   const completionTimerRef = useRef<number | null>(null)
-  const [audioState, setAudioState] = useState<'starting' | 'playing' | 'blocked' | 'failed' | 'muted' | 'ending'>('starting')
+  const [audioState, setAudioState] = useState<'starting' | 'playing' | 'blocked' | 'failed' | 'ending'>('starting')
   const [isEnding, setIsEnding] = useState(false)
 
   const finishIntro = useCallback(() => {
@@ -788,45 +783,38 @@ function BrandIntro({ onComplete, audioMuted }: { onComplete: () => void; audioM
     let active = true
     const audio = audioRef.current
     if (!audio) return
-    audio.muted = audioMuted
+    audio.muted = false
     void audio.play()
-      .then(() => { if (active) setAudioState(audioMuted ? 'muted' : 'playing') })
+      .then(() => { if (active) setAudioState('playing') })
       .catch(() => {
         if (!active) return
-        if (audioMuted) {
-          setAudioState('muted')
-          completionTimerRef.current = window.setTimeout(finishIntro, 350)
-        } else {
-          setAudioState('blocked')
-        }
+        setAudioState('blocked')
+        completionTimerRef.current = window.setTimeout(finishIntro, 1200)
       })
+    const playOnUserGesture = () => {
+      if (audio.paused) void audio.play().then(() => setAudioState('playing')).catch(() => setAudioState('blocked'))
+    }
+    window.addEventListener('pointerdown', playOnUserGesture, { once: true })
+    window.addEventListener('keydown', playOnUserGesture, { once: true })
     return () => {
       active = false
       audio.pause()
+      window.removeEventListener('pointerdown', playOnUserGesture)
+      window.removeEventListener('keydown', playOnUserGesture)
       if (completionTimerRef.current !== null) window.clearTimeout(completionTimerRef.current)
     }
-  }, [audioMuted, finishIntro])
-
-  async function playAudio() {
-    try {
-      await audioRef.current?.play()
-      setAudioState('playing')
-    } catch {
-      setAudioState('failed')
-    }
-  }
+  }, [finishIntro])
 
   return <main className={`brubar-intro${isEnding ? ' is-ending' : ''}`}>
     <section className={`brubar-intro-card${isEnding ? ' is-ending' : ''}`} aria-label="Abertura do Brubar">
-      <img className="brubar-intro-logo" src="/brubar.svg" alt="Logo Brubar" />
+      <img className="brubar-intro-logo" src={`${import.meta.env.BASE_URL}brubar.svg`} alt="Logo Brubar" />
       <div className={`brubar-sound-wave ${audioState === 'playing' ? 'is-playing' : ''}`} aria-hidden="true"><i /><i /><i /><i /><i /></div>
-      <audio ref={audioRef} src="/brubaar.mp3" preload="auto" muted={audioMuted} onEnded={finishIntro} onError={() => setAudioState(audioMuted ? 'muted' : 'blocked')} />
-      {!audioMuted && (audioState === 'blocked' || audioState === 'failed') && <button className="brubar-audio-start" onClick={() => void playAudio()}><Volume2 size={17} /> Tocar áudio e iniciar</button>}
+      <audio ref={audioRef} src={`${import.meta.env.BASE_URL}brubaar.mp3`} preload="auto" onEnded={finishIntro} onError={() => setAudioState('failed')} />
     </section>
   </main>
 }
 
-function SettingsView({ establishment, startupAudioMuted, onSubmit, onClearCache, onResetData }: { establishment: Establishment; startupAudioMuted: boolean; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void }) {
+function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { establishment: Establishment; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void }) {
   const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
   return <section className="module-page settings-page">
     <div className="module-toolbar"><div><p className="eyebrow">PREFERÊNCIAS DO SISTEMA</p><h2>Configurações</h2><p>Ajuste os dados do negócio e a leitura da tela para cada ambiente.</p></div></div>
@@ -848,10 +836,6 @@ function SettingsView({ establishment, startupAudioMuted, onSubmit, onClearCache
           <label>Contraste<select name="contrast" defaultValue={appearance.contrast}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label>
           <label className="full-field">Brilho <strong className="range-value">{appearance.brightness}%</strong><input name="brightness" type="range" min="70" max="120" defaultValue={appearance.brightness} /></label>
         </div>
-      </section>
-      <section className="settings-section">
-        <div><h3>Som de abertura</h3><p>A animação de início continua; essa preferência afeta somente o áudio neste dispositivo.</p></div>
-        <label className="startup-audio-setting"><span><strong>Silenciar o áudio ao iniciar</strong><small>O Brubar lembrará desta escolha nas próximas aberturas.</small></span><input name="startupAudioMuted" type="checkbox" defaultChecked={startupAudioMuted} /></label>
       </section>
       <button className="confirm-button settings-save" type="submit">Salvar configurações <Check size={18} /></button>
     </form>
