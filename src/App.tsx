@@ -231,7 +231,7 @@ function App() {
   }
   const accountUserId = authenticatedUser?.id
   useEffect(() => {
-    if (!accountUserId || !hasTenantSession() || !isSyncConfigured() || supportMode) return
+    if (!accountUserId || !isSyncConfigured() || supportMode) return
     let active = true
     const refresh = async () => {
       try {
@@ -244,7 +244,7 @@ function App() {
         const message = cause instanceof Error ? cause.message : 'Não foi possível carregar as notificações.'
         if (message.includes('Tenant authentication required') || message.includes('Esta sessão foi encerrada')) {
           setAccountProfile(undefined)
-          setNotificationError('A sessão ainda não foi renovada. Use Entrar novamente para atualizar a assinatura.')
+          setNotificationError('')
           return
         }
         setNotificationError(message)
