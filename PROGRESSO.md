@@ -3,7 +3,7 @@
 Última validação técnica registrada:
 
 - 11 arquivos de teste.
-- 58 testes automatizados.
+- 62 testes automatizados.
 - Typecheck concluído.
 - Lint concluído.
 - Build de produção concluído.
@@ -33,6 +33,12 @@
 - Preparação de staging com bancos separados.
 - Provisionamento staging idempotente com role, senha, database e limite de pool por tenant.
 - Teste unitário de credenciais e nomes separados por tenant.
+- Painel Render autenticado e confirmado: instância `brubar-db` PostgreSQL 18 Free, 256 MB RAM, 1 GB storage e 4,97% utilizado.
+- Render Free confirmado sem connection pooling gerenciado, sem read replica, sem high availability e com expiração em 30 dias.
+- Provisionamento real não executado.
+- Acesso cruzado real não executado.
+- Rollback e restauração reais não executados.
+- Limites reais de connection/storage não exercitados além da leitura do painel.
 - Consulta local PostgreSQL confirmou que o usuário operacional não possui `SUPERUSER`, `CREATEDB` ou `CREATEROLE`.
 - Provisionamento staging requer credencial administrativa separada; o usuário atual não foi usado para provisionar banco.
 - Script `npm run staging:cross-tenant` disponível para testar dois bancos reais em staging.

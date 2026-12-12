@@ -75,7 +75,21 @@ O provisionador:
 ### Validação do provedor
 
 A instância local PostgreSQL foi usada para validar os utilitários de nome, URL e isolamento.
-O provedor produtivo Render não foi alterado nem validado com credenciais reais.
+O painel administrativo real do Render foi aberto e confirmou a instância `brubar-db` como PostgreSQL 18 Free na região Oregon.
+Os seguintes limites foram confirmados diretamente na instância atual:
+
+- Plano Free.
+- 256 MB de RAM.
+- 1 GB de armazenamento.
+- 4,97% de armazenamento utilizado no momento da verificação.
+- Expiração em 7 de janeiro de 2027.
+- Connection pooling desativado.
+- Read replica desativada.
+- High availability desativada.
+
+Nenhuma credencial administrativa real ou URL secreta foi adicionada ao repositório.
+Nenhum banco ou dado de produção foi alterado.
+O provedor não possui uma instância staging separada configurada para o piloto compartilhado.
 Para confirmar suporte a múltiplos bancos no Render, o usuário administrativo do staging precisa testar:
 
 - Permissão para `CREATE DATABASE`.
