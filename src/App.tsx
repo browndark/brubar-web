@@ -152,6 +152,32 @@ function App() {
   const totals = activeOrder ? calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }) : undefined
 
   useEffect(() => { if (authenticatedUser) void db.users.put(authenticatedUser) }, [authenticatedUser])
+  useEffect(() => {
+    if (!accountApiUrl || authenticatedUser) return
+    let active = true
+    void fetch(`${accountApiUrl}/api/auth/session`, { credentials: 'include' })
+      .then(async (response) => {
+        if (!response.ok) return
+        const session = await response.json() as {
+          tenantId: string
+          publicSlug: string
+          support?: boolean
+          user: AdminUser
+          csrfToken?: string
+        }
+        if (!active) return
+        localStorage.setItem('brubar-tenant-id', session.tenantId)
+        localStorage.setItem('brubar-public-slug', session.publicSlug)
+        localStorage.setItem('brubar-subscription-restricted', 'false')
+        localStorage.setItem(authUserKey, JSON.stringify(session.user))
+        setAuthenticatedUser(session.user)
+        setHasSyncSession(true)
+        setSubscriptionRestricted(false)
+        window.dispatchEvent(new Event('brubar-tenant-session'))
+      })
+      .catch(() => undefined)
+    return () => { active = false }
+  }, [authenticatedUser])
   useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15000); return () => window.clearInterval(timer) }, [])
   useEffect(() => {
     if (!isSyncConfigured() || !hasSyncSession) return
