@@ -131,6 +131,17 @@
 .subscription-onboarding-list li.is-active>span{background:#ff6b00;color:#fff}
 .subscription-onboarding-list button{padding:6px 8px;border:1px solid #ffb779;border-radius:7px;background:#fff;color:#c45a12;font-size:9px;font-weight:800}
 .subscription-onboarding-error{margin:0 0 10px;padding:10px;border-radius:8px;background:#fff1f1;color:#b42323;font-size:10px}
+.subscription-access{margin-bottom:16px;padding:18px;border:1px solid #e6e9e8;border-radius:14px;background:#fff}
+.subscription-access-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.subscription-access-grid article{display:flex;align-items:flex-start;gap:9px;min-height:58px;padding:11px;border:1px solid #edf0ef;border-radius:9px}
+.subscription-access-grid article>span{display:grid;place-items:center;width:24px;height:24px;flex:none;border-radius:50%}
+.subscription-access-grid article.is-available{border-color:#bee8ca;background:#f2fff6}
+.subscription-access-grid article.is-available>span{background:#24bd5b;color:#fff}
+.subscription-access-grid article.is-unavailable{border-color:#e7e9e8;background:#f8f9f8;color:#7b858d}
+.subscription-access-grid article.is-unavailable>span{background:#eef1f0;color:#879397}
+.subscription-access-grid article div{display:grid;gap:4px}
+.subscription-access-grid strong{font-size:10px}
+.subscription-access-grid small{color:#879397;font-size:9px}
 .nav-item-premium{position:relative}
 .premium-lock{margin-left:auto;padding:3px 6px;border:1px solid #ffb36d;border-radius:20px;background:#fff7ed;color:#d85d00;font-size:8px;font-weight:800}
 .feature-entitlement-modal{position:relative;width:min(470px,calc(100vw - 32px));padding:28px;border:1px solid #e6e9e8;border-radius:16px;background:#fff;color:#263135;box-shadow:0 24px 70px #161a1d30}
@@ -155,4 +166,4 @@
 .theme-dark .billing-alert-banner small{color:#d5bb87}
 .theme-dark .upgrade-pending{border-color:#354c6c;background:#202d3f;color:#c4ddff}
 @media(max-width:900px){.subscription-cards{grid-template-columns:1fr 1fr}.subscription-card:last-child{grid-column:1/-1}.subscription-overview,.subscription-details-grid{grid-template-columns:1fr}.subscription-cancellation{grid-template-columns:1fr}}
-@media(max-width:650px){.subscription-heading{flex-direction:column}.subscription-summary,.subscription-status-chip{justify-content:flex-start}.subscription-status-chip{min-width:0;text-align:left}.subscription-cards,.subscription-footnotes,.subscription-overview-grid,.subscription-feature-list,.subscription-payment-list article,.subscription-onboarding-list{grid-template-columns:1fr}.subscription-card:last-child{grid-column:auto}.subscription-card>p{min-height:0}.startup-audio-setting{align-items:flex-start}.notification-panel{right:-40px}.subscription-section-heading{align-items:flex-start;flex-direction:column}}
+@media(max-width:650px){.subscription-heading{flex-direction:column}.subscription-summary,.subscription-status-chip{justify-content:flex-start}.subscription-status-chip{min-width:0;text-align:left}.subscription-cards,.subscription-footnotes,.subscription-overview-grid,.subscription-feature-list,.subscription-payment-list article,.subscription-onboarding-list,.subscription-access-grid{grid-template-columns:1fr}.subscription-card:last-child{grid-column:auto}.subscription-card>p{min-height:0}.startup-audio-setting{align-items:flex-start}.notification-panel{right:-40px}.subscription-section-heading{align-items:flex-start;flex-direction:column}}

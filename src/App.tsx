@@ -325,19 +325,6 @@ function App() {
       setProfileBusy(false)
     }
   }
-  async function advanceOnboarding(step: number) {
-    setProfileBusy(true)
-    setNotificationError('')
-    try {
-      await tenantAccountRequest('/api/auth/onboarding/advance', { method: 'POST', body: JSON.stringify({ step }) })
-      await refreshAccountData()
-      showNotice(step === 11 ? 'Onboarding concluído. Seu estabelecimento está pronto.' : 'Etapa concluída.')
-    } catch (cause) {
-      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível avançar o onboarding.')
-    } finally {
-      setProfileBusy(false)
-    }
-  }
   async function markNotificationRead(notification: AppNotification) {
     if (notification.readAt) return
     setNotificationError('')
@@ -553,7 +540,7 @@ function App() {
       {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
       {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
       {view === 'support' && <SupportTickets />}
-      {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} onAdvanceOnboarding={(step) => void advanceOnboarding(step)} />}
+      {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
       {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />}
     </main>
     {activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />}
@@ -911,7 +898,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData }: { 
   </section>
 }
 
-function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel, onAdvanceOnboarding }: { profile?: AccountProfile; busy: boolean; error: string; onPlanChange: (planName: string) => void; onCancel: (reason: string) => void; onAdvanceOnboarding: (step: number) => void }) {
+function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: { profile?: AccountProfile; busy: boolean; error: string; onPlanChange: (planName: string) => void; onCancel: (reason: string) => void }) {
   if (!profile) return <section className="module-page subscription-page"><p className="eyebrow">MINHA ASSINATURA</p><h2>Sua assinatura</h2>{error ? <p className="account-action-error" role="alert">{error}</p> : <p>Carregando os dados da assinatura...</p>}</section>
   const tenant = profile.tenant
   const currentDate = tenant.nextDueAt ?? tenant.trialEndsAt
@@ -941,29 +928,17 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel, onA
     {profile.pendingPlanChangeRequest && <div className="subscription-notice" role="status"><strong>Alteração registrada</strong><span>Seu plano solicitado está registrado no CRM e será atualizado pela equipe.</span></div>}
     {tenant.cancellationRequestedAt && <div className="subscription-notice cancellation-pending" role="status"><strong>Cancelamento solicitado</strong><span>Solicitado em {new Date(tenant.cancellationRequestedAt).toLocaleDateString('pt-BR')}. O acesso permanece ativo até o Brubar confirmar.</span></div>}
     {error && <p className="account-action-error" role="alert">{error}</p>}
-    <section className="subscription-onboarding">
-      <div className="subscription-detail-heading"><div><p className="eyebrow">CONFIGURAÇÃO INICIAL</p><h3>Onboarding do estabelecimento</h3></div><span>{tenant.onboardingStatus === 'COMPLETED' ? 'Concluído' : `Etapa ${tenant.onboardingStep} de 11`}</span></div>
-      {tenant.onboardingError && <p className="subscription-onboarding-error">{tenant.onboardingError}</p>}
-      <ol className="subscription-onboarding-list">
-        {[
-          'Estabelecimento cadastrado',
-          'Plano e teste definidos',
-          'Ambiente provisionado',
-          'Convite gerado',
-          'Convite acessado',
-          'Senha criada',
-          'Dados do estabelecimento',
-          'Produtos e categorias',
-          'Mesas e funcionários',
-          'QR Codes gerados',
-          'Operação iniciada',
-        ].map((label, index) => {
-          const step = index + 1
-          const done = tenant.onboardingStatus === 'COMPLETED' || tenant.onboardingStep > step
-          const active = tenant.onboardingStep === step && tenant.onboardingStatus !== 'COMPLETED'
-          return <li className={`${done ? 'is-done' : ''}${active ? ' is-active' : ''}`} key={label}><span>{done ? <Check size={13} /> : step}</span><strong>{label}</strong>{step >= 7 && active && step === tenant.onboardingStep && tenant.onboardingStatus !== 'FAILED' && <button type="button" disabled={busy} onClick={() => onAdvanceOnboarding(step)}>Concluir etapa</button>}</li>
+    <section className="subscription-access">
+      <div className="subscription-detail-heading"><div><p className="eyebrow">SEU PLANO</p><h3>Acesso disponível neste plano</h3></div><span>{tenant.planName}</span></div>
+      {tenant.plan?.features?.length ? <div className="subscription-access-grid">
+        {tenant.plan.features.map((feature) => {
+          const available = feature.status === 'AVAILABLE'
+          return <article className={available ? 'is-available' : 'is-unavailable'} key={feature.key}>
+            <span>{available ? <Check size={15} /> : <span aria-hidden="true">◷</span>}</span>
+            <div><strong>{feature.name}</strong><small>{available ? 'Incluído no seu plano' : feature.status === 'FUTURE' ? 'Em breve — não disponível' : 'Não incluído neste plano'}</small></div>
+          </article>
         })}
-      </ol>
+      </div> : <p>Não há funcionalidades configuradas para este plano.</p>}
     </section>
 
     <div className="subscription-overview">
