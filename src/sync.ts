@@ -44,6 +44,8 @@ export async function tenantAccountRequest<T>(path: string, init?: RequestInit):
   await ensureTenantCsrfToken()
   const headers = new Headers(init?.headers)
   if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
+  const fallbackToken = sessionStorage.getItem(accessTokenKey)
+  if (fallbackToken) headers.set('authorization', `Bearer ${fallbackToken}`)
   if (init?.body === undefined || init.body === null) headers.delete('content-type')
   else if (!headers.has('content-type')) headers.set('content-type', 'application/json')
   const response = await fetch(`${apiUrl}${path}`, {
@@ -71,6 +73,7 @@ export async function logoutTenant() {
     }
   }
   localStorage.removeItem(accessTokenKey)
+  sessionStorage.removeItem(accessTokenKey)
   localStorage.removeItem(tenantIdKey)
   localStorage.removeItem(publicSlugKey)
   localStorage.removeItem(restrictedAccountKey)
@@ -91,7 +94,7 @@ export async function authenticateTenant(email: string, password: string) {
   if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
   tenantCsrfToken = data.csrfToken ?? ''
-  localStorage.removeItem(accessTokenKey)
+  if (data.token) sessionStorage.setItem(accessTokenKey, data.token)
   localStorage.setItem(tenantIdKey, data.tenantId)
   localStorage.setItem(publicSlugKey, data.publicSlug)
   localStorage.setItem(restrictedAccountKey, String(!data.subscriptionActive))
@@ -129,6 +132,8 @@ async function pushPending() {
   const orderedPending = orderSyncChanges(pending)
   const headers = new Headers({ 'content-type': 'application/json' })
   if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
+  const fallbackToken = sessionStorage.getItem(accessTokenKey)
+  if (fallbackToken) headers.set('authorization', `Bearer ${fallbackToken}`)
   let response: Response
   try {
     response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers, credentials: 'include', body: JSON.stringify({ changes: orderedPending }) })
@@ -176,7 +181,9 @@ async function pullRemote() {
       query.set('sinceId', cursor.id)
     }
     const queryString = query.toString()
-    const response = await fetch(`${apiUrl}/api/sync/pull${queryString ? `?${queryString}` : ''}`, { credentials: 'include' })
+    const fallbackToken = sessionStorage.getItem(accessTokenKey)
+    const headers = fallbackToken ? { authorization: `Bearer ${fallbackToken}` } : undefined
+    const response = await fetch(`${apiUrl}/api/sync/pull${queryString ? `?${queryString}` : ''}`, { headers, credentials: 'include' })
     if (!response.ok) throw new Error(`Sync pull failed: ${response.status}`)
     const data = await response.json() as { changes: Array<SyncQueueItem & { createdAt: string }> }
     for (const change of data.changes) await applyRemoteChange(change)

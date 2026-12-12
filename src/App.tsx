@@ -212,9 +212,11 @@ function App() {
   }, [authenticatedUser?.id, hasSyncSession, subscriptionRestricted])
   async function fetchAccountData() {
     if (!accountApiUrl) throw new Error('A API online não está configurada.')
+    const fallbackToken = sessionStorage.getItem('brubar-access-token')
+    const headers = fallbackToken ? { authorization: `Bearer ${fallbackToken}` } : undefined
     const [profileResponse, notificationResponse] = await Promise.all([
-      fetch(`${accountApiUrl}/api/auth/profile`, { credentials: 'include' }),
-      fetch(`${accountApiUrl}/api/auth/notifications`, { credentials: 'include' }),
+      fetch(`${accountApiUrl}/api/auth/profile`, { headers, credentials: 'include' }),
+      fetch(`${accountApiUrl}/api/auth/notifications`, { headers, credentials: 'include' }),
     ])
     if (profileResponse.status === 401 || notificationResponse.status === 401) {
       throw new Error('Tenant authentication required.')
