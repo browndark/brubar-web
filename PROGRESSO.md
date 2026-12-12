@@ -31,6 +31,12 @@
 - Pagamentos manuais e arquitetura de gateway.
 - Cupons e descontos comerciais.
 - Preparação de staging com bancos separados.
+- Provisionamento staging idempotente com role, senha, database e limite de pool por tenant.
+- Teste unitário de credenciais e nomes separados por tenant.
+- Consulta local PostgreSQL confirmou que o usuário operacional não possui `SUPERUSER`, `CREATEDB` ou `CREATEROLE`.
+- Provisionamento staging requer credencial administrativa separada; o usuário atual não foi usado para provisionar banco.
+- Render Free suporta apenas uma instância Postgres, expira em 30 dias e não oferece backups ou pool gerenciado.
+- O staging compartilhado está preparado para instância separada/paga; não está ativo em produção.
 - Documentação técnica LGPD.
 - Checklist de pentest.
 - Índices de baixo custo.

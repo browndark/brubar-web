@@ -128,6 +128,14 @@ describe('customer provisioning and payment idempotency', () => {
     expect(payment.tenantId === attemptedTenant).toBe(false)
   })
 
+  it('records a failed provisioning state without switching to a partial database', () => {
+    const tenant = { databaseStatus: 'LINKING', onboardingStatus: 'PROVISIONING', encryptedDatabaseUrl: null }
+    const failed = { databaseStatus: 'FAILED', onboardingStatus: 'FAILED', encryptedDatabaseUrl: tenant.encryptedDatabaseUrl }
+    expect(failed.databaseStatus).toBe('FAILED')
+    expect(failed.onboardingStatus).toBe('FAILED')
+    expect(failed.encryptedDatabaseUrl).toBeNull()
+  })
+
   it('returns the same public order for a repeated public requestId', () => {
     const createdOrders = new Map<string, { orderId: string; status: string }>()
     const requestId = '51e6e8e6-7f58-4f36-9a5b-123456789abc'

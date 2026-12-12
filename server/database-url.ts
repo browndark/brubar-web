@@ -53,3 +53,25 @@ export function buildSharedTenantDatabaseUrl(adminUrl: string, tenantId: string)
   url.searchParams.set('sslmode', 'require')
   return { databaseName, databaseUrl: url.toString() }
 }
+
+export function buildTenantDatabaseRole(tenantId: string) {
+  if (!/^[a-zA-Z0-9-]+$/.test(tenantId)) return undefined
+  const suffix = tenantId.replace(/-/g, '').slice(0, 16).toLowerCase()
+  return suffix ? `brubar_${suffix}` : undefined
+}
+
+export function buildTenantCredentialUrl(databaseUrl: string, username: string, password: string, connectionLimit = 5) {
+  let url: URL
+  try {
+    url = new URL(databaseUrl)
+  } catch {
+    return undefined
+  }
+  if (!['postgres:', 'postgresql:'].includes(url.protocol)) return undefined
+  url.username = username
+  url.password = password
+  url.searchParams.set('connection_limit', String(connectionLimit))
+  url.searchParams.set('pool_timeout', '20')
+  url.searchParams.set('sslmode', 'require')
+  return url.toString()
+}

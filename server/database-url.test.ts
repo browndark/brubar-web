@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildSharedTenantDatabaseUrl, buildTenantDatabaseName, normalizeRenderInternalDatabaseUrl, normalizeTenantDatabaseUrl } from './database-url.ts'
+import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantDatabaseName, buildTenantDatabaseRole, normalizeRenderInternalDatabaseUrl, normalizeTenantDatabaseUrl } from './database-url.ts'
 
 describe('normalizeRenderInternalDatabaseUrl', () => {
   it('requires TLS for a Render internal PostgreSQL URL', () => {
@@ -44,5 +44,34 @@ describe('normalizeRenderInternalDatabaseUrl', () => {
       databaseName: 'brubar_tenant_51e6e8e67f584f36',
       databaseUrl: 'postgresql://admin:secret@127.0.0.1:5432/brubar_tenant_51e6e8e67f584f36?sslmode=require',
     })
+  })
+
+  it('creates individual role names and limited tenant credential URLs', () => {
+    const tenantId = '51e6e8e6-7f58-4f36-9a5b-123456789abc'
+    expect(buildTenantDatabaseRole(tenantId)).toBe('brubar_51e6e8e67f584f36')
+    expect(buildTenantCredentialUrl('postgresql://admin:secret@127.0.0.1:5432/brubar_tenant_test', 'brubar_test', 'tenant_password', 5)).toContain('connection_limit=5')
+    expect(buildTenantCredentialUrl('postgresql://admin:secret@127.0.0.1:5432/brubar_tenant_test', 'brubar_test', 'tenant_password', 5)).toContain('pool_timeout=20')
+  })
+
+  it('does not reuse credentials or database names across tenants', () => {
+    const firstTenant = '51e6e8e6-7f58-4f36-9a5b-123456789abc'
+    const secondTenant = '62f7f9f7-8a69-5a47-0b6c-234567890def'
+    expect(buildTenantDatabaseName(firstTenant)).not.toBe(buildTenantDatabaseName(secondTenant))
+    expect(buildTenantDatabaseRole(firstTenant)).not.toBe(buildTenantDatabaseRole(secondTenant))
+    const firstUrl = buildTenantCredentialUrl(
+      'postgresql://admin:secret@127.0.0.1:5432/brubar_tenant_test',
+      buildTenantDatabaseRole(firstTenant)!,
+      'password-a',
+      5,
+    )
+    const secondUrl = buildTenantCredentialUrl(
+      'postgresql://admin:secret@127.0.0.1:5432/brubar_tenant_test',
+      buildTenantDatabaseRole(secondTenant)!,
+      'password-b',
+      5,
+    )
+    expect(firstUrl).not.toContain('password-b')
+    expect(secondUrl).not.toContain('password-a')
+    expect(firstUrl).not.toBe(secondUrl)
   })
 })

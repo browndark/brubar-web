@@ -56,3 +56,77 @@ Consultar SECURITY.md para controles, limitações e LGPD.
 - Polling reduzido e abortado em abas ocultas.
 - Pool Prisma limitado e clientes inativos desconectados.
 - Sem dependência paga adicional.
+
+## Bancos separados na mesma instância - staging
+
+O modelo preparado mantém um banco PostgreSQL separado por tenant dentro da instância compartilhada.
+
+O provisionador:
+
+- Gera um nome determinístico por tenant.
+- Cria ou reutiliza o banco de forma idempotente.
+- Gera um role PostgreSQL não-superusuário por tenant.
+- Rotaciona a senha individual do role em tentativas repetidas.
+- Define o role como owner do banco específico.
+- Aplica migrations com a credencial individual.
+- Armazena somente a URL criptografada no banco central.
+- Limita a URL do tenant a 5 conexões com pool timeout de 20 segundos.
+
+### Validação do provedor
+
+A instância local PostgreSQL foi usada para validar os utilitários de nome, URL e isolamento.
+O provedor produtivo Render não foi alterado nem validado com credenciais reais.
+Para confirmar suporte a múltiplos bancos no Render, o usuário administrativo do staging precisa testar:
+
+- Permissão para `CREATE DATABASE`.
+- Permissão para `CREATE ROLE` ou método alternativo fornecido pelo provedor.
+- Conectividade administrativa na instância compartilhada.
+- Isolamento de conexão por usuário/banco.
+
+Se o plano Render não permitir criação de databases ou roles, a etapa de staging fica bloqueada sem afetar produção.
+
+### Limitações oficiais do plano Free
+
+A documentação oficial do Render define para Free Postgres:
+
+- Apenas uma instância Free Postgres por workspace.
+- 1 GB de armazenamento.
+- Expiração em 30 dias.
+- Sem backups gerenciados.
+- Sem connection pooling gerenciado.
+- Instância pode ser reiniciada ou ficar temporariamente indisponível.
+
+Consequência: o plano Free atual não é adequado para staging multi-banco nem para um segundo banco compartilhado.
+O ambiente de staging exige uma instância separada ou plano pago, com credenciais administrativas.
+Nenhum plano pago foi contratado nesta implementação.
+
+### Custo por tenant
+
+No modelo compartilhado não há cobrança conhecida por banco criada nesta revisão.
+O custo incremental estimado é:
+
+`custoTenant = (incremento de CPU + armazenamento + backup da instância) / tenants ativos`
+
+O banco atual pode exigir plano pago quando limites de storage/conexão forem atingidos.
+Até isso ocorrer, não há serviço adicional criado por este repositório.
+
+### Evidência da instância local
+
+A consulta somente leitura na instância local retornou:
+
+- `rolsuper = false`
+- `rolcreatedb = false`
+- `rolcreaterole = false`
+
+Portanto, esta instância não permite ao usuário operacional criar databases ou roles.
+Isso é uma capacidade negativa esperada para o usuário da aplicação.
+O provisionador depende de credencial administrativa separada apenas para staging.
+
+### Rollback
+
+- O fluxo não migra clientes reais.
+- Uma falha muda o tenant para `FAILED` e registra auditoria.
+- Reexecutar é seguro: reaproveita o banco e rotaciona a credencial do role.
+- A URL anterior do tenant não é substituída até o provisionamento concluir.
+- Produção continua usando bancos dedicados existentes.
+- Para rollback de staging, mantenha o banco central e remova apenas o banco staging específico após backup.

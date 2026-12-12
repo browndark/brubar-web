@@ -8,7 +8,7 @@ import cors from '@fastify/cors'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
-import { buildSharedTenantDatabaseUrl, normalizeTenantDatabaseUrl } from './database-url.ts'
+import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantDatabaseRole, normalizeTenantDatabaseUrl } from './database-url.ts'
 import { calculateCheckout } from '../src/domain/finance.ts'
 import { isOrderHistoryExpired, ORDER_HISTORY_RETENTION_MS } from '../src/domain/order-history.ts'
 import { getPasswordPolicyFailures } from '../src/domain/password-policy.ts'
@@ -2271,6 +2271,9 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
   }
   const shared = buildSharedTenantDatabaseUrl(adminUrl, tenant.id)
   if (!shared) return reply.code(500).send({ error: 'Não foi possível gerar o nome do banco do tenant.' })
+  const roleName = buildTenantDatabaseRole(tenant.id)
+  if (!roleName) return reply.code(500).send({ error: 'Não foi possível gerar o role do tenant.' })
+  const rolePassword = randomBytes(24).toString('base64url')
   const claim = await prisma.tenant.updateMany({
     where: { id: tenant.id, databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] } },
     data: {
@@ -2289,11 +2292,35 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
       shared.databaseName,
     )
     if (!existsRows[0]?.exists) {
-      await admin.$executeRawUnsafe(`CREATE DATABASE "${shared.databaseName}"`)
+      await admin.$executeRawUnsafe(
+        `DO $$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roleName}') THEN
+            CREATE ROLE "${roleName}" LOGIN PASSWORD '${rolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          ELSE
+            ALTER ROLE "${roleName}" WITH LOGIN PASSWORD '${rolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          END IF;
+        END $$`,
+      )
+      await admin.$executeRawUnsafe(`CREATE DATABASE "${shared.databaseName}" OWNER "${roleName}"`)
+    } else {
+      await admin.$executeRawUnsafe(
+        `DO $$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roleName}') THEN
+            CREATE ROLE "${roleName}" LOGIN PASSWORD '${rolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          ELSE
+            ALTER ROLE "${roleName}" WITH LOGIN PASSWORD '${rolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          END IF;
+        END $$`,
+      )
+      await admin.$executeRawUnsafe(`ALTER DATABASE "${shared.databaseName}" OWNER TO "${roleName}"`)
+    }
+    const tenantCredentialUrl = buildTenantCredentialUrl(shared.databaseUrl, roleName, rolePassword, 5)
+    if (!tenantCredentialUrl) {
+      throw new Error('Could not generate the tenant database credential URL.')
     }
     await admin.$disconnect()
-    await migrateTenantDatabase(shared.databaseUrl)
-    const client = new PrismaClient({ datasourceUrl: shared.databaseUrl })
+    await migrateTenantDatabase(tenantCredentialUrl)
+    const client = new PrismaClient({ datasourceUrl: tenantCredentialUrl })
     try {
       await client.$connect()
       await client.establishment.upsert({
@@ -2325,7 +2352,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
         data: {
           databaseStatus: 'ACTIVE',
           databaseResourceId: null,
-          encryptedDatabaseUrl: encryptDatabaseUrl(shared.databaseUrl),
+          encryptedDatabaseUrl: encryptDatabaseUrl(tenantCredentialUrl),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
           onboardingError: null,
@@ -2333,6 +2360,8 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
       })
       await recordCrmAudit(tenant.id, 'database.shared-staging-provisioned', {
         databaseName: shared.databaseName,
+        roleName,
+        connectionLimit: 5,
       }, central, claims.crmEmail)
       return linked
     })
