@@ -225,7 +225,16 @@ function App() {
         applyAccountData(data.profile, data.notifications)
         setNotificationError('')
       } catch (cause) {
-        if (active) setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível carregar as notificações.')
+        if (!active) return
+        const message = cause instanceof Error ? cause.message : 'Não foi possível carregar as notificações.'
+        if (message.includes('Tenant authentication required') || message.includes('Esta sessão foi encerrada')) {
+          localStorage.removeItem(authUserKey)
+          setAuthenticatedUser(undefined)
+          setAccountProfile(undefined)
+          setNotificationError('Sua sessão expirou. Entre novamente para atualizar a assinatura.')
+          return
+        }
+        setNotificationError(message)
       }
     }
     void refresh()
@@ -243,7 +252,7 @@ function App() {
     try {
       await tenantAccountRequest('/api/auth/subscription/change-request', { method: 'POST', body: JSON.stringify({ planName }) })
       await refreshAccountData()
-      showNotice(`Solicitação de alteração para o plano ${planName} enviada ao Brubar.`)
+      showNotice(`Plano ${planName} aplicado automaticamente. Seus recursos foram desbloqueados.`)
     } catch (cause) {
       setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível solicitar o upgrade.')
     } finally {
@@ -876,7 +885,7 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel, onA
       <div><p className="eyebrow">MINHA ASSINATURA</p><h2>Minha assinatura</h2><p>Gerencie seu plano, cobrança e recursos disponíveis.</p></div>
       <div className={`subscription-status-chip status-${tenant.subscriptionStatus.toLowerCase()}`}><span>Situação</span><strong>{currentStatus}</strong></div>
     </header>
-    {profile.pendingPlanChangeRequest && <div className="subscription-notice" role="status"><strong>Solicitação em análise</strong><span>Seu pedido para o plano {profile.pendingPlanChangeRequest.requestedPlanName} foi enviado ao Brubar em {new Date(profile.pendingPlanChangeRequest.requestedAt).toLocaleDateString('pt-BR')}. A cobrança só será atualizada após a aprovação.</span></div>}
+    {profile.pendingPlanChangeRequest && <div className="subscription-notice" role="status"><strong>Alteração registrada</strong><span>Seu plano solicitado está registrado no CRM e será atualizado pela equipe.</span></div>}
     {tenant.cancellationRequestedAt && <div className="subscription-notice cancellation-pending" role="status"><strong>Cancelamento solicitado</strong><span>Solicitado em {new Date(tenant.cancellationRequestedAt).toLocaleDateString('pt-BR')}. O acesso permanece ativo até o Brubar confirmar.</span></div>}
     {error && <p className="account-action-error" role="alert">{error}</p>}
     <section className="subscription-onboarding">

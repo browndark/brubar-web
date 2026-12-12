@@ -71,6 +71,13 @@ describe('subscription entitlements', () => {
     expect(isUpgradePlan('Essencial', 'Premium')).toBe(true)
     expect(isUpgradePlan('Pro', 'Essencial')).toBe(false)
   })
+
+  it('unlocks kitchen only after the subscription is upgraded to Pro', () => {
+    const pro = getSubscriptionPlan('Pro')
+    const essencial = getSubscriptionPlan('Essencial')
+    expect(essencial?.features.find((feature) => feature.key === 'kitchen')).toBeUndefined()
+    expect(pro?.features.find((feature) => feature.key === 'kitchen')?.status).toBe('AVAILABLE')
+  })
 })
 
 describe('subscription expiration and renewal', () => {

@@ -52,6 +52,13 @@ export async function tenantAccountRequest<T>(path: string, init?: RequestInit):
     credentials: 'include',
   })
   const data = await response.json() as T & { error?: string }
+  if (response.status === 401) {
+    localStorage.removeItem(tenantIdKey)
+    localStorage.removeItem(publicSlugKey)
+    localStorage.removeItem(restrictedAccountKey)
+    tenantCsrfToken = ''
+    window.dispatchEvent(new Event('brubar-tenant-session'))
+  }
   if (!response.ok) throw new Error(data.error ?? `Falha na API (${response.status}).`)
   return data
 }

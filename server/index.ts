@@ -2672,23 +2672,52 @@ app.post('/api/auth/subscription/change-request', async (request, reply) => {
     : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
   if (!plan || !currentPlan) return reply.code(400).send({ error: 'O plano solicitado não está disponível.' })
   if (plan.sortOrder === currentPlan.sortOrder) return reply.code(400).send({ error: 'Selecione um plano diferente do plano atual.' })
-  const existingRequest = await prisma.planChangeRequest.findFirst({
-    where: { tenantId: tenant.id, status: 'PENDING' },
-    select: { id: true },
+  const outcome = await prisma.$transaction(async (client) => {
+    const planRequest = await client.planChangeRequest.create({
+      data: {
+        tenantId: tenant.id,
+        requestedPlanName: plan.name,
+        requestedMonthlyAmountCents: plan.monthlyAmountCents,
+        status: 'APPROVED',
+        resolvedAt: new Date(),
+        resolvedBy: 'AUTOMATIC',
+      },
+    })
+    await client.tenant.update({
+      where: { id: tenant.id },
+      data: {
+        planName: plan.name,
+        planId: plan.id,
+        monthlyAmountCents: plan.monthlyAmountCents,
+      },
+    })
+    await client.crmNotification.create({
+      data: {
+        tenantId: tenant.id,
+        title: 'Plano atualizado',
+        message: plan.sortOrder > currentPlan.sortOrder
+          ? `Seu plano foi atualizado automaticamente para ${plan.name}. Os recursos Premium já estão disponíveis.`
+          : `Seu plano foi alterado automaticamente para ${plan.name}.`,
+        senderEmail: 'sistema',
+      },
+    })
+    await recordCrmAudit(
+      tenant.id,
+      plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-approved-auto' : 'subscription.downgrade-approved-auto',
+      { requestId: planRequest.id, planName: plan.name, previousPlanName: tenant.planName },
+      client,
+      tenant.email,
+    )
+    return planRequest
   })
-  if (existingRequest) return reply.code(409).send({ error: 'Já existe uma solicitação de plano aguardando análise.' })
-  const planRequest = await prisma.planChangeRequest.create({
-    data: { tenantId: tenant.id, requestedPlanName: plan.name, requestedMonthlyAmountCents: plan.monthlyAmountCents },
-  })
-  await recordCrmAudit(
-    tenant.id,
-    plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-requested' : 'subscription.downgrade-requested',
-    { requestId: planRequest.id, planName: plan.name },
-    prisma,
-    tenant.email,
-  )
-  return reply.code(201).send({
-    request: { id: planRequest.id, requestedPlanName: planRequest.requestedPlanName, requestedAt: planRequest.requestedAt, status: planRequest.status },
+  return reply.code(200).send({
+    request: {
+      id: outcome.id,
+      requestedPlanName: outcome.requestedPlanName,
+      requestedAt: outcome.requestedAt,
+      status: outcome.status,
+      appliedAutomatically: true,
+    },
   })
 })
 
