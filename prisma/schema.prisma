@@ -88,6 +88,7 @@ model Product {
 
 model Order {
   id                   String        @id
+  publicRequestId      String?       @unique
   establishmentId      String
   tableId              String
   attendantName        String
@@ -167,9 +168,57 @@ model Tenant {
   planChangeRequests    PlanChangeRequest[]
   billingAlertMessage   String?
   billingAlertCreatedAt DateTime?
+  cancellationRequestedAt DateTime?
+  cancellationReason      String?
+  discountPercentBps      Int       @default(0)
+  discountAmountCents     Int       @default(0)
+  couponCode              String?
+  onboardingStatus        String    @default("PENDING")
+  onboardingStep          Int       @default(1)
+  onboardingError         String?
+  onboardingCompletedAt   DateTime?
+  planId                String?
+  plan                  SubscriptionPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
 
   @@index([subscriptionStatus, nextDueAt])
   @@index([databaseStatus])
+  @@index([planId])
+  @@index([createdAt])
+  @@index([archivedAt, subscriptionStatus])
+}
+
+model SubscriptionPlan {
+  id                 String   @id @default(uuid())
+  name               String   @unique
+  slug               String   @unique
+  description        String
+  monthlyAmountCents Int
+  maxUsers           Int      @default(0)
+  features           Json
+  active             Boolean  @default(true)
+  sortOrder          Int      @default(0)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  tenants            Tenant[]
+}
+
+model CommercialCoupon {
+  id                 String   @id @default(uuid())
+  code               String   @unique
+  name               String
+  kind               String
+  percentBps         Int      @default(0)
+  amountCents        Int      @default(0)
+  maxRedemptions     Int      @default(0)
+  redemptionCount    Int      @default(0)
+  expiresAt          DateTime?
+  active             Boolean  @default(true)
+  tenantId           String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([active, expiresAt])
+  @@index([tenantId])
 }
 
 model TenantPayment {
@@ -177,6 +226,14 @@ model TenantPayment {
   tenantId          String
   amountCents       Int
   method            String
+  status            String   @default("CONFIRMED")
+  provider          String   @default("MANUAL")
+  providerPaymentId String?
+  idempotencyKey    String?  @unique
+  gatewayEventId    String?  @unique
+  paymentKind       String   @default("SUBSCRIPTION")
+  prorationCents    Int      @default(0)
+  confirmedAt       DateTime?
   paidAt            DateTime @default(now())
   periodStartsAt    DateTime?
   periodEndsAt      DateTime?
@@ -186,6 +243,60 @@ model TenantPayment {
   tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, paidAt])
+  @@index([provider, providerPaymentId])
+  @@index([status, paidAt])
+}
+
+model PaymentWebhookEvent {
+  id          String   @id @default(uuid())
+  provider    String
+  eventId     String
+  tenantId    String?
+  eventType   String
+  processedAt DateTime?
+  receivedAt  DateTime @default(now())
+
+  @@unique([provider, eventId])
+  @@index([provider, receivedAt])
+  @@index([tenantId, receivedAt])
+}
+
+model RevokedSession {
+  sessionHash String   @id
+  kind        String
+  tenantId    String?
+  crmProfileId String?
+  expiresAt   DateTime
+  revokedAt   DateTime @default(now())
+
+  @@index([expiresAt])
+  @@index([tenantId, revokedAt])
+}
+
+model SecurityRateLimit {
+  key       String   @id
+  count     Int
+  resetAt   DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([resetAt])
+}
+
+model MasterMfaEnrollment {
+  id                 String   @id @default("master")
+  secretEncrypted    String
+  enabled            Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+}
+
+model MasterMfaRecoveryCode {
+  id       String    @id @default(uuid())
+  codeHash String    @unique
+  usedAt   DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([usedAt, createdAt])
 }
 
 model CrmNotification {
@@ -260,6 +371,7 @@ model SupportTicket {
 
   @@index([tenantId, status, updatedAt])
   @@index([status, updatedAt])
+  @@index([tenantId, status, supportSessionExpiresAt])
 }
 
 model SupportTicketMessage {

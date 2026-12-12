@@ -8,7 +8,7 @@ export type Order = { id: string; tableId: string; attendantName: string; items:
 export type PaymentMethod = 'PIX' | 'CASH' | 'DEBIT' | 'CREDIT' | 'OTHER'
 export type Payment = { id: string; orderId: string; method: PaymentMethod; amountCents: number; receivedCents?: number; changeCents?: number; createdAt: string }
 export type Review = { id: string; orderId: string; attendantName: string; rating: number; comment?: string; createdAt: string }
-export type SyncQueueItem = { id: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string }
+export type SyncQueueItem = { id: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string; nextRetryAt?: string; lastError?: string }
 export type AppearanceSettings = { theme: 'light' | 'dark'; contrast: 'standard' | 'high'; brightness: number }
 export type Establishment = { id: string; name: string; phone: string; address?: string; serviceChargeRate: number; currency: 'BRL'; appearance?: AppearanceSettings; createdAt: string }
 export type AdminUser = { id: string; establishmentId: string; name: string; email: string; passwordHash: string; role: 'ADMIN'; createdAt: string }
@@ -29,6 +29,7 @@ class BrubarDatabase extends Dexie {
     this.version(2).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', syncQueue: 'id, entityType, entityId, createdAt, syncedAt', settings: 'id', users: 'id, establishmentId, email' })
     this.version(3).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', syncQueue: 'id, entityType, entityId, createdAt, syncedAt', settings: 'id', users: 'id, establishmentId, email' })
     this.version(4).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt', settings: 'id', users: 'id, establishmentId, email' })
+    this.version(5).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt', settings: 'id', users: 'id, establishmentId, email' })
   }
 }
 

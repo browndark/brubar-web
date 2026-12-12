@@ -17,7 +17,7 @@ export function normalizeRenderInternalDatabaseUrl(value: string) {
 export function normalizeTenantDatabaseUrl(value: string, nodeEnv = process.env.NODE_ENV) {
   const renderUrl = normalizeRenderInternalDatabaseUrl(value)
   if (renderUrl) return renderUrl
-  if (nodeEnv !== 'development') return undefined
+  if (nodeEnv !== 'development' && nodeEnv !== 'staging') return undefined
 
   let url: URL
   try {
@@ -30,4 +30,26 @@ export function normalizeTenantDatabaseUrl(value: string, nodeEnv = process.env.
   const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1'
   if (!isPostgres || !isLoopback || !url.username || !url.password || !url.pathname || url.hash) return undefined
   return url.toString()
+}
+
+export function buildTenantDatabaseName(tenantId: string) {
+  if (!/^[a-zA-Z0-9-]+$/.test(tenantId)) return undefined
+  const suffix = tenantId.replace(/-/g, '').slice(0, 16).toLowerCase()
+  if (!suffix) return undefined
+  return `brubar_tenant_${suffix}`
+}
+
+export function buildSharedTenantDatabaseUrl(adminUrl: string, tenantId: string) {
+  let url: URL
+  try {
+    url = new URL(adminUrl.trim())
+  } catch {
+    return undefined
+  }
+  const databaseName = buildTenantDatabaseName(tenantId)
+  if (!databaseName) return undefined
+  if (!['postgres:', 'postgresql:'].includes(url.protocol) || !url.username || !url.password || url.hash) return undefined
+  url.pathname = `/${databaseName}`
+  url.searchParams.set('sslmode', 'require')
+  return { databaseName, databaseUrl: url.toString() }
 }

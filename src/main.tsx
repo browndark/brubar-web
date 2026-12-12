@@ -9,6 +9,8 @@ import SupportSession from './SupportSession.tsx'
 import PublicMenuApp from './PublicMenuApp.tsx'
 import TenantQrCodeView from './TenantQrCodeView.tsx'
 import './app-shortcuts.css'
+import PrivacyPolicyPage from './PrivacyPolicyPage.tsx'
+import './public-menu.css'
 
 const pathParts = window.location.pathname.split('/').filter(Boolean)
 const pathname = window.location.pathname.replace(/\/+$/, '') || '/'
@@ -16,7 +18,9 @@ document.title = pathname.startsWith('/crm') ? 'Brubar CRM' : 'Brubar'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {pathname === '/crm/ativar'
+    {pathname === '/privacidade'
+      ? <PrivacyPolicyPage />
+      : pathname === '/crm/ativar'
       ? <CrmProfileSetup />
       : pathname === '/crm'
       ? <CrmApp />

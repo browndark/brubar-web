@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { activateTenantLocalDatabase, type AdminUser } from './db'
+import { setTenantSessionCsrf } from './sync'
 import './support-session.css'
 
 const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
@@ -17,12 +18,13 @@ export default function SupportSession() {
     if (!token || !apiUrl) return
 
     let active = true
-    void fetch(`${apiUrl}/api/auth/session`, { headers: { authorization: `Bearer ${token}` } })
+    void fetch(`${apiUrl}/api/auth/session`, { headers: { authorization: `Bearer ${token}` }, credentials: 'include' })
       .then(async (response) => {
-        const result = await response.json() as { tenantId?: string; publicSlug?: string; support?: boolean; user?: Omit<AdminUser, 'passwordHash'>; error?: string }
+        const result = await response.json() as { tenantId?: string; publicSlug?: string; support?: boolean; csrfToken?: string; user?: Omit<AdminUser, 'passwordHash'>; error?: string }
         if (!response.ok || !result.tenantId || !result.publicSlug || !result.user || !result.support) throw new Error(result.error ?? 'Esta sessão não tem acesso de suporte.')
         await activateTenantLocalDatabase(result.tenantId, false)
-        localStorage.setItem('brubar-access-token', token)
+        localStorage.removeItem('brubar-access-token')
+        setTenantSessionCsrf(result.csrfToken ?? '')
         localStorage.setItem('brubar-tenant-id', result.tenantId)
         localStorage.setItem('brubar-public-slug', result.publicSlug)
         localStorage.setItem('brubar-support-mode', 'true')

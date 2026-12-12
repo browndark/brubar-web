@@ -108,7 +108,47 @@
 .crm-theme-dark .crm-support-reply textarea{border-color:#445054;background:#111719;color:#eef3f2}
 .crm-theme-dark .crm-login{border-color:#344044;background:#1a2225;color:#edf2f1}
 .crm-theme-dark .crm-login h1{color:#eef3f2}
+.crm-plan-settings{grid-column:1/-1}
+.crm-plan-settings-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.crm-plan-editor{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:14px;border:1px solid #e5e9e7;border-radius:11px;background:#fff}
+.crm-plan-editor label{display:grid;gap:6px;color:#566267;font-size:10px;font-weight:800}
+.crm-plan-editor input,.crm-plan-editor textarea{width:100%;box-sizing:border-box;border:1px solid #dde3e0;border-radius:7px;background:#fbfcfb;color:#263135;font:11px 'DM Sans',sans-serif}
+.crm-plan-editor input{height:38px;padding:0 9px}
+.crm-plan-editor textarea{resize:vertical;padding:8px;line-height:1.45}
+.crm-plan-editor small,.crm-plan-future-note{color:#879195;font-size:9px;font-weight:500}
+.crm-plan-future-note{grid-column:1/-1;line-height:1.5}
+.crm-coupon-create form label small{color:#879397;font-size:9px;font-weight:500}
+.crm-coupon-row{display:grid;grid-template-columns:1.2fr 1fr 1fr auto;align-items:center;gap:14px;margin-top:8px;padding:13px 14px;border:1px solid #e7e9e8;border-radius:10px;background:#fff}
+.crm-coupon-row>div{display:grid;gap:4px}
+.crm-coupon-row strong{font-size:12px}
+.crm-coupon-row span,.crm-coupon-row small{color:#7b858d;font-size:10px}
+.crm-coupon-row .secondary-action{justify-content:center;min-width:85px}
+.crm-monitoring-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.crm-monitor-card{display:grid;gap:14px;padding:16px;border:1px solid #e7e9e8;border-top:3px solid #22c55e;border-radius:12px;background:#fff}
+.crm-monitor-card.is-at-risk{border-top-color:#e5a21a}
+.crm-monitor-card h3{margin:8px 0 0;font:800 14px Manrope,sans-serif}
+.crm-monitor-card dl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0}
+.crm-monitor-card dl div{display:grid;gap:4px;padding:8px;border-radius:8px;background:#f7f9f8}
+.crm-monitor-card dt{color:#879397;font-size:9px}
+.crm-monitor-card dd{margin:0;font-size:10px;font-weight:800}
+.crm-monitor-card .secondary-action{justify-content:center}
+.crm-plan-revenue{margin-top:18px}
+.crm-plan-revenue-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.crm-plan-revenue-grid article{display:grid;gap:6px;padding:14px;border:1px solid #e7e9e8;border-radius:11px;background:#fff}
+.crm-plan-revenue-grid span,.crm-plan-revenue-grid small{color:#879397;font-size:10px}
+.crm-plan-revenue-grid strong{font:800 16px Manrope,sans-serif}
+.crm-onboarding-state{display:grid;gap:4px}
+.crm-onboarding-state>span{color:#879397;font-size:9px}
+.crm-onboarding-state strong{font-size:10px}
+.crm-onboarding-state small{max-width:180px;color:#b42323;font-size:8px;line-height:1.35}
+.crm-recovery-codes{display:grid;grid-template-columns:1fr auto auto;gap:12px}
+.crm-recovery-grid{display:grid;grid-template-columns:repeat(2,minmax(120px,1fr));gap:6px}
+.crm-recovery-grid code{padding:7px 9px;border:1px solid #dfe4e2;border-radius:7px;background:#f7f9f8;color:#263135;font:700 11px monospace;text-align:center}
+.crm-full{grid-column:1/-1}
+.crm-plan-editor code{color:#d45e00}
+.crm-plan-editor .crm-checkbox{display:flex;align-items:center;gap:8px}
+.crm-plan-editor .crm-checkbox input{width:16px;height:16px}
 
-@media(max-width:1050px){.crm-page.crm-shell{grid-template-columns:218px minmax(0,1fr)}.crm-main{padding-right:20px;padding-left:20px}.crm-overview-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.crm-settings-grid{grid-template-columns:1fr}}
+@media(max-width:1050px){.crm-page.crm-shell{grid-template-columns:218px minmax(0,1fr)}.crm-main{padding-right:20px;padding-left:20px}.crm-overview-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.crm-settings-grid{grid-template-columns:1fr}.crm-plan-settings-grid{grid-template-columns:1fr}}
 @media(max-width:760px){.crm-page.crm-shell{display:block}.crm-sidebar{position:relative;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px;height:auto;min-height:0;padding:10px 14px;border-right:0;border-bottom:1px solid #e7e9e8}.crm-sidebar-brand{padding:0 4px;font-size:14px}.crm-sidebar-mark{width:32px;height:32px;border-radius:10px;font-size:17px}.crm-sidebar-brand small,.crm-sidebar-caption{display:none}.crm-sidebar-nav{display:flex;gap:3px;overflow-x:auto;padding:2px}.crm-sidebar-nav button{justify-content:center;gap:7px;width:auto;min-width:max-content;min-height:37px;padding:0 9px;font-size:10px}.crm-sidebar-nav button.is-active{box-shadow:inset 0 -2px #ff6b00}.crm-sidebar-bottom{display:flex;align-items:center;gap:3px;margin:0;padding:0;border:0}.crm-sidebar-identity{display:none}.crm-sidebar-logout{justify-content:center;width:38px;min-height:37px;padding:0}.crm-sidebar-logout span{display:none}.crm-main{padding:20px 16px 32px}.crm-topbar{align-items:flex-start}.crm-topbar-profile{max-width:180px;font-size:10px}.crm-dashboard-charts{grid-template-columns:1fr}.crm-chart-card:last-child{grid-column:auto}.crm-client-list-heading{align-items:flex-start;flex-direction:column}.crm-search{width:100%}}
 @media(max-width:480px){.crm-sidebar{grid-template-columns:1fr auto;gap:5px}.crm-sidebar-brand{grid-column:1}.crm-sidebar-nav{grid-column:1/-1;grid-row:2}.crm-sidebar-bottom{grid-column:2;grid-row:1}.crm-sidebar-nav button{gap:5px;padding:0 8px;font-size:9px}.crm-sidebar-nav button svg{width:15px}.crm-main{padding:17px 12px 26px}.crm-topbar{gap:10px}.crm-topbar h1{font-size:22px}.crm-topbar-profile{max-width:42px;padding:8px}.crm-topbar-profile span{display:none}.crm-overview-metrics{gap:8px}.crm-overview-metrics article{padding:12px}.crm-overview-metrics strong{font-size:18px}.crm-dashboard-section-heading{align-items:flex-start;flex-direction:column}.crm-dashboard-section-heading h2{font-size:16px}.crm-chart-plot{grid-template-columns:repeat(12,minmax(28px,1fr))}.crm-theme-control{align-items:flex-start;flex-direction:column}.crm-settings-panel,.crm-settings-help{padding:15px}}

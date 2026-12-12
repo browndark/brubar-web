@@ -19,3 +19,23 @@ export function serializeSyncCursor(cursor: SyncCursor) {
 export function orderSyncChanges<T extends { createdAt: string; id: string }>(changes: T[]) {
   return [...changes].sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))
 }
+
+export function hasPendingEntityChange<T extends { entityType: string; entityId: string; syncedAt?: string }>(
+  queue: T[],
+  entityType: string,
+  entityId: string,
+) {
+  return queue.some((item) => !item.syncedAt && item.entityType === entityType && item.entityId === entityId)
+}
+
+export function shouldApplyRemoteChange<T extends { entityType: string; entityId: string; syncedAt?: string }>(
+  queue: T[],
+  entityType: string,
+  entityId: string,
+) {
+  return !hasPendingEntityChange(queue, entityType, entityId)
+}
+
+export function getSyncRetryDelay(attempts: number) {
+  return Math.min(60 * 60 * 1000, 5000 * (2 ** Math.min(Math.max(attempts - 1, 0), 7)))
+}

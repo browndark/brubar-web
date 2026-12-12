@@ -15,4 +15,13 @@ describe('subscription plans', () => {
     expect(isUpgradePlan('Pro', 'Pro')).toBe(false)
     expect(isUpgradePlan('Essencial', 'unknown')).toBe(false)
   })
+
+  it('defines user limits and premium feature flags', () => {
+    expect(getSubscriptionPlan('Essencial')?.maxUsers).toBe(2)
+    expect(getSubscriptionPlan('Pro')?.maxUsers).toBe(10)
+    expect(getSubscriptionPlan('Premium')?.maxUsers).toBe(0)
+    expect(getSubscriptionPlan('Essencial')?.features.find((feature) => feature.key === 'kitchen')?.status).toBeUndefined()
+    expect(getSubscriptionPlan('Pro')?.features.find((feature) => feature.key === 'kitchen')?.status).toBe('AVAILABLE')
+    expect(getSubscriptionPlan('Premium')?.features.find((feature) => feature.key === 'whatsapp')?.status).toBe('FUTURE')
+  })
 })

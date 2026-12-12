@@ -1,0 +1,55 @@
+# Progresso atual
+
+Última validação técnica registrada:
+
+- 11 arquivos de teste.
+- 58 testes automatizados.
+- Typecheck concluído.
+- Lint concluído.
+- Build de produção concluído.
+- 8 verificações do pentest local concluídas.
+- Nenhuma falha no pentest local atual.
+- Login tenant validado com cookie e CSRF.
+- Login CRM validado com desafio MFA.
+- Sincronização e rotas administrativas protegidas contra acesso anônimo.
+- Rotas da aplicação, CRM e privacidade respondem HTTP 200.
+
+## Concluído
+
+- PWA offline-first.
+- IndexedDB por tenant.
+- Sincronização com fila, cursor e tombstones.
+- CRM administrativo.
+- Perfis mestre, operação e suporte.
+- Auditoria técnica.
+- MFA TOTP mestre.
+- Cookies HttpOnly e CSRF.
+- Rate limiting persistente.
+- Planos e entitlements.
+- Minha assinatura.
+- Onboarding persistido.
+- Pagamentos manuais e arquitetura de gateway.
+- Cupons e descontos comerciais.
+- Preparação de staging com bancos separados.
+- Documentação técnica LGPD.
+- Checklist de pentest.
+- Índices de baixo custo.
+
+## Pendências bloqueadas por decisão externa
+
+- Publicação da política LGPD após revisão jurídica.
+- Canal do controlador/encarregado.
+- Pentest externo autorizado.
+- MFA de perfis operacionais ou suporte.
+- Contratação de gateway de pagamento.
+- Backup pago ou serviço gerenciado de banco.
+- Deploy em produção.
+
+## Pendências técnicas futuras
+
+- Cookies também podem ser adotados integralmente em suporte; manter compatibilidade temporária Bearer.
+- Versionamento de conflito por campo.
+- Observabilidade distribuída por tenant.
+- Backup individual automatizado e restauração validada.
+- Testes de integração com banco real executados em staging.
+- Integrações Premium: WhatsApp, fidelidade, cupons operacionais, estoque e IA.

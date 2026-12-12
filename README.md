@@ -2,6 +2,17 @@
 
 PWA offline-first para operação de salão e gestão SaaS de clientes. O navegador mantém uma cópia local no IndexedDB; cada cliente autenticado sincroniza exclusivamente com seu PostgreSQL dedicado no Render.
 
+## Documentação do projeto
+
+- [ROADMAP.md](ROADMAP.md): fases e pendências.
+- [PROGRESSO.md](PROGRESSO.md): estado atual validado.
+- [ARCHITECTURE.md](ARCHITECTURE.md): decisões arquiteturais.
+- [SECURITY.md](SECURITY.md): controles e limitações.
+- [DEPLOYMENT.md](DEPLOYMENT.md): execução local e processo de deploy.
+- [CHANGELOG.md](CHANGELOG.md): histórico de implementação.
+- [OFFLINE-FIRST.md](OFFLINE-FIRST.md): comportamento offline e sincronização.
+- [PRIVACY.md](PRIVACY.md): documento LGPD pendente de revisão jurídica.
+
 ## CRM, equipe e assinaturas
 
 O CRM é um site acessado em `/crm`; o aplicativo do estabelecimento continua na rota `/` e pode ser instalado como PWA. O CRM não tem cadastro público. O perfil mestre, configurado privadamente no serviço da API, administra clientes, funcionários, planos, pagamentos, bancos, suspensões, arquivamentos e comunicados. Em **Comunicados**, o mestre pode enviar notificações dentro do app para todos os estabelecimentos ativos ou para um cliente específico, revisar pedidos de upgrade e aprovar ou recusar cada solicitação. Aprovar um upgrade atualiza o plano e o valor mensal; não processa pagamentos automaticamente. O painel inicial resume pagamentos de assinaturas, receita recorrente, cancelamentos e tickets dos últimos 12 meses; ele não agrega as vendas dos estabelecimentos nem calcula lucro líquido, pois essas vendas ficam em bancos isolados e o CRM não registra custos. Tema claro/noturno, densidade, alto contraste e atualização automática dos tickets são preferências locais da equipe.
@@ -75,6 +86,59 @@ Depois de configurar o serviço:
 5. Depois de vincular o banco, envie manualmente o convite ao responsável por um canal seguro para ele criar sua própria senha. A senha precisa ter ao menos 8 caracteres, uma maiúscula, um número e um caractere especial.
 
 Assinaturas vencidas ou suspensas são bloqueadas na sincronização operacional. Se houver um aviso de cobrança ativo, a autenticação permite consultar o perfil e solicitar upgrade, mas não sincroniza pedidos até o CRM regularizar a assinatura. A operação local existente permanece no dispositivo quando a conexão cai.
+
+## Staging com bancos separados na mesma instância
+
+A preparação compartilhada cria um banco PostgreSQL separado por tenant na mesma instância.
+Ela fica bloqueada fora de `NODE_ENV=staging` e não executa migração nem alteração em produção.
+
+Configure no ambiente de staging:
+
+```text
+NODE_ENV="staging"
+SHARED_POSTGRES_ADMIN_URL="postgresql://usuario-admin:senha@host:5432/brubar"
+VITE_SHARED_PROVISIONING="true"
+```
+
+O usuário administrativo precisa de permissão para consultar `pg_database` e criar bancos.
+No CRM, use **Provisionar banco separado em staging**. O sistema usa um nome determinístico,
+aplica migrations, grava somente a URL criptografada no banco central e pode repetir a operação
+sem criar um banco duplicado.
+
+## Política offline-first
+
+### Funciona sem internet
+
+- Mesas, produtos, pedidos, pagamentos locais e avaliações já armazenados.
+- Abertura e fechamento de pedidos usando dados locais.
+- Histórico de pedidos e pagamentos já sincronizados neste dispositivo.
+- Contagem e consulta da fila de operações pendentes.
+- Navegação entre módulos autorizados por entitlements confirmados anteriormente.
+
+### Depende de internet
+
+- Login inicial e renovação da sessão.
+- Atualização da situação da assinatura e dos entitlements.
+- Sincronização com o servidor e com outros dispositivos.
+- Convites, CRM, tickets, notificações e pagamentos online.
+- Provisionamento de banco e integrações externas.
+
+### Assinatura vencida sem conexão
+
+- O aplicativo não apaga pedidos, pagamentos ou histórico.
+- Operações já abertas podem continuar localmente até que a conexão seja restaurada.
+- Novos pedidos podem permanecer na fila local, mas serão sincronizados somente após a regularização ou confirmação do servidor.
+- O dispositivo usa a última situação conhecida da assinatura; ao reconectar, o servidor decide o estado atual.
+- Histórico permanece acessível independentemente da restrição operacional.
+
+### Sincronização
+
+- Cada operação recebe UUID local.
+- A fila mantém tentativas, último erro e horário de retry.
+- Push e pull são idempotentes; eventos repetidos não são aplicados duas vezes.
+- Alterações locais pendentes impedem que mudanças remotas sobrescrevam o conflito no pull.
+- Retries usam backoff exponencial limitado.
+- A sincronização automática roda ao entrar e a cada 30 segundos quando online e a aba está ativa.
 
 ## Desenvolvimento local
 

@@ -35,11 +35,11 @@ export default function CrmSupportTickets({ token, autoRefresh = true }: { token
   const [supportLink, setSupportLink] = useState<{ ticketId: string; url: string }>()
 
   const fetchTickets = useCallback(async () => {
-    const response = await fetch(`${apiUrl}/api/crm/tickets`, { headers: { authorization: `Bearer ${token}` } })
+    const response = await fetch(`${apiUrl}/api/crm/tickets`, { credentials: 'include' })
     const data = await response.json() as { tickets?: Ticket[]; error?: string }
     if (!response.ok) throw new Error(data.error ?? 'Não foi possível carregar os tickets.')
     return data.tickets ?? []
-  }, [token])
+  }, [])
 
   async function loadTickets() {
     setTickets(await fetchTickets())
@@ -60,7 +60,7 @@ export default function CrmSupportTickets({ token, autoRefresh = true }: { token
       }
     }
     void refresh()
-    const timer = autoRefresh ? window.setInterval(() => { void refresh() }, 10000) : undefined
+    const timer = autoRefresh ? window.setInterval(() => { if (!document.hidden) void refresh() }, 30000) : undefined
     return () => {
       active = false
       if (timer !== undefined) window.clearInterval(timer)
@@ -75,7 +75,8 @@ export default function CrmSupportTickets({ token, autoRefresh = true }: { token
     try {
       const response = await fetch(`${apiUrl}/api/crm/tickets/${ticket.id}/messages`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        headers: { 'x-csrf-token': token, 'content-type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({ message: String(values.get('message') ?? '') }),
       })
       const data = await response.json() as { error?: string }
@@ -95,7 +96,8 @@ export default function CrmSupportTickets({ token, autoRefresh = true }: { token
     try {
       const response = await fetch(`${apiUrl}/api/crm/tickets/${ticket.id}`, {
         method: 'PATCH',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        headers: { 'x-csrf-token': token, 'content-type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({ status }),
       })
       const data = await response.json() as { error?: string }
@@ -114,7 +116,8 @@ export default function CrmSupportTickets({ token, autoRefresh = true }: { token
     try {
       const response = await fetch(`${apiUrl}/api/crm/tickets/${ticket.id}/support-session`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        headers: { 'x-csrf-token': token, 'content-type': 'application/json' },
+        credentials: 'include',
         body: '{}',
       })
       const data = await response.json() as { supportToken?: string; error?: string }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState, type SubmitEvent } from 'react'
 import { Check, LifeBuoy, MessageCircle, Plus, RefreshCw, Send, ShieldCheck } from 'lucide-react'
+import { tenantAccountRequest } from './sync'
 import './support-tickets.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
 type TicketStatus = 'OPEN' | 'IN_PROGRESS' | 'WAITING_CUSTOMER' | 'RESOLVED' | 'CLOSED'
 type TicketMessage = { id: string; authorType: 'TENANT' | 'CRM'; authorName: string; body: string; createdAt: string }
 type Ticket = {
@@ -25,7 +25,7 @@ const statusLabels: Record<TicketStatus, string> = {
   CLOSED: 'Encerrado',
 }
 
-export default function SupportTickets({ token }: { token: string }) {
+export default function SupportTickets() {
   const [tickets, setTickets] = useState<Ticket[]>([])
   const [selectedTicketId, setSelectedTicketId] = useState('')
   const [newTicketOpen, setNewTicketOpen] = useState(false)
@@ -34,12 +34,9 @@ export default function SupportTickets({ token }: { token: string }) {
   const [notice, setNotice] = useState('')
 
   const fetchTickets = useCallback(async () => {
-    if (!apiUrl || !token) return []
-    const response = await fetch(`${apiUrl}/api/support/tickets`, { headers: { authorization: `Bearer ${token}` } })
-    const data = await response.json() as { tickets?: Ticket[]; error?: string }
-    if (!response.ok) throw new Error(data.error ?? 'Não foi possível carregar os tickets.')
+    const data = await tenantAccountRequest<{ tickets?: Ticket[] }>('/api/support/tickets')
     return data.tickets ?? []
-  }, [token])
+  }, [])
 
   async function loadTickets() {
     setTickets(await fetchTickets())
@@ -58,7 +55,7 @@ export default function SupportTickets({ token }: { token: string }) {
     void refresh()
     const timer = window.setInterval(() => {
       void refresh()
-    }, 10000)
+    }, 30000)
     return () => {
       active = false
       window.clearInterval(timer)
@@ -71,9 +68,8 @@ export default function SupportTickets({ token }: { token: string }) {
     const values = new FormData(form)
     setBusy(true); setError(''); setNotice('')
     try {
-      const response = await fetch(`${apiUrl}/api/support/tickets`, {
+      const data = await tenantAccountRequest<{ ticketId?: string }>('/api/support/tickets', {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({
           subject: String(values.get('subject') ?? ''),
           category: String(values.get('category') ?? 'QUESTION'),
@@ -82,8 +78,7 @@ export default function SupportTickets({ token }: { token: string }) {
           authorizeSupport: values.get('authorizeSupport') === 'on',
         }),
       })
-      const data = await response.json() as { ticketId?: string; error?: string }
-      if (!response.ok || !data.ticketId) throw new Error(data.error ?? 'Não foi possível abrir o ticket.')
+      if (!data.ticketId) throw new Error('Não foi possível abrir o ticket.')
       form.reset()
       setSelectedTicketId(data.ticketId)
       setNewTicketOpen(false)
@@ -102,13 +97,10 @@ export default function SupportTickets({ token }: { token: string }) {
     const values = new FormData(form)
     setBusy(true); setError(''); setNotice('')
     try {
-      const response = await fetch(`${apiUrl}/api/support/tickets/${ticket.id}/messages`, {
+      await tenantAccountRequest(`/api/support/tickets/${ticket.id}/messages`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ message: String(values.get('message') ?? '') }),
       })
-      const data = await response.json() as { error?: string }
-      if (!response.ok) throw new Error(data.error ?? 'Não foi possível enviar a resposta.')
       form.reset()
       setNotice('Sua resposta foi enviada.')
       await loadTickets()
@@ -122,13 +114,10 @@ export default function SupportTickets({ token }: { token: string }) {
   async function setSupportApproval(ticket: Ticket, approved: boolean) {
     setBusy(true); setError(''); setNotice('')
     try {
-      const response = await fetch(`${apiUrl}/api/support/tickets/${ticket.id}/access-approval`, {
+      await tenantAccountRequest(`/api/support/tickets/${ticket.id}/access-approval`, {
         method: 'PATCH',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ approved }),
       })
-      const data = await response.json() as { error?: string }
-      if (!response.ok) throw new Error(data.error ?? 'Não foi possível atualizar a autorização.')
       setNotice(approved ? 'A equipe pode iniciar uma sessão de suporte de até 30 minutos.' : 'A autorização foi revogada.')
       await loadTickets()
     } catch (cause) {

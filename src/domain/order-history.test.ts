@@ -52,4 +52,13 @@ describe('order history retention and summaries', () => {
   it('does not classify open orders as history', () => {
     expect(isHistoricalOrder(order({ status: 'OPEN', productionStatus: 'PREPARING' }))).toBe(false)
   })
+
+  it('keeps archived completed and canceled orders in the daily history', () => {
+    const date = '2026-12-10'
+    const summary = buildDailyHistorySummary([
+      order({ id: 'archived-completed', tableId: 'qr:shop', status: 'OPEN', productionStatus: 'COMPLETED', closedAt: `${date}T14:00:00.000Z`, kanbanHiddenAt: `${date}T14:05:00.000Z` } as Partial<Order>),
+      order({ id: 'archived-canceled', status: 'CANCELED', productionStatus: 'CANCELED', closedAt: `${date}T15:00:00.000Z`, kanbanHiddenAt: `${date}T15:05:00.000Z` } as Partial<Order>),
+    ], date)
+    expect(summary.orders.map(({ id }) => id)).toEqual(['archived-completed', 'archived-canceled'])
+  })
 })

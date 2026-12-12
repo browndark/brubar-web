@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { Bell, Check, ChevronLeft, Coffee, CreditCard, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, Volume2, WifiOff, X } from 'lucide-react'
+import { Bell, Check, ChevronLeft, Coffee, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, Volume2, WifiOff, X } from 'lucide-react'
 import { calculateCheckout, formatCurrency } from './domain/finance'
 import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display'
 import { buildDailyHistorySummary, historyDate, isOrderHistoryExpired, isSaleHistoryOrder, localDateKey, ORDER_HISTORY_RETENTION_DAYS } from './domain/order-history'
-import { isUpgradePlan, SUBSCRIPTION_PLANS } from './domain/subscription-plans'
+import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
-import { authenticateTenant, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest } from './sync'
+import { authenticateTenant, cacheEntitlements, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest } from './sync'
 import SupportTickets from './SupportTickets'
 import './App.css'
 import './kitchen-drag.css'
@@ -27,8 +27,46 @@ type AccountProfile = {
     nextDueAt: string | null
     billingAlertMessage: string | null
     billingAlertCreatedAt: string | null
+    cancellationRequestedAt: string | null
+    cancellationReason: string | null
+    onboardingStatus: string
+    onboardingStep: number
+    onboardingError: string | null
+    onboardingCompletedAt: string | null
+    plan?: {
+      maxUsers: number
+      features: Array<{ key: string; name: string; status: 'AVAILABLE' | 'FUTURE' | 'DISABLED' }>
+    } | null
+  }
+  availablePlans?: Array<{
+    id: string
+    name: string
+    description: string
+    monthlyAmountCents: number
+    maxUsers: number
+    sortOrder: number
+    features: Array<{ key: string; name: string; status: 'AVAILABLE' | 'FUTURE' | 'DISABLED' }>
+  }>
+  entitlements: {
+    maxUsers: number
+    currentUsers: number
+    features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'>
+    premiumFeatures: string[]
   }
   pendingPlanChangeRequest: { id: string; requestedPlanName: string; requestedAt: string } | null
+  payments: Array<{
+    id: string
+    amountCents: number
+    method: string
+    paidAt: string
+    periodStartsAt: string | null
+    periodEndsAt: string | null
+    reference: string | null
+    status: string
+    provider: string
+    paymentKind: string
+    prorationCents: number
+  }>
 }
 type AppNotification = { id: string; title: string; message: string; senderEmail: string; createdAt: string; readAt: string | null }
 const statusLabel: Record<TableStatus, string> = { FREE: 'Livre', OCCUPIED: 'Ocupada', WAITING_PAYMENT: 'Conta solicitada', CLOSED: 'Fechada' }
@@ -39,6 +77,16 @@ const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', 
 const authUserKey = 'brubar-authenticated-user'
 const startupAudioMutedKey = 'brubar-startup-audio-muted'
 const dayInMilliseconds = 24 * 60 * 60 * 1000
+const featureLabels: Record<string, string> = {
+  kitchen: 'Painel da cozinha',
+  sales_reports: 'Relatórios de vendas',
+  whatsapp: 'Integração com WhatsApp',
+  loyalty: 'Programa de fidelidade',
+  coupons: 'Cupons promocionais',
+  inventory: 'Controle de estoque',
+  advanced_reports: 'Relatórios avançados',
+  team_permissions: 'Gestão de funcionários e permissões',
+}
 
 function storedUser(): AdminUser | undefined {
   try {
@@ -76,6 +124,7 @@ function App() {
   const products = [...(useLiveQuery(() => db.products.toArray(), []) ?? [])].sort((left, right) => left.name.localeCompare(right.name))
   const orders = useLiveQuery(() => db.orders.orderBy('openedAt').reverse().toArray(), []) ?? []
   const payments = useLiveQuery(() => db.payments.orderBy('createdAt').reverse().toArray(), []) ?? []
+  const pendingSyncCount = useLiveQuery(() => db.syncQueue.filter((item) => !item.syncedAt).count(), []) ?? 0
   const [view, setView] = useState<View>(() => hasRestrictedSubscription() ? 'profile' : 'tables')
   const [clock, setClock] = useState(0)
   const [selectedTableId, setSelectedTableId] = useState<string>()
@@ -95,6 +144,7 @@ function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([])
   const [notificationPanelOpen, setNotificationPanelOpen] = useState(false)
   const [notificationError, setNotificationError] = useState('')
+  const [upgradeFeatureModal, setUpgradeFeatureModal] = useState<{ feature: string; name: string }>()
   const [profileBusy, setProfileBusy] = useState(false)
   const supportMode = localStorage.getItem('brubar-support-mode') === 'true'
   const activeOrders = orders.filter((order) => isKitchenVisible(order, clock))
@@ -105,9 +155,9 @@ function App() {
   useEffect(() => { if (authenticatedUser) void db.users.put(authenticatedUser) }, [authenticatedUser])
   useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15000); return () => window.clearInterval(timer) }, [])
   useEffect(() => {
-    if (!isSyncConfigured() || !hasSyncSession || subscriptionRestricted) return
+    if (!isSyncConfigured() || !hasSyncSession) return
     const runSync = async () => { if (!navigator.onLine) { setSyncState('offline'); return }; setSyncState('syncing'); try { await synchronize(); setSyncState('synced') } catch { setSyncState('offline') } }
-    void runSync(); window.addEventListener('online', runSync); const timer = window.setInterval(runSync, 15000)
+    void runSync(); window.addEventListener('online', runSync); const timer = window.setInterval(() => { if (!document.hidden) void runSync() }, 30000)
     return () => { window.removeEventListener('online', runSync); window.clearInterval(timer) }
   }, [hasSyncSession, subscriptionRestricted])
   useEffect(() => {
@@ -145,13 +195,16 @@ function App() {
   function applyAccountData(profile: AccountProfile, nextNotifications: AppNotification[]) {
     setAccountProfile(profile)
     setNotifications(nextNotifications)
+    cacheEntitlements(profile.entitlements)
     const subscriptionActive = profile.tenant.subscriptionStatus === 'ACTIVE'
       ? !profile.tenant.nextDueAt || new Date(profile.tenant.nextDueAt).getTime() > Date.now()
       : profile.tenant.subscriptionStatus === 'TRIAL' && Boolean(profile.tenant.trialEndsAt && new Date(profile.tenant.trialEndsAt).getTime() > Date.now())
     if (!subscriptionActive && !hasRestrictedSubscription()) {
       localStorage.setItem('brubar-subscription-restricted', 'true')
       setSubscriptionRestricted(true)
-      setHasSyncSession(false)
+      // Keep the local session and queue active. New server mutations remain blocked
+      // by the API, but current orders and history stay available offline.
+      setHasSyncSession(true)
       setView('profile')
     } else if (subscriptionActive && hasRestrictedSubscription()) {
       localStorage.setItem('brubar-subscription-restricted', 'false')
@@ -178,7 +231,7 @@ function App() {
       }
     }
     void refresh()
-    const timer = window.setInterval(() => { void refresh() }, 30000)
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh() }, 60000)
     window.addEventListener('focus', refresh)
     return () => {
       active = false
@@ -190,11 +243,37 @@ function App() {
     setProfileBusy(true)
     setNotificationError('')
     try {
-      await tenantAccountRequest('/api/auth/subscription/upgrade-request', { method: 'POST', body: JSON.stringify({ planName }) })
+      await tenantAccountRequest('/api/auth/subscription/change-request', { method: 'POST', body: JSON.stringify({ planName }) })
       await refreshAccountData()
-      showNotice(`Solicitação para o plano ${planName} enviada ao Brubar.`)
+      showNotice(`Solicitação de alteração para o plano ${planName} enviada ao Brubar.`)
     } catch (cause) {
       setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível solicitar o upgrade.')
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+  async function requestCancellation(reason: string) {
+    setProfileBusy(true)
+    setNotificationError('')
+    try {
+      await tenantAccountRequest('/api/auth/subscription/cancellation-request', { method: 'POST', body: JSON.stringify({ reason }) })
+      await refreshAccountData()
+      showNotice('Solicitação de cancelamento enviada ao Brubar.')
+    } catch (cause) {
+      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível solicitar o cancelamento.')
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+  async function advanceOnboarding(step: number) {
+    setProfileBusy(true)
+    setNotificationError('')
+    try {
+      await tenantAccountRequest('/api/auth/onboarding/advance', { method: 'POST', body: JSON.stringify({ step }) })
+      await refreshAccountData()
+      showNotice(step === 11 ? 'Onboarding concluído. Seu estabelecimento está pronto.' : 'Etapa concluída.')
+    } catch (cause) {
+      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível avançar o onboarding.')
     } finally {
       setProfileBusy(false)
     }
@@ -271,7 +350,8 @@ function App() {
     }
   }
   async function archiveKitchenOrder(order: Order) {
-    const updated = { ...order, kanbanHiddenAt: new Date().toISOString() }
+    const archivedAt = new Date().toISOString()
+    const updated = { ...order, closedAt: order.closedAt ?? archivedAt, kanbanHiddenAt: archivedAt }
     await db.orders.put(updated)
     await enqueueSync('Order', order.id, 'UPDATE', updated)
     if (!hasSyncSession || !navigator.onLine) {
@@ -282,11 +362,46 @@ function App() {
     try {
       await synchronize()
       setSyncState('synced')
+      showNotice('Pedido arquivado no histórico.')
     } catch {
       setSyncState('offline')
     }
   }
-  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number }) { if (!activeOrder) return; const amountCents = totals?.totalCents ?? 0; const payment: Payment = { id: makeId('payment'), orderId: activeOrder.id, method: paymentInput.method, amountCents, receivedCents: paymentInput.receivedCents, changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents, createdAt: new Date().toISOString() }; const paidOrder = { ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, paymentMethod: payment.method }; const table = tables.find((item) => item.id === activeOrder.tableId); await db.transaction('rw', db.orders, db.payments, db.venueTables, async () => { await db.payments.add(payment); await db.orders.put(paidOrder); await db.venueTables.update(activeOrder.tableId, { status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined }) }); await enqueueSync('Payment', payment.id, 'CREATE', payment); await enqueueSync('Order', activeOrder.id, 'UPDATE', paidOrder); if (table) await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined }); setSelectedTableId(undefined); setCheckoutOpen(false); setReviewOrder(paidOrder); }
+  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number }) {
+    if (!activeOrder) return
+    const amountCents = totals?.totalCents ?? 0
+    const payment: Payment = {
+      id: makeId('payment'),
+      orderId: activeOrder.id,
+      method: paymentInput.method,
+      amountCents,
+      receivedCents: paymentInput.receivedCents,
+      changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents,
+      createdAt: new Date().toISOString(),
+    }
+    const paidOrder = { ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, paymentMethod: payment.method }
+    const table = tables.find((item) => item.id === activeOrder.tableId)
+    await db.transaction('rw', db.orders, db.payments, db.venueTables, async () => {
+      await db.payments.add(payment)
+      await db.orders.put(paidOrder)
+      await db.venueTables.update(activeOrder.tableId, { status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined })
+    })
+    await enqueueSync('Payment', payment.id, 'CREATE', payment)
+    await enqueueSync('Order', activeOrder.id, 'UPDATE', paidOrder)
+    if (table) await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined })
+    if (hasSyncSession && navigator.onLine) {
+      setSyncState('syncing')
+      try {
+        await synchronize()
+        setSyncState('synced')
+      } catch {
+        setSyncState('offline')
+      }
+    }
+    setSelectedTableId(undefined)
+    setCheckoutOpen(false)
+    setReviewOrder(paidOrder)
+  }
   async function saveReview(rating: number, comment: string) { if (!reviewOrder) return; const review: Review = { id: makeId('review'), orderId: reviewOrder.id, attendantName: reviewOrder.attendantName, rating, comment: comment.trim() || undefined, createdAt: new Date().toISOString() }; await db.reviews.add(review); await enqueueSync('Review', review.id, 'CREATE', review); setReviewOrder(undefined); showNotice('Avaliação registrada. Obrigado!') }
   async function login(email: string, password: string) {
     if (isSyncConfigured() && navigator.onLine) {
@@ -343,15 +458,23 @@ function App() {
   const unreadNotifications = notifications.filter((notification) => !notification.readAt).length
   if (!establishment) {
     if (!isSyncConfigured()) return <SetupScreen onSubmit={finishSetup} />
-    if (subscriptionRestricted && authenticatedUser && profileAvailable) return <div className="app-shell account-only-shell"><main className="main-content"><header className="topbar"><div><p className="eyebrow">ACESSO RESTRITO</p><h1>Perfil</h1></div><button className="nav-item logout-button" onClick={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined);  }}>Sair</button></header>{accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div></section>}<SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onUpgrade={(planName) => void requestPlanUpgrade(planName)} /></main></div>
     return <LoginScreen onLogin={login} allowWorkspaceReset={false} audioMuted={startupAudioMuted} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
   }
   if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} audioMuted={startupAudioMuted} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
   const activeProducts = products.filter((product) => product.active)
+  const cachedEntitlements = getCachedEntitlements()
+  const kitchenAvailable = accountProfile?.tenant.plan
+    ? accountProfile.tenant.plan.features.some((feature) => feature.key === 'kitchen' && feature.status === 'AVAILABLE')
+    : cachedEntitlements?.features.kitchen === 'AVAILABLE'
+      || ['Pro', 'Premium'].includes(accountProfile?.tenant.planName ?? '')
+  const historyAvailable = accountProfile?.entitlements.features.sales_reports === 'AVAILABLE'
+    || cachedEntitlements?.features.sales_reports === 'AVAILABLE'
+    || accountProfile?.tenant.planName === 'Pro'
+    || accountProfile?.tenant.planName === 'Premium'
   return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${(establishment.appearance?.brightness ?? 100) / 100}` } as CSSProperties}>
-    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode && !subscriptionRestricted} profileAvailable={profileAvailable} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
+    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode && !subscriptionRestricted} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
     <main className="main-content">
-      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Perfil' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</div>
+      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}</div>
         {profileAvailable && <div className="notification-control">
           <button type="button" className="notification-trigger" aria-label={`Notificações${unreadNotifications ? `: ${unreadNotifications} não lidas` : ''}`} aria-expanded={notificationPanelOpen} onClick={() => setNotificationPanelOpen((open) => !open)}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</button>
           {notificationPanelOpen && <section className="notification-panel" aria-label="Central de notificações">
@@ -370,10 +493,10 @@ function App() {
       {view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} orders={orders} onNew={() => setTableFormOpen(true)} onOpen={openTable} />}
       {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
       {view === 'menu' && <MenuView products={products} query={query} onQuery={setQuery} onNew={() => { setEditingProduct(undefined); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} />}
-      {view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
-      {view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
-      {view === 'support' && <SupportTickets token={localStorage.getItem('brubar-access-token') ?? ''} />}
-      {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onUpgrade={(planName) => void requestPlanUpgrade(planName)} />}
+      {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
+      {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
+      {view === 'support' && <SupportTickets />}
+      {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} onAdvanceOnboarding={(step) => void advanceOnboarding(step)} />}
       {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} startupAudioMuted={startupAudioMuted} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} />}
     </main>
     {activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />}
@@ -381,13 +504,23 @@ function App() {
     {productFormOpen && <ProductModal product={editingProduct} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined) }} onSubmit={saveProduct} />}
     {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
     {reviewOrder && <ReviewModal order={reviewOrder} onSkip={() => { setReviewOrder(undefined); showNotice('Pagamento registrado. Mesa liberada.') }} onSubmit={saveReview} />}
+    {upgradeFeatureModal && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUpgradeFeatureModal(undefined) }}>
+      <section className="feature-entitlement-modal" role="dialog" aria-modal="true" aria-labelledby="feature-entitlement-title">
+        <button className="icon-button feature-modal-close" type="button" onClick={() => setUpgradeFeatureModal(undefined)} aria-label="Fechar"><X size={18} /></button>
+        <span className="feature-modal-icon"><Crown size={22} /></span>
+        <p className="eyebrow">FUNCIONALIDADE PREMIUM</p>
+        <h2 id="feature-entitlement-title">{upgradeFeatureModal.name}</h2>
+        <p>Este recurso não está disponível no plano contratado. Solicite um upgrade para continuar. O acesso só será liberado após aprovação do Brubar.</p>
+        <div className="feature-modal-actions"><button type="button" className="secondary-action" onClick={() => setUpgradeFeatureModal(undefined)}>Agora não</button><button type="button" className="confirm-button" onClick={() => { setUpgradeFeatureModal(undefined); setView('profile') }}>Ver planos e solicitar upgrade</button></div>
+      </section>
+    </div>}
     {notice && <div className="toast"><Check size={17} /> {notice}</div>}
   </div>
 }
 
 const SettingsViewBase = SettingsView
 
-function Sidebar({ view, setView, establishment, user, activeOrders, supportAvailable, profileAvailable, restricted, onLogout }: { view: View; setView: (view: View) => void; establishment: Establishment; user: AdminUser; activeOrders: number; supportAvailable: boolean; profileAvailable: boolean; restricted: boolean; onLogout: () => void }) {
+function Sidebar({ view, setView, establishment, user, activeOrders, supportAvailable, profileAvailable, kitchenAvailable, historyAvailable, onLockedFeature, restricted, onLogout }: { view: View; setView: (view: View) => void; establishment: Establishment; user: AdminUser; activeOrders: number; supportAvailable: boolean; profileAvailable: boolean; kitchenAvailable: boolean; historyAvailable: boolean; onLockedFeature: (feature: string) => void; restricted: boolean; onLogout: () => void }) {
   const item = (target: View, label: string, icon: ReactNode, count?: number) => <button className={`nav-item ${view === target ? 'active' : ''}`} onClick={() => setView(target)}>{icon} {label}{count ? <span className="nav-count">{count}</span> : null}</button>
   return <aside className="sidebar">
     <div className="brand"><span className="brand-mark">B</span><span>BRU<span>BAR!</span></span></div>
@@ -397,13 +530,18 @@ function Sidebar({ view, setView, establishment, user, activeOrders, supportAvai
         {item('tables', 'Mesas', <LayoutGrid size={19} />, activeOrders)}
         {item('orders', 'Pedidos', <ReceiptText size={19} />, activeOrders)}
         {item('menu', 'Cardápio', <ShoppingBag size={19} />)}
-        {item('kitchen', 'Cozinha', <Bell size={19} />)}
-        {item('history', 'Histórico', <History size={19} />)}
+        {kitchenAvailable
+          ? item('kitchen', 'Cozinha', <Bell size={19} />)
+          : <button className="nav-item nav-item-premium" type="button" onClick={() => onLockedFeature('kitchen')}><Bell size={19} /> Cozinha <span className="premium-lock">Premium</span></button>}
+        {historyAvailable
+          ? item('history', 'Histórico', <History size={19} />)
+          : <button className="nav-item nav-item-premium" type="button" onClick={() => onLockedFeature('sales_reports')}><History size={19} /> Histórico <span className="premium-lock">Plano</span></button>}
         {supportAvailable && item('support', 'Suporte', <MessageCircle size={19} />)}
       </>}
+      {restricted && historyAvailable && item('history', 'Histórico', <History size={19} />)}
     </nav>
     <div className="sidebar-footer">
-      {profileAvailable && item('profile', 'Perfil', <UserRound size={19} />)}
+      {profileAvailable && item('profile', 'Minha assinatura', <UserRound size={19} />)}
       {!restricted && <button className={`nav-item ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings2 size={19} /> Configurações</button>}
       <button className="nav-item logout-button" onClick={onLogout}><ChevronLeft size={17} /> Sair</button>
       <div className="profile"><div className="avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><strong>{user.name}</strong><span>{establishment.name}</span></div></div>
@@ -727,38 +865,138 @@ function SettingsView({ establishment, startupAudioMuted, onSubmit, onClearCache
   </section>
 }
 
-function SubscriptionProfile({ profile, busy, error, onUpgrade }: { profile?: AccountProfile; busy: boolean; error: string; onUpgrade: (planName: string) => void }) {
-  if (!profile) return <section className="module-page subscription-page"><p className="eyebrow">SUA CONTA</p><h2>Sua assinatura</h2>{error ? <p className="account-action-error" role="alert">{error}</p> : <p>Carregando os dados da assinatura...</p>}</section>
+function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel, onAdvanceOnboarding }: { profile?: AccountProfile; busy: boolean; error: string; onPlanChange: (planName: string) => void; onCancel: (reason: string) => void; onAdvanceOnboarding: (step: number) => void }) {
+  if (!profile) return <section className="module-page subscription-page"><p className="eyebrow">MINHA ASSINATURA</p><h2>Sua assinatura</h2>{error ? <p className="account-action-error" role="alert">{error}</p> : <p>Carregando os dados da assinatura...</p>}</section>
   const tenant = profile.tenant
   const currentDate = tenant.nextDueAt ?? tenant.trialEndsAt
   const currentStatus = tenant.subscriptionStatus === 'ACTIVE' ? 'Ativa' : tenant.subscriptionStatus === 'TRIAL' ? 'Em período de teste' : tenant.subscriptionStatus === 'PAST_DUE' ? 'Pagamento pendente' : tenant.subscriptionStatus === 'SUSPENDED' ? 'Suspensa' : tenant.subscriptionStatus === 'CANCELED' ? 'Cancelada' : tenant.subscriptionStatus
+  const plans = profile.availablePlans?.length ? profile.availablePlans : SUBSCRIPTION_PLANS
+  const currentPlan = plans.find((plan) => plan.name === tenant.planName)
+  const currentSortOrder = 'sortOrder' in (currentPlan ?? {}) ? (currentPlan as { sortOrder: number }).sortOrder : plans.findIndex((plan) => plan.name === tenant.planName)
+  const recommendedName = tenant.planName === 'Essencial' ? 'Pro' : tenant.planName === 'Pro' ? 'Premium' : 'Premium'
+  const availableFeatures = tenant.plan?.features.filter((feature) => feature.status === 'AVAILABLE') ?? []
+  const trialActive = tenant.subscriptionStatus === 'TRIAL' && Boolean(tenant.trialEndsAt && new Date(tenant.trialEndsAt).getTime() > new Date().getTime())
+  const trialDaysRemaining = trialActive && tenant.trialEndsAt ? Math.max(0, Math.ceil((new Date(tenant.trialEndsAt).getTime() - new Date().getTime()) / (24 * 60 * 60 * 1000))) : 0
+
+  function submitCancellation(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const reason = String(data.get('reason') ?? '').trim()
+    if (!reason) return
+    if (!window.confirm('Enviar solicitação de cancelamento ao Brubar? O acesso continuará ativo até a equipe confirmar o cancelamento.')) return
+    onCancel(reason)
+  }
+
   return <section className="module-page subscription-page">
     <header className="subscription-heading">
-      <div><p className="eyebrow">SUA CONTA</p><h2>Sua assinatura</h2><p>Gerencie seu plano, veja os benefícios e solicite um upgrade.</p></div>
-      <div className="subscription-summary"><span>Plano atual: <strong>{tenant.planName}</strong></span><span>{currentDate ? `Renovação: ${new Date(currentDate).toLocaleDateString('pt-BR')}` : currentStatus}</span></div>
+      <div><p className="eyebrow">MINHA ASSINATURA</p><h2>Minha assinatura</h2><p>Gerencie seu plano, cobrança e recursos disponíveis.</p></div>
+      <div className={`subscription-status-chip status-${tenant.subscriptionStatus.toLowerCase()}`}><span>Situação</span><strong>{currentStatus}</strong></div>
     </header>
-    {profile.pendingPlanChangeRequest && <div className="upgrade-pending" role="status"><strong>Solicitação em análise</strong><span>Seu pedido para o plano {profile.pendingPlanChangeRequest.requestedPlanName} foi enviado ao Brubar em {new Date(profile.pendingPlanChangeRequest.requestedAt).toLocaleDateString('pt-BR')}. A cobrança só será atualizada após a aprovação.</span></div>}
+    {profile.pendingPlanChangeRequest && <div className="subscription-notice" role="status"><strong>Solicitação em análise</strong><span>Seu pedido para o plano {profile.pendingPlanChangeRequest.requestedPlanName} foi enviado ao Brubar em {new Date(profile.pendingPlanChangeRequest.requestedAt).toLocaleDateString('pt-BR')}. A cobrança só será atualizada após a aprovação.</span></div>}
+    {tenant.cancellationRequestedAt && <div className="subscription-notice cancellation-pending" role="status"><strong>Cancelamento solicitado</strong><span>Solicitado em {new Date(tenant.cancellationRequestedAt).toLocaleDateString('pt-BR')}. O acesso permanece ativo até o Brubar confirmar.</span></div>}
     {error && <p className="account-action-error" role="alert">{error}</p>}
+    <section className="subscription-onboarding">
+      <div className="subscription-detail-heading"><div><p className="eyebrow">CONFIGURAÇÃO INICIAL</p><h3>Onboarding do estabelecimento</h3></div><span>{tenant.onboardingStatus === 'COMPLETED' ? 'Concluído' : `Etapa ${tenant.onboardingStep} de 11`}</span></div>
+      {tenant.onboardingError && <p className="subscription-onboarding-error">{tenant.onboardingError}</p>}
+      <ol className="subscription-onboarding-list">
+        {[
+          'Estabelecimento cadastrado',
+          'Plano e teste definidos',
+          'Ambiente provisionado',
+          'Convite gerado',
+          'Convite acessado',
+          'Senha criada',
+          'Dados do estabelecimento',
+          'Produtos e categorias',
+          'Mesas e funcionários',
+          'QR Codes gerados',
+          'Operação iniciada',
+        ].map((label, index) => {
+          const step = index + 1
+          const done = tenant.onboardingStatus === 'COMPLETED' || tenant.onboardingStep > step
+          const active = tenant.onboardingStep === step && tenant.onboardingStatus !== 'COMPLETED'
+          return <li className={`${done ? 'is-done' : ''}${active ? ' is-active' : ''}`} key={label}><span>{done ? <Check size={13} /> : step}</span><strong>{label}</strong>{step >= 7 && active && step === tenant.onboardingStep && tenant.onboardingStatus !== 'FAILED' && <button type="button" disabled={busy} onClick={() => onAdvanceOnboarding(step)}>Concluir etapa</button>}</li>
+        })}
+      </ol>
+    </section>
+
+    <div className="subscription-overview">
+      <article className="subscription-current-card">
+        <span>Plano contratado</span>
+        <h3>{tenant.planName}</h3>
+        <strong>{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(tenant.monthlyAmountCents / 100)}<small>/mês</small></strong>
+        <div className="subscription-overview-grid">
+          <div><span>Renovação</span><b>{currentDate ? new Date(currentDate).toLocaleDateString('pt-BR') : 'Não definida'}</b></div>
+          <div><span>Situação</span><b>{currentStatus}</b></div>
+          <div><span>Limite de usuários</span><b>{tenant.plan?.maxUsers === 0 ? 'Ilimitado' : tenant.plan?.maxUsers ? `Até ${tenant.plan.maxUsers}` : 'Não definido'}</b></div>
+        </div>
+      </article>
+      <article className="subscription-trial-card">
+        <span>{trialActive ? 'Período de teste ativo' : tenant.subscriptionStatus === 'TRIAL' ? 'Período de teste encerrado' : 'Cobrança da assinatura'}</span>
+        {trialActive ? <h3>{trialDaysRemaining} dia{trialDaysRemaining === 1 ? '' : 's'} restante{trialDaysRemaining === 1 ? '' : 's'}</h3> : <h3>{tenant.subscriptionStatus === 'TRIAL' ? 'Sem período ativo' : currentStatus}</h3>}
+        <p>{tenant.trialEndsAt ? `Término em ${new Date(tenant.trialEndsAt).toLocaleDateString('pt-BR')}.` : 'Não há período de teste configurado.'} Durante o teste não é necessário criar cobrança automática.</p>
+      </article>
+    </div>
+
+    <div className="subscription-section-heading"><div><p className="eyebrow">COMPARAÇÃO</p><h3>Escolha seu plano</h3></div><span>O Plano recomendado está destacado</span></div>
     <div className="subscription-cards">
-      {SUBSCRIPTION_PLANS.map((plan, index) => {
+      {plans.map((plan, index) => {
         const isCurrent = tenant.planName === plan.name
-        const isHigher = isUpgradePlan(tenant.planName, plan.name)
-        const isFeatured = plan.name === 'Pro'
-        return <article className={`subscription-card${isCurrent ? ' is-current' : ''}${isFeatured ? ' is-featured' : ''}`} key={plan.name}>
+        const planSortOrder = 'sortOrder' in plan ? plan.sortOrder : index
+        const isHigher = planSortOrder > currentSortOrder
+        const isLower = planSortOrder < currentSortOrder
+        const isRecommended = plan.name === recommendedName && !isCurrent
+        return <article className={`subscription-card${isCurrent ? ' is-current' : ''}${isRecommended ? ' is-featured' : ''}`} key={plan.name}>
           {isCurrent && <span className="subscription-ribbon">Seu plano atual</span>}
-          {isFeatured && !isCurrent && <span className="subscription-ribbon is-popular">Mais escolhido</span>}
+          {isRecommended && <span className="subscription-ribbon is-popular">Plano recomendado</span>}
           <div className="subscription-plan-title"><span>{index === 0 ? '✦' : index === 1 ? '↗' : '♛'}</span><h3>{plan.name}</h3></div>
           <p>{plan.description}</p>
           <div className="subscription-price">{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div>
-          <ul>{plan.features.map((feature) => <li key={feature}><Check size={16} />{feature}</li>)}</ul>
-          <button type="button" className={isFeatured ? 'subscription-upgrade primary' : 'subscription-upgrade'} disabled={busy || isCurrent || !isHigher || Boolean(profile.pendingPlanChangeRequest)} onClick={() => onUpgrade(plan.name)}>
-            {isCurrent ? 'Plano atual' : profile.pendingPlanChangeRequest ? 'Aguardando análise' : isHigher ? `Solicitar upgrade para ${plan.name}` : 'Plano inferior'}
+          <p className="subscription-user-limit">{plan.maxUsers === 0 ? 'Usuários ilimitados' : `Até ${plan.maxUsers} usuário${plan.maxUsers === 1 ? '' : 's'}`}</p>
+          <ul>{plan.features.map((feature) => <li key={feature.key} className={feature.status !== 'AVAILABLE' ? 'future-feature' : ''}>{feature.status === 'AVAILABLE' ? <Check size={16} /> : <span aria-hidden="true">◷</span>}<span>{feature.name}{feature.status === 'FUTURE' ? ' — em breve' : feature.status === 'DISABLED' ? ' — indisponível' : ''}</span></li>)}</ul>
+          <button type="button" className={isRecommended ? 'subscription-upgrade primary' : 'subscription-upgrade'} disabled={busy || isCurrent || Boolean(profile.pendingPlanChangeRequest)} onClick={() => onPlanChange(plan.name)}>
+            {isCurrent ? 'Plano atual' : profile.pendingPlanChangeRequest ? 'Aguardando análise' : isHigher ? `Solicitar upgrade para ${plan.name}` : isLower ? `Solicitar downgrade para ${plan.name}` : 'Selecionar plano'}
           </button>
         </article>
       })}
     </div>
-    <div className="subscription-footnotes"><span><strong>Upgrade acompanhado</strong>O CRM confirma a alteração do seu plano.</span><span><strong>Sem cobrança automática</strong>Pagamentos continuam sendo registrados pelo atendimento.</span><span><strong>Suporte Brubar</strong>Envie uma mensagem pela aba Suporte.</span></div>
-    <p className="subscription-plan-note">WhatsApp, fidelidade e estoque estão identificados como “em breve” e ainda não fazem parte das funções disponíveis.</p>
+
+    <div className="subscription-details-grid">
+      <section className="subscription-detail-card">
+        <div className="subscription-detail-heading"><div><p className="eyebrow">INCLUÍDO</p><h3>Funcionalidades disponíveis</h3></div><span>{availableFeatures.length} recurso(s)</span></div>
+        {availableFeatures.length ? <ul className="subscription-feature-list">{availableFeatures.map((feature) => <li key={feature.key}><Check size={15} /><span>{feature.name}</span></li>)}</ul> : <p>Nenhuma funcionalidade disponível foi configurada para este plano.</p>}
+      </section>
+      <section className="subscription-detail-card">
+        <div className="subscription-detail-heading"><div><p className="eyebrow">UTILIZAÇÃO</p><h3>Limites do plano</h3></div></div>
+        <div className="subscription-limit-list">
+          <div><span>Usuários</span><strong>{tenant.plan?.maxUsers === 0 ? 'Ilimitados' : tenant.plan?.maxUsers ? `Máximo de ${tenant.plan.maxUsers}` : 'Consulte o plano'}</strong></div>
+          <div><span>Mesas</span><strong>{tenant.planName === 'Essencial' ? 'Gestão básica' : 'Gestão completa'}</strong></div>
+          <div><span>Pedidos digitais</span><strong>Disponível</strong></div>
+          <div><span>Cozinha</span><strong>{tenant.planName === 'Essencial' ? 'Não incluído' : 'Disponível'}</strong></div>
+        </div>
+      </section>
+    </div>
+
+    <section className="subscription-detail-card subscription-payments">
+      <div className="subscription-detail-heading"><div><p className="eyebrow">FINANCEIRO</p><h3>Histórico de pagamentos</h3></div><span>{profile.payments.length} registro(s)</span></div>
+      {profile.payments.length ? <div className="subscription-payment-list">{profile.payments.map((payment) => <article key={payment.id}>
+        <div><strong>{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(payment.amountCents / 100)}</strong><span>{payment.method} · {payment.provider} · {payment.status}</span></div>
+        <div><span>Pago em</span><strong>{new Date(payment.paidAt).toLocaleDateString('pt-BR')}</strong></div>
+        <div><span>Período válido até</span><strong>{payment.periodEndsAt ? new Date(payment.periodEndsAt).toLocaleDateString('pt-BR') : 'Não informado'}</strong></div>
+        {payment.reference && <small>Ref.: {payment.reference}</small>}
+        {payment.prorationCents > 0 && <small>Proporcional: {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(payment.prorationCents / 100)}</small>}
+      </article>)}</div> : <p className="subscription-empty-payment">Nenhum pagamento registrado pela equipe Brubar.</p>}
+    </section>
+
+    <section className="subscription-cancellation">
+      <div><p className="eyebrow">CANCELAMENTO</p><h3>Solicitar cancelamento</h3><p>O cancelamento só é confirmado pelo Brubar. A assinatura permanece ativa até a equipe concluir o atendimento.</p></div>
+      {tenant.cancellationRequestedAt ? <button type="button" className="subscription-cancel-button" disabled>Cancelamento solicitado</button> : <form onSubmit={submitCancellation}>
+        <label>Motivo<textarea name="reason" rows={3} maxLength={1000} minLength={3} placeholder="Conte-nos brevemente o motivo do cancelamento" required /></label>
+        <button type="submit" className="subscription-cancel-button" disabled={busy}>Solicitar cancelamento</button>
+      </form>}
+    </section>
+
+    <div className="subscription-footnotes"><span><strong>Alteração acompanhada</strong>Upgrade e downgrade dependem da aprovação do CRM.</span><span><strong>Pagamento manual</strong>O Brubar registra cada pagamento recebido.</span><span><strong>Suporte Brubar</strong>Abra um ticket pela aba Suporte.</span></div>
   </section>
 }
 

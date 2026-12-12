@@ -51,7 +51,7 @@ export default function PublicMenuApp({ slug, orderId }: { slug: string; orderId
       }
     }
     void loadStatus()
-    const timer = window.setInterval(() => { if (!['COMPLETED', 'CANCELED'].includes(orderStatus ?? '')) void loadStatus() }, 5000)
+    const timer = window.setInterval(() => { if (!document.hidden && !['COMPLETED', 'CANCELED'].includes(orderStatus ?? '')) void loadStatus() }, 10000)
     return () => { active = false; window.clearInterval(timer) }
   }, [slug, orderId, orderStatus])
 
@@ -69,10 +69,11 @@ export default function PublicMenuApp({ slug, orderId }: { slug: string; orderId
     if (!cart.length || busy) return
     setBusy(true); setError('')
     try {
+      const requestId = crypto.randomUUID()
       const response = await fetch(`${apiUrl}/api/public/${encodeURIComponent(slug)}/orders`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ customerName, items: cart.map(({ product, quantity }) => ({ productId: product.id, quantity })) }),
+        body: JSON.stringify({ requestId, customerName, items: cart.map(({ product, quantity }) => ({ productId: product.id, quantity })) }),
       })
       const result = await response.json() as { orderId?: string; error?: string }
       if (!response.ok || !result.orderId) throw new Error(result.error ?? 'Não foi possível enviar o pedido.')

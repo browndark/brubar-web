@@ -8,11 +8,13 @@ import cors from '@fastify/cors'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
-import { normalizeTenantDatabaseUrl } from './database-url.ts'
+import { buildSharedTenantDatabaseUrl, normalizeTenantDatabaseUrl } from './database-url.ts'
 import { calculateCheckout } from '../src/domain/finance.ts'
 import { isOrderHistoryExpired, ORDER_HISTORY_RETENTION_MS } from '../src/domain/order-history.ts'
 import { getPasswordPolicyFailures } from '../src/domain/password-policy.ts'
-import { getSubscriptionPlan, isUpgradePlan, SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
+import { SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
+import { InMemoryRateLimiter } from './rate-limit.ts'
+import { base32Encode, verifyTotp } from './totp.ts'
 
 const prisma = new PrismaClient()
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 })
@@ -21,9 +23,11 @@ const tokenSecret = process.env.AUTH_TOKEN_SECRET ?? ''
 const CRM_TOKEN_KIND = 'crm'
 const TENANT_TOKEN_KIND = 'tenant'
 const SUPPORT_TOKEN_KIND = 'support'
+const MFA_TOKEN_KIND = 'mfa'
 const CRM_SESSION_MS = 8 * 60 * 60 * 1000
 const TENANT_SESSION_MS = 30 * 24 * 60 * 60 * 1000
 const SUPPORT_SESSION_MS = 30 * 60 * 1000
+const MFA_SETUP_SESSION_MS = 5 * 60 * 1000
 const crmStatusSchema = z.enum(['TRIAL', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'])
 const changeSchema = z.object({
   id: z.uuid(),
@@ -68,6 +72,7 @@ const productSchema = z.object({
 })
 const orderSchema = z.object({
   id: z.string(),
+  publicRequestId: z.string().uuid().optional(),
   tableId: z.string(),
   attendantName: z.string(),
   items: z.array(z.record(z.string(), z.unknown())),
@@ -98,16 +103,31 @@ const reviewSchema = z.object({
   comment: z.string().optional(),
   createdAt: z.iso.datetime(),
 })
+const planFeatureSchema = z.object({
+  key: z.string().trim().min(1).max(80),
+  name: z.string().trim().min(2).max(120),
+  status: z.enum(['AVAILABLE', 'FUTURE', 'DISABLED']),
+})
+const planInputSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  slug: z.string().trim().regex(/^[a-z0-9-]+$/).min(2).max(80),
+  description: z.string().trim().min(2).max(500),
+  monthlyAmountCents: z.number().int().min(0).max(100_000_000),
+  maxUsers: z.number().int().min(0).max(100_000),
+  features: z.array(planFeatureSchema).max(100),
+  active: z.boolean(),
+  sortOrder: z.number().int().min(0).max(1000),
+})
 
 type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT'
 type CrmIdentity = { crmEmail: string; crmRole: CrmRole; crmProfileId?: string }
-type TokenClaims = { kind: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; exp: number }
+type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; exp: number }
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
 const tenantMigrations = new Map<string, Promise<void>>()
-const TENANT_CLIENT_LIMIT = 40
-const TENANT_CLIENT_IDLE_MS = 10 * 60 * 1000
+const TENANT_CLIENT_LIMIT = 20
+const TENANT_CLIENT_IDLE_MS = 5 * 60 * 1000
 const crmMasterEmail = (process.env.CRM_ADMIN_EMAIL ?? 'browndarklive@gmail.com').trim().toLowerCase()
 
 function requireSecretConfiguration() {
@@ -121,8 +141,9 @@ function requireSecretConfiguration() {
 
 function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }) {
   if (tokenSecret.length < 32) throw new Error('AUTH_TOKEN_SECRET must contain at least 32 characters.')
-  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : TENANT_SESSION_MS
-  const payload = Buffer.from(JSON.stringify({ kind, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), exp: Date.now() + lifetime })).toString('base64url')
+  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND ? MFA_SETUP_SESSION_MS : TENANT_SESSION_MS
+  const sid = randomUUID()
+  const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), exp: Date.now() + lifetime })).toString('base64url')
   const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
   return `${payload}.${signature}`
 }
@@ -141,21 +162,79 @@ function verifyToken(token: string): TokenClaims | undefined {
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return undefined
   try {
     const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as TokenClaims
-    return claims.exp > Date.now() ? claims : undefined
+    return claims.exp > Date.now() && typeof claims.sid === 'string' && claims.sid.length > 0 ? claims : undefined
   } catch {
     return undefined
   }
 }
 
-function bearerClaims(request: { headers: { authorization?: string } }) {
+function sessionHash(claims: TokenClaims) {
+  return createHmac('sha256', tokenSecret).update(`${claims.kind}:${claims.sid}`).digest('hex')
+}
+
+async function isSessionRevoked(claims: TokenClaims) {
+  const revoked = await prisma.revokedSession.findUnique({
+    where: { sessionHash: sessionHash(claims) },
+    select: { expiresAt: true },
+  })
+  return Boolean(revoked && revoked.expiresAt > new Date())
+}
+
+async function revokeSession(claims: TokenClaims) {
+  await prisma.revokedSession.upsert({
+    where: { sessionHash: sessionHash(claims) },
+    create: {
+      sessionHash: sessionHash(claims),
+      kind: claims.kind,
+      tenantId: claims.tenantId ?? null,
+      crmProfileId: claims.crmProfileId ?? null,
+      expiresAt: new Date(claims.exp),
+    },
+    update: { expiresAt: new Date(claims.exp) },
+  })
+}
+
+const TENANT_COOKIE = 'brubar_tenant_session'
+const CRM_COOKIE = 'brubar_crm_session'
+
+function readCookie(cookieHeader: string | undefined, name: string) {
+  if (!cookieHeader) return undefined
+  for (const part of cookieHeader.split(';')) {
+    const [rawName, ...rawValue] = part.trim().split('=')
+    if (rawName === name) return decodeURIComponent(rawValue.join('='))
+  }
+  return undefined
+}
+
+function bearerClaims(request: { headers: { authorization?: string; cookie?: string } }) {
   const value = request.headers.authorization
-  if (!value?.startsWith('Bearer ')) return undefined
-  return verifyToken(value.slice(7))
+  if (value?.startsWith('Bearer ')) return verifyToken(value.slice(7))
+  const cookieToken = readCookie(request.headers.cookie, TENANT_COOKIE) ?? readCookie(request.headers.cookie, CRM_COOKIE)
+  return cookieToken ? verifyToken(cookieToken) : undefined
+}
+
+function csrfForClaims(claims: TokenClaims) {
+  return createHmac('sha256', tokenSecret).update(`csrf:${claims.sid}`).digest('base64url')
+}
+
+function isValidCookieCsrf(request: { headers: { cookie?: string; [key: string]: unknown } }, claims: TokenClaims) {
+  const header = request.headers['x-csrf-token']
+  if (typeof header !== 'string') return false
+  const expected = csrfForClaims(claims)
+  const actual = Buffer.from(header)
+  const expectedBuffer = Buffer.from(expected)
+  return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer)
+}
+
+function sessionCookie(name: string, token: string, maxAgeSeconds: number) {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : ''
+  return `${name}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`
 }
 
 async function authenticateCrm(request: { headers: { authorization?: string } }) {
   const claims = bearerClaims(request)
   if (claims?.kind !== CRM_TOKEN_KIND) return undefined
+  if (await isSessionRevoked(claims)) return undefined
   if (claims.crmRole === 'MASTER' && claims.crmEmail === crmMasterEmail && !claims.crmProfileId) return claims
   if ((claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT') || !claims.crmProfileId || !claims.crmEmail || claims.authVersion === undefined) return undefined
   const profile = await prisma.crmProfile.findUnique({
@@ -266,6 +345,7 @@ function decryptDatabaseUrl(value: string) {
   return Buffer.concat([decipher.update(Buffer.from(encrypted, 'base64url')), decipher.final()]).toString('utf8')
 }
 
+
 function tenantDatabaseUrl(tenantId: string, encryptedUrl: string) {
   const now = Date.now()
   const existing = tenantClients.get(tenantId)
@@ -312,6 +392,51 @@ function hasActiveSubscription(tenant: { subscriptionStatus: string; trialEndsAt
   return !tenant.nextDueAt || tenant.nextDueAt > now
 }
 
+type TenantEntitlements = {
+  maxUsers: number
+  features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'>
+  premiumFeatures: string[]
+}
+
+async function resolveTenantEntitlements(tenant: { planId: string | null; planName: string }) {
+  const plan = tenant.planId
+    ? await prisma.subscriptionPlan.findUnique({ where: { id: tenant.planId } })
+    : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
+  const features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'> = {}
+  if (plan && Array.isArray(plan.features)) {
+    for (const value of plan.features as unknown[]) {
+      if (!value || typeof value !== 'object') continue
+      const feature = value as { key?: unknown; status?: unknown }
+      if (typeof feature.key === 'string' && (feature.status === 'AVAILABLE' || feature.status === 'FUTURE' || feature.status === 'DISABLED')) {
+        features[feature.key] = feature.status
+      }
+    }
+  }
+  if (!Object.keys(features).length) {
+    const fallback = SUBSCRIPTION_PLANS.find((item) => item.name === tenant.planName)
+    for (const feature of fallback?.features ?? []) features[feature.key] = feature.status
+  }
+  return {
+    maxUsers: plan?.maxUsers ?? fallbackPlanMaxUsers(tenant.planName),
+    features,
+    premiumFeatures: Object.entries(features)
+      .filter(([, status]) => status === 'FUTURE' || status === 'DISABLED')
+      .map(([key]) => key),
+  } satisfies TenantEntitlements
+}
+
+function fallbackPlanMaxUsers(planName: string) {
+  return planName === 'Essencial' ? 2 : planName === 'Pro' ? 10 : planName === 'Premium' ? 0 : 1
+}
+
+function entitlementDenied(reply: { code: (statusCode: number) => { send: (payload: unknown) => unknown } }, feature: string) {
+  reply.code(403).send({
+    error: 'Este recurso não está incluído no plano atual.',
+    code: 'FEATURE_NOT_ENTITLED',
+    feature,
+  })
+}
+
 function publicTenant(tenant: {
   id: string
   businessName: string
@@ -327,12 +452,19 @@ function publicTenant(tenant: {
   nextDueAt: Date | null
   billingAlertMessage: string | null
   billingAlertCreatedAt: Date | null
+  onboardingStatus: string
+  onboardingStep: number
+  onboardingError: string | null
+  onboardingCompletedAt: Date | null
+  discountPercentBps: number
+  discountAmountCents: number
+  couponCode: string | null
   databaseStatus: string
   databaseResourceId: string | null
   legacyImportKey: string | null
   notes: string | null
   createdAt: Date
-  payments?: Array<{ id: string; amountCents: number; method: string; paidAt: Date; periodStartsAt: Date | null; periodEndsAt: Date | null; reference: string | null; note: string | null }>
+  payments?: Array<{ id: string; amountCents: number; method: string; status: string; provider: string; providerPaymentId: string | null; paymentKind: string; prorationCents: number; paidAt: Date; periodStartsAt: Date | null; periodEndsAt: Date | null; reference: string | null; note: string | null }>
 }) {
   const expiredTrial = tenant.subscriptionStatus === 'TRIAL' && (!tenant.trialEndsAt || tenant.trialEndsAt <= new Date())
   const expiredActive = tenant.subscriptionStatus === 'ACTIVE' && Boolean(tenant.nextDueAt && tenant.nextDueAt <= new Date())
@@ -351,6 +483,13 @@ function publicTenant(tenant: {
     nextDueAt: tenant.nextDueAt,
     billingAlertMessage: tenant.billingAlertMessage,
     billingAlertCreatedAt: tenant.billingAlertCreatedAt,
+    onboardingStatus: tenant.onboardingStatus,
+    onboardingStep: tenant.onboardingStep,
+    onboardingError: tenant.onboardingError,
+    onboardingCompletedAt: tenant.onboardingCompletedAt,
+    discountPercentBps: tenant.discountPercentBps,
+    discountAmountCents: tenant.discountAmountCents,
+    couponCode: tenant.couponCode,
     databaseStatus: tenant.databaseStatus,
     databaseResourceId: tenant.databaseResourceId,
     legacyImportKey: tenant.legacyImportKey,
@@ -364,6 +503,11 @@ function publicTenant(tenant: {
       periodStartsAt: payment.periodStartsAt,
       periodEndsAt: payment.periodEndsAt,
       reference: payment.reference,
+      status: payment.status,
+      provider: payment.provider,
+      providerPaymentId: payment.providerPaymentId,
+      paymentKind: payment.paymentKind,
+      prorationCents: payment.prorationCents,
       note: payment.note,
     })),
   }
@@ -384,6 +528,30 @@ function operationalTenant(tenant: {
     email: tenant.email,
     phone: tenant.phone,
     createdAt: tenant.createdAt,
+  }
+}
+
+function publicSubscriptionPlan(plan: {
+  id: string
+  name: string
+  slug: string
+  description: string
+  monthlyAmountCents: number
+  maxUsers: number
+  features: unknown
+  active: boolean
+  sortOrder: number
+}) {
+  return {
+    id: plan.id,
+    name: plan.name,
+    slug: plan.slug,
+    description: plan.description,
+    monthlyAmountCents: plan.monthlyAmountCents,
+    maxUsers: plan.maxUsers,
+    features: Array.isArray(plan.features) ? plan.features : [],
+    active: plan.active,
+    sortOrder: plan.sortOrder,
   }
 }
 
@@ -546,7 +714,7 @@ async function applyChange(client: TenantClient, tenantId: string, change: z.inf
       await tx.product.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt), updatedAt: new Date(value.updatedAt) }, update: { section: value.section, category: value.category, name: value.name, description: value.description, priceCents: value.priceCents, favorite: value.favorite, active: value.active, updatedAt: new Date(value.updatedAt) } })
     } else if (change.entityType === 'Order') {
       const value = orderSchema.parse(payload)
-      await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null } })
+      await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
     } else if (change.entityType === 'Payment') {
       const value = paymentSchema.parse(payload)
       await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })
@@ -621,7 +789,80 @@ const allowedOrigins = process.env.WEB_ORIGIN?.split(',').map((origin) => origin
 await app.register(cors, {
   origin: allowedOrigins?.length ? allowedOrigins : ['http://localhost:5173'],
   methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  credentials: true,
 })
+app.addHook('onSend', async (_request, reply, payload) => {
+  reply.header('x-content-type-options', 'nosniff')
+  reply.header('x-frame-options', 'DENY')
+  reply.header('referrer-policy', 'strict-origin-when-cross-origin')
+  reply.header('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=()')
+  reply.header('content-security-policy', "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https://*; font-src 'self' data: https://fonts.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self'")
+  if (process.env.NODE_ENV === 'production') reply.header('strict-transport-security', 'max-age=31536000; includeSubDomains')
+  return payload
+})
+app.addHook('preHandler', async (request, reply) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return
+  const cookieToken = readCookie(request.headers.cookie, TENANT_COOKIE) ?? readCookie(request.headers.cookie, CRM_COOKIE)
+  if (!cookieToken) return
+  const exempt = [
+    '/api/crm/login',
+    '/api/crm/profiles/setup-password',
+    '/api/auth/login',
+    '/api/auth/setup-password',
+  ].some((path) => request.url.startsWith(path))
+  if (exempt) return
+  const claims = verifyToken(cookieToken)
+  if (!claims || !isValidCookieCsrf(request as unknown as { headers: { cookie?: string; [key: string]: unknown } }, claims)) {
+    reply.code(403).send({ error: 'CSRF validation failed.' })
+  }
+})
+const authLimiter = new InMemoryRateLimiter()
+
+async function persistentRateLimit(
+  request: { ip: string },
+  reply: { header: (name: string, value: string) => void; code: (statusCode: number) => { send: (payload: unknown) => unknown } },
+  key: string,
+  limit: number,
+  windowMs: number,
+) {
+  const now = new Date()
+  const row = await prisma.securityRateLimit.findUnique({ where: { key } })
+  if (!row || row.resetAt <= now) {
+    await prisma.securityRateLimit.upsert({
+      where: { key },
+      create: { key, count: 1, resetAt: new Date(now.getTime() + windowMs) },
+      update: { count: 1, resetAt: new Date(now.getTime() + windowMs) },
+    })
+    return rateLimit(request, reply, key, limit, windowMs)
+  }
+  if (row.count >= limit) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((row.resetAt.getTime() - now.getTime()) / 1000))
+    reply.header('retry-after', String(retryAfterSeconds))
+    reply.header('ratelimit-limit', String(limit))
+    reply.header('ratelimit-remaining', '0')
+    reply.code(429).send({ error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.' })
+    return false
+  }
+  await prisma.securityRateLimit.update({ where: { key }, data: { count: { increment: 1 } } })
+  return rateLimit(request, reply, key, limit, windowMs)
+}
+
+function rateLimit(
+  _request: { ip: string },
+  reply: { header: (name: string, value: string) => void; code: (statusCode: number) => { send: (payload: unknown) => unknown } },
+  key: string,
+  limit: number,
+  windowMs: number,
+) {
+  const result = authLimiter.check(key, limit, windowMs)
+  reply.header('ratelimit-limit', String(limit))
+  reply.header('ratelimit-remaining', String(result.remaining))
+  if (!result.allowed) {
+    reply.header('retry-after', String(result.retryAfterSeconds))
+    reply.code(429).send({ error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.' })
+  }
+  return result.allowed
+}
 const tenantClientReaper = setInterval(evictTenantClients, 60_000)
 tenantClientReaper.unref()
 app.setErrorHandler((error, _request, reply) => {
@@ -632,6 +873,7 @@ app.setErrorHandler((error, _request, reply) => {
 requireSecretConfiguration()
 
 app.get('/health', async (_request, reply) => {
+  reply.header('cache-control', 'no-store')
   try {
     await prisma.$queryRaw`SELECT 1`
     return { ok: true, service: 'brubar-api', database: 'connected' }
@@ -650,8 +892,11 @@ async function findPublicTenant(slug: string) {
 
 app.get('/api/public/:slug/menu', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
+  reply.header('cache-control', 'public, max-age=60, stale-while-revalidate=300')
   const tenant = await findPublicTenant(params.slug)
   if (!tenant) return reply.code(404).send({ error: 'Cardápio não disponível.' })
+  const entitlements = await resolveTenantEntitlements(tenant)
+  if (entitlements.features.qr_menu !== 'AVAILABLE') return entitlementDenied(reply, 'qr_menu')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
     const [establishment, products] = await Promise.all([
@@ -670,14 +915,27 @@ app.get('/api/public/:slug/menu', async (request, reply) => {
 
 app.post('/api/public/:slug/orders', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
+  if (!await persistentRateLimit(request, reply, `public-order:${request.ip}:${params.slug}`, 30, 10 * 60 * 1000)) return
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Este estabelecimento não está recebendo pedidos.' })
+  const entitlements = await resolveTenantEntitlements(tenant)
+  if (entitlements.features.digital_orders !== 'AVAILABLE') return entitlementDenied(reply, 'digital_orders')
   const input = z.object({
+    requestId: z.uuid(),
     customerName: z.string().trim().min(1).max(120),
     items: z.array(z.object({ productId: z.string().min(1).max(120), quantity: z.number().int().min(1).max(30) })).min(1).max(40),
   }).parse(request.body)
-  const tenant = await findPublicTenant(params.slug)
-  if (!tenant) return reply.code(404).send({ error: 'Este estabelecimento não está recebendo pedidos.' })
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
+    const existing = await entry.client.order.findUnique({ where: { publicRequestId: input.requestId } })
+    if (existing) {
+      return reply.code(200).send({
+        orderId: existing.id,
+        totalCents: existing.totalCents ?? 0,
+        status: existing.productionStatus,
+        duplicated: true,
+      })
+    }
     const products = await entry.client.product.findMany({
       where: { id: { in: input.items.map((item) => item.productId) }, establishmentId: 'establishment', active: true },
     })
@@ -697,6 +955,7 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
     const openedAt = new Date()
     const order = {
       id: randomUUID(),
+      publicRequestId: input.requestId,
       tableId: `qr:${tenant.publicSlug}`,
       attendantName: input.customerName,
       items,
@@ -708,11 +967,15 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
       totalCents,
     }
     await entry.client.$transaction(async (tx) => {
-      await tx.order.create({
-        data: { ...order, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt },
+      await tx.order.upsert({
+        where: { publicRequestId: input.requestId },
+        create: { ...order, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt },
+        update: {},
       })
-      await tx.syncChange.create({
-        data: { establishmentId: tenant.id, eventId: randomUUID(), entityType: 'Order', entityId: order.id, operation: 'CREATE', payload: toPrismaJsonValue(order) },
+      await tx.syncChange.upsert({
+        where: { eventId: input.requestId },
+        create: { establishmentId: tenant.id, eventId: input.requestId, entityType: 'Order', entityId: order.id, operation: 'CREATE', payload: toPrismaJsonValue(order) },
+        update: {},
       })
     })
     return reply.code(201).send({ orderId: order.id, totalCents, status: order.productionStatus })
@@ -723,8 +986,11 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
 
 app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
+  reply.header('cache-control', 'no-store')
   const tenant = await findPublicTenant(params.slug)
   if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+  const entitlements = await resolveTenantEntitlements(tenant)
+  if (entitlements.features.digital_orders !== 'AVAILABLE') return entitlementDenied(reply, 'digital_orders')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
     const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: `qr:${tenant.publicSlug}` } })
@@ -737,6 +1003,7 @@ app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
 
 app.post('/api/crm/login', async (request, reply) => {
   const input = z.object({ email: z.email(), password: z.string().min(1) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `crm-login:${request.ip}:${input.email.toLowerCase()}`, 5, 15 * 60 * 1000)) return
   const email = input.email.trim().toLowerCase()
   if (email === crmMasterEmail) {
     const expectedPassword = process.env.CRM_ADMIN_PASSWORD
@@ -746,22 +1013,109 @@ app.post('/api/crm/login', async (request, reply) => {
     const emailDigest = createHmac('sha256', tokenSecret).update(supplied).digest()
     const expectedDigest = createHmac('sha256', tokenSecret).update(expected).digest()
     if (!timingSafeEqual(emailDigest, expectedDigest)) return reply.code(401).send({ error: 'Invalid CRM credentials.' })
-    return { token: createToken(CRM_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' }) }
+    const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
+    const mfaToken = createToken(MFA_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' })
+    if (!enrollment?.enabled) {
+      const secret = base32Encode(randomBytes(20))
+      return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: secret }
+    }
+    return { mfaRequired: true, mfaToken }
   }
   const profile = await prisma.crmProfile.findUnique({ where: { email } })
   if (!profile || !profile.active || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT') || !await verifyPassword(input.password, profile.passwordHash)) {
     return reply.code(401).send({ error: 'Invalid CRM credentials.' })
   }
-  return {
-    token: createToken(CRM_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id }),
+  const token = createToken(CRM_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id })
+  const claims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(CRM_COOKIE, token, CRM_SESSION_MS / 1000))
+  return { token, csrfToken: csrfForClaims(claims) }
+})
+
+app.post('/api/crm/mfa/setup-confirm', async (request, reply) => {
+  const input = z.object({
+    mfaSetupToken: z.string().min(20),
+    mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80),
+    code: z.string().regex(/^\d{6}$/),
+  }).parse(request.body)
+  const claims = verifyToken(input.mfaSetupToken)
+  if (!claims || claims.kind !== MFA_TOKEN_KIND || claims.crmRole !== 'MASTER' || claims.crmEmail !== crmMasterEmail) {
+    return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   }
+  if (!verifyTotp(input.mfaSecret, input.code)) {
+    return reply.code(401).send({ error: 'Código MFA inválido.' })
+  }
+  await prisma.masterMfaEnrollment.upsert({
+    where: { id: 'master' },
+    create: { id: 'master', secretEncrypted: encryptDatabaseUrl(input.mfaSecret), enabled: true },
+    update: { secretEncrypted: encryptDatabaseUrl(input.mfaSecret), enabled: true },
+  })
+  await prisma.masterMfaRecoveryCode.deleteMany({})
+  const recoveryCodes = Array.from({ length: 10 }, () => randomBytes(5).toString('hex').toUpperCase())
+  await prisma.masterMfaRecoveryCode.createMany({
+    data: recoveryCodes.map((code) => ({
+      codeHash: createHmac('sha256', tokenSecret).update(code).digest('hex'),
+    })),
+  })
+  await recordCrmAudit(null, 'crm.mfa-enabled', undefined, prisma, crmMasterEmail)
+  const token = createToken(CRM_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' })
+  const sessionClaims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(CRM_COOKIE, token, CRM_SESSION_MS / 1000))
+  return { token, csrfToken: csrfForClaims(sessionClaims), recoveryCodes }
+})
+
+app.post('/api/crm/mfa/verify', async (request, reply) => {
+  const input = z.object({
+    mfaToken: z.string().min(20),
+    code: z.string().trim().regex(/^(?:\d{6}|[A-F0-9]{10})$/),
+  }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `crm-mfa:${request.ip}`, 10, 15 * 60 * 1000)) return
+  const claims = verifyToken(input.mfaToken)
+  if (!claims || claims.kind !== MFA_TOKEN_KIND || claims.crmRole !== 'MASTER' || claims.crmEmail !== crmMasterEmail) {
+    return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  }
+  const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
+  if (!enrollment?.enabled) return reply.code(409).send({ error: 'Configure o MFA antes de entrar.' })
+  let verified = false
+  if (/^\d{6}$/.test(input.code)) {
+    try {
+      const secret = decryptDatabaseUrl(enrollment.secretEncrypted)
+      verified = verifyTotp(secret, input.code)
+    } catch {
+      return reply.code(503).send({ error: 'Não foi possível validar o MFA configurado.' })
+    }
+  } else {
+    const codeHash = createHmac('sha256', tokenSecret).update(input.code).digest('hex')
+    const recovery = await prisma.masterMfaRecoveryCode.findFirst({
+      where: { codeHash, usedAt: null },
+    })
+    if (recovery) {
+      const consumed = await prisma.masterMfaRecoveryCode.updateMany({
+        where: { id: recovery.id, usedAt: null },
+        data: { usedAt: new Date() },
+      })
+      verified = consumed.count === 1
+    }
+  }
+  if (!verified) return reply.code(401).send({ error: 'Código MFA ou código de recuperação inválido.' })
+  const token = createToken(CRM_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' })
+  const sessionClaims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(CRM_COOKIE, token, CRM_SESSION_MS / 1000))
+  return { token, csrfToken: csrfForClaims(sessionClaims) }
 })
 
 app.get('/api/crm/session', async (request, reply) => {
   const claims = await authenticateCrm(request)
   if (!claims) return reply.code(401).send({ error: 'CRM authentication required.' })
   const profile = claims.crmProfileId ? await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId }, select: { name: true } }) : null
-  return { email: claims.crmEmail, role: claims.crmRole, name: profile?.name ?? 'Perfil mestre' }
+  return { email: claims.crmEmail, role: claims.crmRole, name: profile?.name ?? 'Perfil mestre', csrfToken: csrfForClaims(claims) }
+})
+
+app.post('/api/crm/logout', async (request, reply) => {
+  const claims = await authenticateCrm(request)
+  if (!claims) return reply.code(401).send({ error: 'CRM authentication required.' })
+  await revokeSession(claims)
+  reply.header('set-cookie', `${CRM_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`)
+  return { ok: true }
 })
 
 app.get('/api/crm/profiles', async (request, reply) => {
@@ -862,6 +1216,7 @@ app.post('/api/crm/profiles/setup-password', async (request, reply) => {
     token: z.string().min(20).max(200),
     password: z.string().max(128),
   }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `crm-password:${request.ip}:${input.token.slice(0, 12)}`, 10, 60 * 60 * 1000)) return
   const passwordFailures = getPasswordPolicyFailures(input.password)
   if (passwordFailures.length) return reply.code(400).send({ error: `A senha precisa atender a estes requisitos: ${passwordFailures.join(', ')}.` })
   const setupTokenHash = createHmac('sha256', tokenSecret).update(input.token).digest('hex')
@@ -886,6 +1241,10 @@ async function authenticatedTicketTenant(request: Parameters<typeof bearerClaims
   const claims = bearerClaims(request)
   if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
     reply.code(401).send({ error: 'É necessário entrar na conta do estabelecimento.' })
+    return undefined
+  }
+  if (await isSessionRevoked(claims)) {
+    reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
     return undefined
   }
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
@@ -1122,9 +1481,62 @@ app.post('/api/crm/tickets/:id/support-session', async (request, reply) => {
   return { supportToken }
 })
 
+app.get('/api/crm/plans', async (request, reply) => {
+  if (!await requireCrmRole(request, reply, ['MASTER'])) return
+  const plans = await prisma.subscriptionPlan.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })
+  return { plans: plans.map(publicSubscriptionPlan) }
+})
+
+app.post('/api/crm/plans', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const input = planInputSchema.parse(request.body)
+  try {
+    const plan = await prisma.$transaction(async (client) => {
+      const created = await client.subscriptionPlan.create({ data: { ...input, features: toPrismaJsonValue(input.features) } })
+      await recordCrmAudit(null, 'subscription-plan.created', { planId: created.id, name: created.name }, client, claims.crmEmail ?? crmMasterEmail)
+      return created
+    })
+    return reply.code(201).send({ plan: publicSubscriptionPlan(plan) })
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') {
+      return reply.code(409).send({ error: 'Já existe um plano com este nome ou identificador.' })
+    }
+    throw error
+  }
+})
+
+app.patch('/api/crm/plans/:id', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const input = planInputSchema.partial().parse(request.body)
+  try {
+    const plan = await prisma.$transaction(async (client) => {
+      const updated = await client.subscriptionPlan.update({
+        where: { id: params.id },
+        data: {
+          ...input,
+          ...(input.features ? { features: toPrismaJsonValue(input.features) } : {}),
+        },
+      })
+      await recordCrmAudit(null, 'subscription-plan.updated', { planId: updated.id, name: updated.name }, client, claims.crmEmail ?? crmMasterEmail)
+      return updated
+    })
+    return { plan: publicSubscriptionPlan(plan) }
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2025') {
+      return reply.code(404).send({ error: 'Plano não encontrado.' })
+    }
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') {
+      return reply.code(409).send({ error: 'Já existe um plano com este nome ou identificador.' })
+    }
+    throw error
+  }
+})
+
 app.get('/api/crm/dashboard', async (request, reply) => {
   if (!await requireCrmRole(request, reply, ['MASTER'])) return
-
   const now = new Date()
   const firstMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1))
   const monthKey = (date: Date) => `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`
@@ -1133,12 +1545,13 @@ app.get('/api/crm/dashboard', async (request, reply) => {
     const parts = new Intl.DateTimeFormat('pt-BR', { month: 'short', year: '2-digit', timeZone: 'UTC' }).formatToParts(date)
     const month = parts.find((part) => part.type === 'month')?.value ?? ''
     const year = parts.find((part) => part.type === 'year')?.value ?? ''
-    return { key: monthKey(date), label: `${month.replace('.', '')}/${year}`, subscriptionRevenueCents: 0, cancellations: 0, tickets: 0 }
+    return { key: monthKey(date), label: `${month.replace('.', '')}/${year}`, subscriptionRevenueCents: 0, cancellations: 0, tickets: 0, newClients: 0 }
   })
   const buckets = new Map(months.map((month) => [month.key, month]))
-  const [tenants, payments, tickets, ticketStatuses, cancellationEvents] = await Promise.all([
-    prisma.tenant.findMany({ select: { subscriptionStatus: true, monthlyAmountCents: true, trialEndsAt: true, nextDueAt: true } }),
-    prisma.tenantPayment.findMany({ where: { paidAt: { gte: firstMonth } }, select: { paidAt: true, amountCents: true } }),
+  const [tenants, payments, allPayments, tickets, ticketStatuses, cancellationEvents] = await Promise.all([
+    prisma.tenant.findMany({ select: { id: true, planName: true, subscriptionStatus: true, monthlyAmountCents: true, trialEndsAt: true, nextDueAt: true, createdAt: true, archivedAt: true } }),
+    prisma.tenantPayment.findMany({ where: { paidAt: { gte: firstMonth } }, select: { paidAt: true, amountCents: true, tenant: { select: { planName: true } } } }),
+    prisma.tenantPayment.findMany({ select: { amountCents: true } }),
     prisma.supportTicket.findMany({ where: { createdAt: { gte: firstMonth } }, select: { createdAt: true } }),
     prisma.supportTicket.groupBy({ by: ['status'], _count: { _all: true } }),
     prisma.crmAuditLog.findMany({
@@ -1150,6 +1563,10 @@ app.get('/api/crm/dashboard', async (request, reply) => {
   for (const payment of payments) {
     const month = buckets.get(monthKey(payment.paidAt))
     if (month) month.subscriptionRevenueCents += payment.amountCents
+  }
+  for (const tenant of tenants) {
+    const month = buckets.get(monthKey(tenant.createdAt))
+    if (month) month.newClients += 1
   }
   for (const ticket of tickets) {
     const month = buckets.get(monthKey(ticket.createdAt))
@@ -1170,15 +1587,41 @@ app.get('/api/crm/dashboard', async (request, reply) => {
   }
 
   const activeTenants = tenants.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE' && hasActiveSubscription(tenant))
+  const delinquentTenants = tenants.filter((tenant) => !tenant.archivedAt && (
+    tenant.subscriptionStatus === 'PAST_DUE'
+    || (tenant.subscriptionStatus === 'ACTIVE' && Boolean(tenant.nextDueAt && tenant.nextDueAt <= now))
+  ))
+  const trialTenants = tenants.filter((tenant) => tenant.subscriptionStatus === 'TRIAL' && Boolean(tenant.trialEndsAt && tenant.trialEndsAt > now))
+  const monthlyRecurringRevenueCents = activeTenants.reduce((total, tenant) => total + tenant.monthlyAmountCents, 0)
+  const churnCount = months.reduce((total, month) => total + month.cancellations, 0)
+  const churnBase = Math.max(1, activeTenants.length + tenants.filter((tenant) => tenant.archivedAt && tenant.createdAt >= firstMonth).length)
+  const averageTicketCents = allPayments.length
+    ? Math.round(allPayments.reduce((total, payment) => total + payment.amountCents, 0) / allPayments.length)
+    : 0
+  const cumulativeRevenueCents = allPayments.reduce((total, payment) => total + payment.amountCents, 0)
+  const revenueByPlan = payments.reduce<Record<string, number>>((totals, payment) => {
+    const planName = payment.tenant?.planName ?? 'Sem plano'
+    totals[planName] = (totals[planName] ?? 0) + payment.amountCents
+    return totals
+  }, {})
+  const planRevenue = Object.entries(revenueByPlan).map(([planName, revenueCents]) => ({ planName, revenueCents }))
   const ticketCountByStatus = Object.fromEntries(ticketStatuses.map((status) => [status.status, status._count._all]))
   return {
     months,
     metrics: {
       activeTenants: activeTenants.length,
-      monthlyRecurringRevenueCents: activeTenants.reduce((total, tenant) => total + tenant.monthlyAmountCents, 0),
+      delinquentTenants: delinquentTenants.length,
+      trialTenants: trialTenants.length,
+      monthlyRecurringRevenueCents,
+      annualRecurringRevenueCents: monthlyRecurringRevenueCents * 12,
+      averageTicketCents,
       subscriptionRevenueCents: months.reduce((total, month) => total + month.subscriptionRevenueCents, 0),
-      cancellations: months.reduce((total, month) => total + month.cancellations, 0),
+      cumulativeRevenueCents,
+      cancellations: churnCount,
+      churnRatePercent: Number(((churnCount / churnBase) * 100).toFixed(2)),
+      newClients: months.reduce((total, month) => total + month.newClients, 0),
       openTickets: (ticketCountByStatus.OPEN ?? 0) + (ticketCountByStatus.IN_PROGRESS ?? 0) + (ticketCountByStatus.WAITING_CUSTOMER ?? 0),
+      planRevenue,
     },
   }
 })
@@ -1218,7 +1661,7 @@ app.post('/api/crm/tenants', async (request, reply) => {
     contactName: z.string().trim().min(2).max(120),
     email: z.string().trim().pipe(z.email().max(254)),
     phone: z.string().trim().min(6).max(40),
-    planName: z.enum(['Básico', ...SUBSCRIPTION_PLANS.map((plan) => plan.name)]).optional(),
+    planName: z.string().trim().min(1).max(80).optional(),
     monthlyAmountCents: z.number().int().min(0).max(100_000_000).optional(),
     trialDays: z.number().int().min(0).max(90).optional(),
     notes: z.string().max(2000).optional(),
@@ -1226,8 +1669,16 @@ app.post('/api/crm/tenants', async (request, reply) => {
   if (claims.crmRole === 'MASTER' && (!input.planName || input.monthlyAmountCents === undefined || input.trialDays === undefined)) {
     return reply.code(400).send({ error: 'The master profile must provide the plan, monthly amount, and trial duration.' })
   }
-  const planName = claims.crmRole === 'MASTER' ? input.planName ?? 'Básico' : 'Básico'
-  const monthlyAmountCents = claims.crmRole === 'MASTER' ? input.monthlyAmountCents ?? 0 : 0
+  const configuredPlan = claims.crmRole === 'MASTER' && input.planName
+    ? await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
+    : null
+  if (claims.crmRole === 'MASTER' && input.planName && !configuredPlan) {
+    return reply.code(400).send({ error: 'Select an active subscription plan.' })
+  }
+  const planName = claims.crmRole === 'MASTER' ? configuredPlan?.name ?? input.planName ?? 'Essencial' : 'Essencial'
+  const monthlyAmountCents = claims.crmRole === 'MASTER'
+    ? input.monthlyAmountCents ?? configuredPlan?.monthlyAmountCents ?? 4990
+    : 4990
   const trialDays = claims.crmRole === 'MASTER' ? input.trialDays ?? 14 : 14
   const notes = claims.crmRole === 'MASTER' ? input.notes : undefined
   const existing = await prisma.tenant.findUnique({ where: { email: input.email.toLowerCase() } })
@@ -1251,11 +1702,15 @@ app.post('/api/crm/tenants', async (request, reply) => {
         passwordSetupTokenHash: setupTokenHash,
         passwordSetupExpiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
         planName,
+        planId: configuredPlan?.id,
         monthlyAmountCents,
         subscriptionStatus: trialDays > 0 ? 'TRIAL' : 'ACTIVE',
         trialEndsAt,
         nextDueAt,
         databaseStatus: 'PENDING_DATABASE',
+        onboardingStatus: 'IN_PROGRESS',
+        onboardingStep: 2,
+        onboardingError: null,
         notes,
       },
     })
@@ -1310,6 +1765,9 @@ app.post('/api/crm/tenants/:id/reset-password', async (request, reply) => {
         passwordSetupTokenHash: setupTokenHash,
         passwordSetupExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
         authVersion: { increment: 1 },
+        onboardingStatus: 'INVITE_PENDING',
+        onboardingStep: 4,
+        onboardingError: null,
       },
     })
     if (result.count) await recordCrmAudit(params.id, 'password.setup-link-issued', undefined, client, claims.crmEmail)
@@ -1327,6 +1785,7 @@ app.get('/api/auth/session', async (request, reply) => {
   if ((claims?.kind !== TENANT_TOKEN_KIND && claims?.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId || claims.authVersion === undefined) {
     return reply.code(401).send({ error: 'Authentication required.' })
   }
+  if (await isSessionRevoked(claims)) return reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
   if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion || tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) {
     return reply.code(403).send({ error: 'Client access is not active.' })
@@ -1335,12 +1794,27 @@ app.get('/api/auth/session', async (request, reply) => {
     return reply.code(403).send({ error: 'This support session has ended or been revoked.' })
   }
   if (claims.kind === TENANT_TOKEN_KIND && !hasActiveSubscription(tenant)) return reply.code(402).send({ error: 'Subscription is expired or suspended.' })
+  if (claims.kind === SUPPORT_TOKEN_KIND) {
+    const rawToken = request.headers.authorization?.startsWith('Bearer ') ? request.headers.authorization.slice(7) : ''
+    if (rawToken) reply.header('set-cookie', sessionCookie(TENANT_COOKIE, rawToken, SUPPORT_SESSION_MS / 1000))
+  }
   return {
     tenantId: tenant.id,
     publicSlug: tenant.publicSlug,
     support: claims.kind === SUPPORT_TOKEN_KIND,
+    csrfToken: csrfForClaims(claims),
     user: { id: `user-${tenant.id}`, establishmentId: 'establishment', name: tenant.contactName, email: tenant.email, role: 'ADMIN' as const, createdAt: tenant.createdAt.toISOString() },
   }
+})
+
+app.post('/api/auth/logout', async (request, reply) => {
+  const claims = bearerClaims(request)
+  if (!claims || (claims.kind !== TENANT_TOKEN_KIND && claims.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId) {
+    return reply.code(401).send({ error: 'Authentication required.' })
+  }
+  await revokeSession(claims)
+  reply.header('set-cookie', `${TENANT_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`)
+  return { ok: true }
 })
 
 app.post('/api/crm/tenants/:id/archive', async (request, reply) => {
@@ -1383,14 +1857,15 @@ app.patch('/api/crm/tenants/:id/subscription', async (request, reply) => {
   }).parse(request.body)
   const currentTenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!currentTenant) return reply.code(404).send({ error: 'Client not found.' })
-  if (input.planName !== 'Básico' && !getSubscriptionPlan(input.planName) && input.planName !== currentTenant.planName) {
+  const configuredPlan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
+  if (!configuredPlan && input.planName !== currentTenant.planName) {
     return reply.code(400).send({ error: 'Select a plan available in the subscription catalog.' })
   }
   const revokeSessions = input.subscriptionStatus === 'SUSPENDED' || input.subscriptionStatus === 'CANCELED'
   const tenant = await prisma.$transaction(async (client) => {
     const updated = await client.tenant.update({
       where: { id: params.id },
-      data: { ...input, trialEndsAt: input.trialEndsAt ? new Date(input.trialEndsAt) : null, nextDueAt: input.nextDueAt ? new Date(input.nextDueAt) : null, ...(revokeSessions ? { authVersion: { increment: 1 } } : {}) },
+      data: { ...input, ...(configuredPlan ? { planId: configuredPlan.id } : {}), trialEndsAt: input.trialEndsAt ? new Date(input.trialEndsAt) : null, nextDueAt: input.nextDueAt ? new Date(input.nextDueAt) : null, ...(revokeSessions ? { authVersion: { increment: 1 } } : {}) },
       include: { payments: { orderBy: { paidAt: 'desc' }, take: 5 } },
     })
     await recordCrmAudit(updated.id, 'subscription.updated', { planName: updated.planName, subscriptionStatus: updated.subscriptionStatus }, client, claims.crmEmail)
@@ -1409,12 +1884,15 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
   const params = z.object({ id: z.uuid() }).parse(request.params)
   const input = z.object({
     amountCents: z.number().int().positive().max(100_000_000),
-    method: z.enum(['PIX', 'TRANSFER', 'CASH', 'OTHER']),
+    method: z.enum(['PIX', 'CARD', 'TRANSFER', 'CASH', 'OTHER']),
     paidAt: z.iso.datetime(),
     periodStartsAt: z.iso.datetime().optional(),
     periodEndsAt: z.iso.datetime(),
     reference: z.string().max(120).optional(),
     note: z.string().max(1000).optional(),
+    idempotencyKey: z.string().trim().min(8).max(120).optional(),
+    paymentKind: z.enum(['SUBSCRIPTION', 'UPGRADE', 'DOWNGRADE', 'PRORATION']).default('SUBSCRIPTION'),
+    prorationCents: z.number().int().min(0).max(100_000_000).default(0),
   }).superRefine((value, context) => {
     const periodEndsAt = new Date(value.periodEndsAt).getTime()
     const paidAt = new Date(value.paidAt).getTime()
@@ -1425,9 +1903,31 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
   const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before registering a payment.' })
+  if (input.idempotencyKey) {
+    const existing = await prisma.tenantPayment.findUnique({ where: { idempotencyKey: input.idempotencyKey } })
+    if (existing) {
+      if (existing.tenantId !== tenant.id) return reply.code(409).send({ error: 'This idempotency key belongs to another client.' })
+      return { payment: existing, duplicated: true }
+    }
+  }
   const payment = await prisma.$transaction(async (client) => {
     const created = await client.tenantPayment.create({
-      data: { tenantId: tenant.id, amountCents: input.amountCents, method: input.method, paidAt: new Date(input.paidAt), periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null, periodEndsAt: new Date(input.periodEndsAt), reference: input.reference, note: input.note },
+      data: {
+        tenantId: tenant.id,
+        amountCents: input.amountCents,
+        method: input.method,
+        status: 'CONFIRMED',
+        provider: 'MANUAL',
+        idempotencyKey: input.idempotencyKey ?? null,
+        paymentKind: input.paymentKind,
+        prorationCents: input.prorationCents,
+        confirmedAt: new Date(input.paidAt),
+        paidAt: new Date(input.paidAt),
+        periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
+        periodEndsAt: new Date(input.periodEndsAt),
+        reference: input.reference,
+        note: input.note,
+      },
     })
     await client.tenant.update({
       where: { id: tenant.id },
@@ -1437,6 +1937,210 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
     return created
   })
   return reply.code(201).send({ payment })
+})
+
+app.post('/api/webhooks/:provider/payments', async (request, reply) => {
+  const params = z.object({ provider: z.enum(['TEST', 'ASAAS', 'MERCADO_PAGO']) }).parse(request.params)
+  const signature = request.headers['x-webhook-signature']
+  const secret = process.env.PAYMENT_WEBHOOK_SECRET ?? ''
+  if (!secret) return reply.code(503).send({ error: 'Payment webhook authentication is not configured.' })
+  if (typeof signature !== 'string') return reply.code(401).send({ error: 'Webhook signature required.' })
+  const payload = JSON.stringify(request.body)
+  const expected = createHmac('sha256', secret).update(payload).digest('hex')
+  const actual = Buffer.from(signature.replace(/^sha256=/, ''), 'hex')
+  const expectedBuffer = Buffer.from(expected, 'hex')
+  if (actual.length !== expectedBuffer.length || !timingSafeEqual(actual, expectedBuffer)) {
+    return reply.code(401).send({ error: 'Invalid webhook signature.' })
+  }
+  const input = z.object({
+    eventId: z.string().trim().min(1).max(160),
+    eventType: z.enum(['payment.pending', 'payment.confirmed', 'payment.failed', 'payment.refunded']),
+    tenantId: z.uuid(),
+    providerPaymentId: z.string().trim().min(1).max(160),
+    idempotencyKey: z.string().trim().min(8).max(120),
+    amountCents: z.number().int().positive().max(100_000_000),
+    periodEndsAt: z.iso.datetime(),
+    periodStartsAt: z.iso.datetime().optional(),
+    paymentKind: z.enum(['SUBSCRIPTION', 'UPGRADE', 'DOWNGRADE', 'PRORATION']).default('SUBSCRIPTION'),
+  }).parse(request.body)
+  const tenant = await prisma.tenant.findUnique({ where: { id: input.tenantId } })
+  if (!tenant) return reply.code(404).send({ error: 'Tenant not found.' })
+  const status = input.eventType === 'payment.confirmed'
+    ? 'CONFIRMED'
+    : input.eventType === 'payment.pending'
+      ? 'PENDING'
+      : input.eventType === 'payment.refunded'
+        ? 'REFUNDED'
+        : 'FAILED'
+  const outcome = await prisma.$transaction(async (client) => {
+    const event = await client.paymentWebhookEvent.create({
+      data: {
+        provider: params.provider,
+        eventId: input.eventId,
+        tenantId: tenant.id,
+        eventType: input.eventType,
+      },
+    }).catch((error: unknown) => {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') return null
+      throw error
+    })
+    if (!event) return 'duplicate' as const
+    if (status === 'CONFIRMED') {
+      const existing = await client.tenantPayment.findFirst({
+        where: {
+          OR: [
+            { idempotencyKey: input.idempotencyKey },
+            { provider: params.provider, providerPaymentId: input.providerPaymentId },
+          ],
+        },
+      })
+      if (existing) {
+        await client.paymentWebhookEvent.update({
+          where: { id: event.id },
+          data: { processedAt: new Date() },
+        })
+        return 'duplicate' as const
+      }
+      await client.tenantPayment.create({
+        data: {
+          tenantId: tenant.id,
+          amountCents: input.amountCents,
+          method: params.provider === 'ASAAS' ? 'PIX' : params.provider === 'MERCADO_PAGO' ? 'PIX' : 'OTHER',
+          status,
+          provider: params.provider,
+          providerPaymentId: input.providerPaymentId,
+          idempotencyKey: input.idempotencyKey,
+          gatewayEventId: input.eventId,
+          paymentKind: input.paymentKind,
+          confirmedAt: new Date(),
+          paidAt: new Date(),
+          periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
+          periodEndsAt: new Date(input.periodEndsAt),
+        },
+      })
+      await client.tenant.update({
+        where: { id: tenant.id },
+        data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
+      })
+    } else {
+      await client.tenantPayment.upsert({
+        where: { idempotencyKey: input.idempotencyKey },
+        create: {
+          tenantId: tenant.id,
+          amountCents: input.amountCents,
+          method: 'OTHER',
+          status,
+          provider: params.provider,
+          providerPaymentId: input.providerPaymentId,
+          idempotencyKey: input.idempotencyKey,
+          gatewayEventId: input.eventId,
+          paymentKind: input.paymentKind,
+          paidAt: new Date(),
+          periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
+          periodEndsAt: new Date(input.periodEndsAt),
+        },
+        update: { status, gatewayEventId: input.eventId, providerPaymentId: input.providerPaymentId },
+      })
+      if (status === 'FAILED') {
+        await client.tenant.update({ where: { id: tenant.id }, data: { subscriptionStatus: 'PAST_DUE' } })
+      }
+    }
+    await client.paymentWebhookEvent.update({
+      where: { id: event.id },
+      data: { processedAt: new Date() },
+    })
+    await recordCrmAudit(tenant.id, 'payment.webhook-confirmed', {
+      provider: params.provider,
+      eventId: input.eventId,
+      status,
+      providerPaymentId: input.providerPaymentId,
+    }, client, `webhook:${params.provider.toLowerCase()}`)
+    return 'processed' as const
+  })
+  if (outcome === 'duplicate') return { received: true, duplicated: true }
+  return { received: true, processed: true }
+})
+
+app.patch('/api/crm/tenants/:id/discount', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const input = z.object({
+    discountPercentBps: z.number().int().min(0).max(10000),
+    discountAmountCents: z.number().int().min(0).max(100_000_000),
+    couponCode: z.string().trim().max(40).nullable(),
+  }).parse(request.body)
+  const tenant = await prisma.tenant.update({
+    where: { id: params.id },
+    data: input,
+  }).catch((error: unknown) => {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2025') return null
+    throw error
+  })
+  if (!tenant) return reply.code(404).send({ error: 'Cliente não encontrado.' })
+  await recordCrmAudit(tenant.id, 'tenant.discount.updated', {
+    discountPercentBps: input.discountPercentBps,
+    discountAmountCents: input.discountAmountCents,
+    couponCode: input.couponCode,
+  }, prisma, claims.crmEmail ?? crmMasterEmail)
+  return { tenant: publicTenant(tenant) }
+})
+
+app.get('/api/crm/coupons', async (request, reply) => {
+  if (!await requireCrmRole(request, reply, ['MASTER'])) return
+  const coupons = await prisma.commercialCoupon.findMany({ orderBy: { createdAt: 'desc' } })
+  return { coupons }
+})
+
+app.post('/api/crm/coupons', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const input = z.object({
+    code: z.string().trim().regex(/^[A-Z0-9_-]+$/i).min(3).max(40).transform((value) => value.toUpperCase()),
+    name: z.string().trim().min(2).max(120),
+    kind: z.enum(['PERCENT', 'FIXED']),
+    percentBps: z.number().int().min(0).max(10000).default(0),
+    amountCents: z.number().int().min(0).max(100_000_000).default(0),
+    maxRedemptions: z.number().int().min(0).max(1000000).default(0),
+    expiresAt: z.iso.datetime().nullable().default(null),
+    active: z.boolean().default(true),
+    tenantId: z.uuid().nullable().default(null),
+  }).parse(request.body)
+  if ((input.kind === 'PERCENT' && input.percentBps === 0) || (input.kind === 'FIXED' && input.amountCents === 0)) {
+    return reply.code(400).send({ error: 'Informe o valor do cupom conforme o tipo escolhido.' })
+  }
+  try {
+    const coupon = await prisma.$transaction(async (client) => {
+      const created = await client.commercialCoupon.create({
+        data: { ...input, expiresAt: input.expiresAt ? new Date(input.expiresAt) : null },
+      })
+      await recordCrmAudit(input.tenantId, 'coupon.created', { couponId: created.id, code: created.code }, client, claims.crmEmail ?? crmMasterEmail)
+      return created
+    })
+    return reply.code(201).send({ coupon })
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') {
+      return reply.code(409).send({ error: 'Este código de cupom já existe.' })
+    }
+    throw error
+  }
+})
+
+app.patch('/api/crm/coupons/:id', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const input = z.object({ active: z.boolean().optional(), expiresAt: z.iso.datetime().nullable().optional() }).parse(request.body)
+  const coupon = await prisma.commercialCoupon.update({
+    where: { id: params.id },
+    data: { ...input, expiresAt: input.expiresAt === undefined ? undefined : input.expiresAt ? new Date(input.expiresAt) : null },
+  }).catch((error: unknown) => {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'P2025') return null
+    throw error
+  })
+  if (!coupon) return reply.code(404).send({ error: 'Cupom não encontrado.' })
+  await recordCrmAudit(coupon.tenantId, 'coupon.updated', { couponId: coupon.id, ...input }, prisma, claims.crmEmail ?? crmMasterEmail)
+  return { coupon }
 })
 
 app.get('/api/crm/plan-requests', async (request, reply) => {
@@ -1458,7 +2162,9 @@ app.patch('/api/crm/plan-requests/:id', async (request, reply) => {
     const planRequest = await client.planChangeRequest.findUnique({ where: { id: params.id }, include: { tenant: true } })
     if (!planRequest) return 'missing' as const
     if (planRequest.status !== 'PENDING') return 'resolved' as const
-    const plan = getSubscriptionPlan(planRequest.requestedPlanName)
+    const plan = await client.subscriptionPlan.findFirst({
+      where: { name: planRequest.requestedPlanName, active: true },
+    })
     if (!plan || planRequest.tenant.archivedAt) return 'unavailable' as const
     const now = new Date()
     const updatedRequest = await client.planChangeRequest.updateMany({
@@ -1469,7 +2175,7 @@ app.patch('/api/crm/plan-requests/:id', async (request, reply) => {
     if (input.decision === 'APPROVE') {
       await client.tenant.update({
         where: { id: planRequest.tenantId },
-        data: { planName: plan.name, monthlyAmountCents: plan.monthlyAmountCents },
+        data: { planName: plan.name, planId: plan.id, monthlyAmountCents: plan.monthlyAmountCents },
       })
     }
     const message = input.decision === 'APPROVE'
@@ -1543,6 +2249,113 @@ app.delete('/api/crm/tenants/:id/billing-alert', async (request, reply) => {
   return { ok: true }
 })
 
+app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  if (process.env.NODE_ENV !== 'staging') {
+    return reply.code(409).send({ error: 'Provisionamento compartilhado está disponível somente em staging.' })
+  }
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
+  if (!tenant) return reply.code(404).send({ error: 'Cliente não encontrado.' })
+  if (tenant.archivedAt) return reply.code(409).send({ error: 'Restaurar o cliente antes de provisionar o banco.' })
+  if (tenant.databaseStatus === 'ACTIVE' && tenant.encryptedDatabaseUrl) {
+    return { tenant: publicTenant(tenant), provisioned: false }
+  }
+  if (tenant.databaseStatus === 'LINKING') {
+    return reply.code(409).send({ error: 'Provisionamento já está em andamento.' })
+  }
+  const adminUrl = normalizeTenantDatabaseUrl(process.env.SHARED_POSTGRES_ADMIN_URL ?? '', 'staging')
+  if (!adminUrl) {
+    return reply.code(503).send({ error: 'SHARED_POSTGRES_ADMIN_URL não está configurada para staging.' })
+  }
+  const shared = buildSharedTenantDatabaseUrl(adminUrl, tenant.id)
+  if (!shared) return reply.code(500).send({ error: 'Não foi possível gerar o nome do banco do tenant.' })
+  const claim = await prisma.tenant.updateMany({
+    where: { id: tenant.id, databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] } },
+    data: {
+      databaseStatus: 'LINKING',
+      onboardingStatus: 'PROVISIONING',
+      onboardingStep: 3,
+      onboardingError: null,
+    },
+  })
+  if (claim.count !== 1) return reply.code(409).send({ error: 'O banco já está vinculado ou sendo provisionado.' })
+  const admin = new PrismaClient({ datasourceUrl: adminUrl })
+  try {
+    await admin.$connect()
+    const existsRows = await admin.$queryRawUnsafe<Array<{ exists: boolean }>>(
+      'SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1) AS "exists"',
+      shared.databaseName,
+    )
+    if (!existsRows[0]?.exists) {
+      await admin.$executeRawUnsafe(`CREATE DATABASE "${shared.databaseName}"`)
+    }
+    await admin.$disconnect()
+    await migrateTenantDatabase(shared.databaseUrl)
+    const client = new PrismaClient({ datasourceUrl: shared.databaseUrl })
+    try {
+      await client.$connect()
+      await client.establishment.upsert({
+        where: { id: 'establishment' },
+        create: { id: 'establishment', name: tenant.businessName, phone: tenant.phone, serviceChargeRate: 0.1 },
+        update: {},
+      })
+      await client.adminUser.upsert({
+        where: { id: `user-${tenant.id}` },
+        create: { id: `user-${tenant.id}`, establishmentId: 'establishment', name: tenant.contactName, email: tenant.email, passwordHash: tenant.passwordHash, role: 'ADMIN' },
+        update: { name: tenant.contactName, email: tenant.email, passwordHash: tenant.passwordHash },
+      })
+      await client.syncChange.create({
+        data: {
+          establishmentId: tenant.id,
+          eventId: randomUUID(),
+          entityType: 'Establishment',
+          entityId: 'establishment',
+          operation: 'CREATE',
+          payload: toPrismaJsonValue(await client.establishment.findUniqueOrThrow({ where: { id: 'establishment' } })),
+        },
+      })
+    } finally {
+      await client.$disconnect()
+    }
+    const updated = await prisma.$transaction(async (central) => {
+      const linked = await central.tenant.update({
+        where: { id: tenant.id },
+        data: {
+          databaseStatus: 'ACTIVE',
+          databaseResourceId: null,
+          encryptedDatabaseUrl: encryptDatabaseUrl(shared.databaseUrl),
+          onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
+          onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
+          onboardingError: null,
+        },
+      })
+      await recordCrmAudit(tenant.id, 'database.shared-staging-provisioned', {
+        databaseName: shared.databaseName,
+      }, central, claims.crmEmail)
+      return linked
+    })
+    return { tenant: publicTenant(updated), provisioned: true, databaseName: shared.databaseName }
+  } catch (error) {
+    await prisma.tenant.update({
+      where: { id: tenant.id },
+      data: {
+        databaseStatus: 'FAILED',
+        databaseResourceId: null,
+        onboardingStatus: 'FAILED',
+        onboardingStep: 3,
+        onboardingError: error instanceof Error ? error.message : 'Provisionamento compartilhado falhou.',
+      },
+    })
+    await recordCrmAudit(tenant.id, 'database.shared-staging-failed', undefined, prisma, claims.crmEmail)
+    app.log.error({ tenantId: tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Shared staging provisioning failed')
+    return reply.code(502).send({ error: 'Provisionamento compartilhado falhou. Consulte o histórico e tente novamente.' })
+  } finally {
+    await admin.$disconnect().catch(() => undefined)
+  }
+})
+
 app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   const claims = await requireCrmRole(request, reply, ['MASTER'])
   if (!claims) return
@@ -1573,7 +2386,12 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
       id: tenant.id,
       databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
     },
-    data: { databaseStatus: 'LINKING' },
+    data: {
+      databaseStatus: 'LINKING',
+      onboardingStatus: 'PROVISIONING',
+      onboardingStep: 3,
+      onboardingError: null,
+    },
   })
   if (claim.count !== 1) return reply.code(409).send({ error: 'This client is already being linked or has an active database.' })
   try {
@@ -1603,7 +2421,14 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
     const updated = await prisma.$transaction(async (client) => {
       const linked = await client.tenant.update({
         where: { id: tenant.id },
-        data: { databaseStatus: 'ACTIVE', databaseResourceId: null, encryptedDatabaseUrl: encryptDatabaseUrl(url) },
+        data: {
+          databaseStatus: 'ACTIVE',
+          databaseResourceId: null,
+          encryptedDatabaseUrl: encryptDatabaseUrl(url),
+          onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
+          onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
+          onboardingError: null,
+        },
       })
       await recordCrmAudit(tenant.id, 'database.linked', undefined, client, claims.crmEmail)
       return linked
@@ -1613,7 +2438,16 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
     if (previousClient) void previousClient.client.$disconnect().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database disconnect failed'))
     return { tenant: publicTenant(updated) }
   } catch (error) {
-    await prisma.tenant.update({ where: { id: tenant.id }, data: { databaseStatus: 'FAILED', databaseResourceId: null } })
+    await prisma.tenant.update({
+      where: { id: tenant.id },
+      data: {
+        databaseStatus: 'FAILED',
+        databaseResourceId: null,
+        onboardingStatus: 'FAILED',
+        onboardingStep: 3,
+        onboardingError: error instanceof Error ? error.message : 'Provisionamento falhou.',
+      },
+    })
     await recordCrmAudit(tenant.id, 'database.link-failed', undefined, prisma, claims.crmEmail)
     app.log.error({ tenantId: tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database linking failed')
     return reply.code(502).send({ error: 'Database linking failed. Check the Render resource and server logs, then retry.' })
@@ -1622,13 +2456,31 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
 
 app.post('/api/auth/login', async (request, reply) => {
   const input = z.object({ email: z.string().trim().pipe(z.email()), password: z.string().min(1) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `tenant-login:${request.ip}:${input.email.toLowerCase()}`, 5, 15 * 60 * 1000)) return
   const tenant = await prisma.tenant.findUnique({ where: { email: input.email.toLowerCase() } })
   if (!tenant || tenant.archivedAt || tenant.passwordSetupTokenHash || !await verifyPassword(input.password, tenant.passwordHash)) return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
   if (tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) return reply.code(403).send({ error: 'A conta ainda aguarda a configuração do banco de dados.' })
+  const entitlements = await resolveTenantEntitlements(tenant)
+  if (entitlements.maxUsers > 0) {
+    await ensureTenantDatabaseMigrated(tenant.id, tenant.encryptedDatabaseUrl)
+    const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
+    try {
+      const currentUsers = await entry.client.adminUser.count({ where: { establishmentId: 'establishment' } })
+      if (currentUsers > entitlements.maxUsers) {
+        return reply.code(403).send({ error: 'O limite de usuários deste plano foi excedido.', code: 'USER_LIMIT_REACHED', maxUsers: entitlements.maxUsers })
+      }
+    } finally {
+      releaseTenantClient(tenant.id)
+    }
+  }
   const subscriptionActive = hasActiveSubscription(tenant)
   if (!subscriptionActive && !tenant.billingAlertMessage) return reply.code(402).send({ error: 'Assinatura vencida ou suspensa. Entre em contato com o suporte.' })
+  const token = createToken(TENANT_TOKEN_KIND, tenant.id, tenant.authVersion)
+  const claims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(TENANT_COOKIE, token, TENANT_SESSION_MS / 1000))
   return {
-    token: createToken(TENANT_TOKEN_KIND, tenant.id, tenant.authVersion),
+    token,
+    csrfToken: csrfForClaims(claims),
     tenantId: tenant.id,
     publicSlug: tenant.publicSlug,
     subscriptionActive,
@@ -1641,6 +2493,7 @@ app.post('/api/auth/setup-password', async (request, reply) => {
     token: z.string().min(32).max(128),
     password: z.string().max(128),
   }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `tenant-password:${request.ip}:${input.token.slice(0, 12)}`, 10, 60 * 60 * 1000)) return
   const passwordFailures = getPasswordPolicyFailures(input.password)
   if (passwordFailures.length) return reply.code(400).send({ error: `A senha precisa atender a estes requisitos: ${passwordFailures.join(', ')}.` })
   const setupTokenHash = createHmac('sha256', tokenSecret).update(input.token).digest('hex')
@@ -1650,7 +2503,14 @@ app.post('/api/auth/setup-password', async (request, reply) => {
   }
   const updated = await prisma.tenant.updateMany({
     where: { id: tenant.id, passwordSetupTokenHash: setupTokenHash, passwordSetupExpiresAt: { gt: new Date() } },
-    data: { passwordHash: await hashPassword(input.password), passwordSetupTokenHash: null, passwordSetupExpiresAt: null },
+    data: {
+      passwordHash: await hashPassword(input.password),
+      passwordSetupTokenHash: null,
+      passwordSetupExpiresAt: null,
+      onboardingStatus: 'CONFIGURING',
+      onboardingStep: 6,
+      onboardingError: null,
+    },
   })
   if (updated.count !== 1) return reply.code(400).send({ error: 'O convite já foi utilizado ou expirou. Solicite um novo link ao administrador.' })
   return { ok: true }
@@ -1660,6 +2520,10 @@ async function authenticatedTenant(request: Parameters<typeof bearerClaims>[0], 
   const claims = bearerClaims(request)
   if ((claims?.kind !== TENANT_TOKEN_KIND && claims?.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId || claims.authVersion === undefined) {
     reply.code(401).send({ error: 'Authentication required.' })
+    return undefined
+  }
+  if (await isSessionRevoked(claims)) {
+    reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
     return undefined
   }
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
@@ -1682,14 +2546,19 @@ async function authenticatedTenant(request: Parameters<typeof bearerClaims>[0], 
     reply.code(503).send({ error: 'Não foi possível atualizar o banco deste estabelecimento.' })
     return undefined
   }
+  const entitlements = await resolveTenantEntitlements(tenant)
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
-  return { tenant, client: entry.client, support: claims.kind === SUPPORT_TOKEN_KIND, supportActorEmail: claims.crmEmail }
+  return { tenant, client: entry.client, entitlements, support: claims.kind === SUPPORT_TOKEN_KIND, supportActorEmail: claims.crmEmail }
 }
 
 async function authenticatedTenantAccount(request: Parameters<typeof bearerClaims>[0], reply: { code: (statusCode: number) => { send: (payload: unknown) => unknown } }) {
   const claims = bearerClaims(request)
   if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
     reply.code(401).send({ error: 'Tenant authentication required.' })
+    return undefined
+  }
+  if (await isSessionRevoked(claims)) {
+    reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
     return undefined
   }
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
@@ -1703,33 +2572,81 @@ async function authenticatedTenantAccount(request: Parameters<typeof bearerClaim
 app.get('/api/auth/profile', async (request, reply) => {
   const tenant = await authenticatedTenantAccount(request, reply)
   if (!tenant) return
-  const pendingRequest = await prisma.planChangeRequest.findFirst({
-    where: { tenantId: tenant.id, status: 'PENDING' },
-    select: { id: true, requestedPlanName: true, requestedAt: true },
-  })
+  const [pendingRequest, payments, configuredPlan, availablePlans] = await Promise.all([
+    prisma.planChangeRequest.findFirst({
+      where: { tenantId: tenant.id, status: 'PENDING' },
+      select: { id: true, requestedPlanName: true, requestedAt: true },
+    }),
+    prisma.tenantPayment.findMany({
+      where: { tenantId: tenant.id },
+      orderBy: { paidAt: 'desc' },
+      take: 50,
+      select: { id: true, amountCents: true, method: true, status: true, provider: true, providerPaymentId: true, paymentKind: true, prorationCents: true, paidAt: true, periodStartsAt: true, periodEndsAt: true, reference: true },
+    }),
+    tenant.planId
+      ? prisma.subscriptionPlan.findUnique({ where: { id: tenant.planId } })
+      : prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } }),
+    prisma.subscriptionPlan.findMany({ where: { active: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+  ])
   const expiredTrial = tenant.subscriptionStatus === 'TRIAL' && (!tenant.trialEndsAt || tenant.trialEndsAt <= new Date())
   const expiredActive = tenant.subscriptionStatus === 'ACTIVE' && Boolean(tenant.nextDueAt && tenant.nextDueAt <= new Date())
+  const entitlements = await resolveTenantEntitlements(tenant)
+  let currentUsers = 1
+  if (tenant.encryptedDatabaseUrl) {
+    try {
+      await ensureTenantDatabaseMigrated(tenant.id, tenant.encryptedDatabaseUrl)
+      const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
+      try {
+        currentUsers = await entry.client.adminUser.count({ where: { establishmentId: 'establishment' } })
+      } finally {
+        releaseTenantClient(tenant.id)
+      }
+    } catch {
+      currentUsers = 1
+    }
+  }
   return {
     tenant: {
       businessName: tenant.businessName,
       planName: tenant.planName,
       monthlyAmountCents: tenant.monthlyAmountCents,
+      plan: configuredPlan ? publicSubscriptionPlan(configuredPlan) : null,
       subscriptionStatus: expiredTrial || expiredActive ? 'PAST_DUE' : tenant.subscriptionStatus,
       trialEndsAt: tenant.trialEndsAt,
       nextDueAt: tenant.nextDueAt,
       billingAlertMessage: tenant.billingAlertMessage,
       billingAlertCreatedAt: tenant.billingAlertCreatedAt,
+      cancellationRequestedAt: tenant.cancellationRequestedAt,
+      cancellationReason: tenant.cancellationReason,
+      onboardingStatus: tenant.onboardingStatus,
+      onboardingStep: tenant.onboardingStep,
+      onboardingError: tenant.onboardingError,
+      onboardingCompletedAt: tenant.onboardingCompletedAt,
     },
+    availablePlans: availablePlans.map(publicSubscriptionPlan),
+    entitlements: { ...entitlements, currentUsers },
     pendingPlanChangeRequest: pendingRequest,
+    payments: payments.map((payment) => ({
+      id: payment.id,
+      amountCents: payment.amountCents,
+      method: payment.method,
+      paidAt: payment.paidAt,
+      periodStartsAt: payment.periodStartsAt,
+      periodEndsAt: payment.periodEndsAt,
+      reference: payment.reference,
+    })),
   }
 })
 
 app.post('/api/auth/subscription/upgrade-request', async (request, reply) => {
   const tenant = await authenticatedTenantAccount(request, reply)
   if (!tenant) return
-  const input = z.object({ planName: z.enum(SUBSCRIPTION_PLANS.map((plan) => plan.name) as [string, ...string[]]) }).parse(request.body)
-  const plan = getSubscriptionPlan(input.planName)
-  if (!plan || !isUpgradePlan(tenant.planName, plan.name)) {
+  const input = z.object({ planName: z.string().trim().min(2).max(80) }).parse(request.body)
+  const plan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
+  const currentPlan = tenant.planId
+    ? await prisma.subscriptionPlan.findUnique({ where: { id: tenant.planId } })
+    : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
+  if (!plan || !currentPlan || plan.sortOrder <= currentPlan.sortOrder) {
     return reply.code(400).send({ error: 'Choose a plan higher than your current subscription.' })
   }
   const existingRequest = await prisma.planChangeRequest.findFirst({
@@ -1743,6 +2660,94 @@ app.post('/api/auth/subscription/upgrade-request', async (request, reply) => {
   })
   await recordCrmAudit(tenant.id, 'subscription.upgrade-requested', { requestId: planRequest.id, planName: plan.name }, prisma, tenant.email)
   return reply.code(201).send({ request: planRequest })
+})
+
+app.post('/api/auth/subscription/change-request', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const input = z.object({ planName: z.string().trim().min(2).max(80) }).parse(request.body)
+  const plan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
+  const currentPlan = tenant.planId
+    ? await prisma.subscriptionPlan.findUnique({ where: { id: tenant.planId } })
+    : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
+  if (!plan || !currentPlan) return reply.code(400).send({ error: 'O plano solicitado não está disponível.' })
+  if (plan.sortOrder === currentPlan.sortOrder) return reply.code(400).send({ error: 'Selecione um plano diferente do plano atual.' })
+  const existingRequest = await prisma.planChangeRequest.findFirst({
+    where: { tenantId: tenant.id, status: 'PENDING' },
+    select: { id: true },
+  })
+  if (existingRequest) return reply.code(409).send({ error: 'Já existe uma solicitação de plano aguardando análise.' })
+  const planRequest = await prisma.planChangeRequest.create({
+    data: { tenantId: tenant.id, requestedPlanName: plan.name, requestedMonthlyAmountCents: plan.monthlyAmountCents },
+  })
+  await recordCrmAudit(
+    tenant.id,
+    plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-requested' : 'subscription.downgrade-requested',
+    { requestId: planRequest.id, planName: plan.name },
+    prisma,
+    tenant.email,
+  )
+  return reply.code(201).send({
+    request: { id: planRequest.id, requestedPlanName: planRequest.requestedPlanName, requestedAt: planRequest.requestedAt, status: planRequest.status },
+  })
+})
+
+app.post('/api/auth/subscription/cancellation-request', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const input = z.object({ reason: z.string().trim().min(3).max(1000) }).parse(request.body)
+  if (tenant.cancellationRequestedAt) return reply.code(409).send({ error: 'A solicitação de cancelamento já foi enviada.' })
+  await prisma.$transaction(async (client) => {
+    await client.tenant.update({
+      where: { id: tenant.id },
+      data: { cancellationRequestedAt: new Date(), cancellationReason: input.reason },
+    })
+    await recordCrmAudit(
+      tenant.id,
+      'subscription.cancellation-requested',
+      { reasonLength: input.reason.length },
+      client,
+      tenant.email,
+    )
+  })
+  return reply.code(201).send({ ok: true })
+})
+
+app.post('/api/auth/onboarding/advance', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const input = z.object({ step: z.number().int().min(7).max(11) }).parse(request.body)
+  if (tenant.onboardingStatus === 'FAILED') {
+    return reply.code(409).send({ error: 'Corrija a falha de provisionamento antes de continuar o onboarding.' })
+  }
+  if (input.step < tenant.onboardingStep && tenant.onboardingStatus !== 'COMPLETED') {
+    return { onboardingStatus: tenant.onboardingStatus, onboardingStep: tenant.onboardingStep, onboardingCompletedAt: tenant.onboardingCompletedAt }
+  }
+  if (input.step > tenant.onboardingStep + 1) {
+    return reply.code(409).send({ error: 'Complete as etapas anteriores antes de avançar.' })
+  }
+  const completed = input.step === 11
+  const updated = await prisma.tenant.update({
+    where: { id: tenant.id },
+    data: {
+      onboardingStatus: completed ? 'COMPLETED' : 'CONFIGURING',
+      onboardingStep: input.step,
+      onboardingCompletedAt: completed ? new Date() : null,
+      onboardingError: null,
+    },
+  })
+  await recordCrmAudit(
+    tenant.id,
+    completed ? 'onboarding.completed' : 'onboarding.step-completed',
+    { step: input.step },
+    prisma,
+    tenant.email,
+  )
+  return {
+    onboardingStatus: updated.onboardingStatus,
+    onboardingStep: updated.onboardingStep,
+    onboardingCompletedAt: updated.onboardingCompletedAt,
+  }
 })
 
 app.get('/api/auth/notifications', async (request, reply) => {
@@ -1784,6 +2789,35 @@ app.post('/api/sync/push', async (request, reply) => {
   if (!context) return
   try {
     const input = pushSchema.parse(request.body)
+    if (context.entitlements.features.kitchen !== 'AVAILABLE') {
+      const hasKitchenChange = input.changes.some((change) => {
+        if (change.entityType !== 'Order') return false
+        try {
+          const payload = typeof change.payload === 'string' ? JSON.parse(change.payload) : change.payload
+          return typeof payload === 'object' && payload !== null && 'productionStatus' in payload
+        } catch {
+          return false
+        }
+      })
+      if (hasKitchenChange) return entitlementDenied(reply, 'kitchen')
+    }
+    if (context.entitlements.features.team_permissions !== 'AVAILABLE') {
+      const addsUser = input.changes.some((change) => change.entityType === 'AdminUser' && change.operation !== 'DELETE')
+      if (addsUser) return entitlementDenied(reply, 'team_permissions')
+    }
+    if (context.entitlements.maxUsers > 0) {
+      const createsUser = input.changes.filter((change) => change.entityType === 'AdminUser' && change.operation === 'CREATE')
+      if (createsUser.length) {
+        const currentUsers = await context.client.adminUser.count({ where: { establishmentId: 'establishment' } })
+        if (currentUsers + createsUser.length > context.entitlements.maxUsers) {
+          return reply.code(403).send({
+            error: 'O limite de usuários deste plano foi atingido.',
+            code: 'USER_LIMIT_REACHED',
+            maxUsers: context.entitlements.maxUsers,
+          })
+        }
+      }
+    }
     for (const change of input.changes) await applyChange(context.client, context.tenant.id, change)
     if (context.support) await recordCrmAudit(context.tenant.id, 'support-session.data-changed', { changeCount: input.changes.length, entities: [...new Set(input.changes.map((change) => change.entityType))] }, prisma, context.supportActorEmail ?? crmMasterEmail)
     return reply.send({ accepted: input.changes.length })
@@ -1813,6 +2847,30 @@ app.get('/api/sync/pull', async (request, reply) => {
   }
 })
 
+async function purgeExpiredRevokedSessions() {
+  await prisma.revokedSession.deleteMany({ where: { expiresAt: { lte: new Date() } } })
+}
+
+async function runSubscriptionLifecycle() {
+  const now = new Date()
+  await prisma.$transaction(async (client) => {
+    const expiredTrials = await client.tenant.updateMany({
+      where: { archivedAt: null, subscriptionStatus: 'TRIAL', trialEndsAt: { lte: now } },
+      data: { subscriptionStatus: 'PAST_DUE' },
+    })
+    const expiredActive = await client.tenant.updateMany({
+      where: { archivedAt: null, subscriptionStatus: 'ACTIVE', nextDueAt: { lte: now } },
+      data: { subscriptionStatus: 'PAST_DUE' },
+    })
+    if (expiredTrials.count || expiredActive.count) {
+      await recordCrmAudit(null, 'subscription.lifecycle-overdue', {
+        expiredTrials: expiredTrials.count,
+        expiredActive: expiredActive.count,
+      }, client, 'system')
+    }
+  })
+}
+
 const port = Number(process.env.PORT ?? 8787)
 const host = process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'
 await app.listen({ port, host })
@@ -1820,11 +2878,22 @@ const historyRetentionTimer = setInterval(() => {
   void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Scheduled history retention failed'))
 }, 24 * 60 * 60 * 1000)
 historyRetentionTimer.unref()
+const subscriptionLifecycleTimer = setInterval(() => {
+  void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Subscription lifecycle update failed'))
+}, 60 * 60 * 1000)
+subscriptionLifecycleTimer.unref()
+const revokedSessionCleanupTimer = setInterval(() => {
+  void purgeExpiredRevokedSessions().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Revoked-session cleanup failed'))
+}, 60 * 60 * 1000)
+revokedSessionCleanupTimer.unref()
 void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup history retention failed'))
+void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup subscription lifecycle update failed'))
 
 async function shutdown() {
   clearInterval(tenantClientReaper)
   clearInterval(historyRetentionTimer)
+  clearInterval(subscriptionLifecycleTimer)
+  clearInterval(revokedSessionCleanupTimer)
   await app.close()
   await Promise.all([...tenantClients.values()].map(({ client }) => client.$disconnect()))
   await prisma.$disconnect()

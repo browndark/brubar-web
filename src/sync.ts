@@ -1,31 +1,72 @@
 import { activateTenantLocalDatabase, db, type SyncQueueItem } from './db'
-import { orderSyncChanges, parseSyncCursor, serializeSyncCursor } from './sync-utils'
+import { getSyncRetryDelay, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
 
 const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
 const accessTokenKey = 'brubar-access-token'
 const tenantIdKey = 'brubar-tenant-id'
 const publicSlugKey = 'brubar-public-slug'
 const restrictedAccountKey = 'brubar-subscription-restricted'
+const entitlementsCacheKey = 'brubar-cached-entitlements'
+let tenantCsrfToken = ''
+
+export function cacheEntitlements(entitlements: unknown) {
+  localStorage.setItem(entitlementsCacheKey, JSON.stringify(entitlements))
+}
+
+export function getCachedEntitlements() {
+  try {
+    const value = localStorage.getItem(entitlementsCacheKey)
+    return value ? JSON.parse(value) as { maxUsers: number; currentUsers: number; features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'>; premiumFeatures: string[] } : undefined
+  } catch {
+    localStorage.removeItem(entitlementsCacheKey)
+    return undefined
+  }
+}
+
+export function setTenantSessionCsrf(token: string) {
+  tenantCsrfToken = token
+}
+
+async function ensureTenantCsrfToken() {
+  if (tenantCsrfToken) return
+  if (!apiUrl) return
+  const response = await fetch(`${apiUrl}/api/auth/session`, { credentials: 'include' })
+  if (!response.ok) return
+  const data = await response.json() as { csrfToken?: string }
+  tenantCsrfToken = data.csrfToken ?? ''
+}
 
 export function isSyncConfigured() { return Boolean(apiUrl) }
-export function hasTenantSession() { return Boolean(localStorage.getItem(accessTokenKey) && localStorage.getItem(tenantIdKey)) }
+export function hasTenantSession() { return Boolean(localStorage.getItem(tenantIdKey)) }
 export function hasRestrictedSubscription() { return localStorage.getItem(restrictedAccountKey) === 'true' }
 export async function tenantAccountRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = localStorage.getItem(accessTokenKey)
-  if (!apiUrl || !token) throw new Error('Acesse sua conta para consultar os dados da assinatura.')
+  if (!apiUrl) throw new Error('Acesse sua conta para consultar os dados da assinatura.')
+  await ensureTenantCsrfToken()
   const headers = new Headers(init?.headers)
-  headers.set('authorization', `Bearer ${token}`)
+  if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
   if (init?.body === undefined || init.body === null) headers.delete('content-type')
   else if (!headers.has('content-type')) headers.set('content-type', 'application/json')
   const response = await fetch(`${apiUrl}${path}`, {
     ...init,
     headers,
+    credentials: 'include',
   })
   const data = await response.json() as T & { error?: string }
   if (!response.ok) throw new Error(data.error ?? `Falha na API (${response.status}).`)
   return data
 }
-export function logoutTenant() {
+export async function logoutTenant() {
+  if (apiUrl && hasTenantSession()) {
+    try {
+      await fetch(`${apiUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: tenantCsrfToken ? { 'x-csrf-token': tenantCsrfToken } : undefined,
+        credentials: 'include',
+      })
+    } catch {
+      // The local session is always cleared; the server may not be reachable.
+    }
+  }
   localStorage.removeItem(accessTokenKey)
   localStorage.removeItem(tenantIdKey)
   localStorage.removeItem(publicSlugKey)
@@ -41,11 +82,13 @@ export async function authenticateTenant(email: string, password: string) {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ email, password }),
+    credentials: 'include',
   })
-  const data = await response.json() as { error?: string; token?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
-  if (!response.ok || !data.token || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
+  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
-  localStorage.setItem(accessTokenKey, data.token)
+  tenantCsrfToken = data.csrfToken ?? ''
+  localStorage.removeItem(accessTokenKey)
   localStorage.setItem(tenantIdKey, data.tenantId)
   localStorage.setItem(publicSlugKey, data.publicSlug)
   localStorage.setItem(restrictedAccountKey, String(!data.subscriptionActive))
@@ -53,14 +96,48 @@ export async function authenticateTenant(email: string, password: string) {
   return { user: data.user, databaseSwitched, publicSlug: data.publicSlug, subscriptionActive: data.subscriptionActive }
 }
 
+async function markSyncFailure(items: SyncQueueItem[], cause: unknown) {
+  await db.transaction('rw', db.syncQueue, async () => {
+    for (const item of items) {
+      const attempts = item.attempts + 1
+      const delayMs = getSyncRetryDelay(attempts)
+      await db.syncQueue.update(item.id, {
+        attempts,
+        nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
+        lastError: cause instanceof Error ? cause.message : 'Falha desconhecida ao sincronizar.',
+      })
+    }
+  })
+}
+
+export async function getPendingSyncCount() {
+  return db.syncQueue.filter((item) => !item.syncedAt).count()
+}
+
 async function pushPending() {
-  const token = localStorage.getItem(accessTokenKey)
-  if (!apiUrl || !token) return
-  const pending = await db.syncQueue.orderBy('createdAt').filter((item) => !item.syncedAt).limit(500).toArray()
+  if (!apiUrl || !hasTenantSession()) return
+  await ensureTenantCsrfToken()
+  const now = Date.now()
+  const pending = await db.syncQueue.orderBy('createdAt').filter((item) =>
+    !item.syncedAt
+    && (!item.nextRetryAt || Date.parse(item.nextRetryAt) <= now)
+  ).limit(500).toArray()
   if (!pending.length) return
   const orderedPending = orderSyncChanges(pending)
-  const response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ changes: orderedPending }) })
-  if (!response.ok) throw new Error(`Sync push failed: ${response.status}`)
+  const headers = new Headers({ 'content-type': 'application/json' })
+  if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
+  let response: Response
+  try {
+    response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers, credentials: 'include', body: JSON.stringify({ changes: orderedPending }) })
+  } catch (cause) {
+    await markSyncFailure(orderedPending, cause)
+    throw cause
+  }
+  if (!response.ok) {
+    const cause = new Error(`Sync push failed: ${response.status}`)
+    await markSyncFailure(orderedPending, cause)
+    throw cause
+  }
   const result = await response.json() as { accepted?: number }
   if (result.accepted !== orderedPending.length) throw new Error('Sync push acknowledgement did not match the submitted changes.')
   await db.transaction('rw', db.syncQueue, async () => { await db.syncQueue.bulkDelete(orderedPending.map((item) => item.id)) })
@@ -68,6 +145,8 @@ async function pushPending() {
 
 async function applyRemoteChange(change: SyncQueueItem & { createdAt: string; payload: unknown }) {
   const payload = typeof change.payload === 'string' ? JSON.parse(change.payload) as Record<string, unknown> : change.payload as Record<string, unknown>
+  const queue = await db.syncQueue.toArray()
+  if (!shouldApplyRemoteChange(queue, change.entityType, change.entityId)) return
   if (change.entityType === 'Establishment') {
     if (change.operation !== 'DELETE') await db.settings.put(payload as never)
   }
@@ -83,9 +162,8 @@ async function applyRemoteChange(change: SyncQueueItem & { createdAt: string; pa
 }
 
 async function pullRemote() {
-  const token = localStorage.getItem(accessTokenKey)
   const tenantId = localStorage.getItem(tenantIdKey)
-  if (!apiUrl || !token || !tenantId) return
+  if (!apiUrl || !tenantId) return
   const lastPullKey = `brubar-last-pull-${tenantId}`
   let cursor = parseSyncCursor(localStorage.getItem(lastPullKey))
   while (true) {
@@ -95,7 +173,7 @@ async function pullRemote() {
       query.set('sinceId', cursor.id)
     }
     const queryString = query.toString()
-    const response = await fetch(`${apiUrl}/api/sync/pull${queryString ? `?${queryString}` : ''}`, { headers: { authorization: `Bearer ${token}` } })
+    const response = await fetch(`${apiUrl}/api/sync/pull${queryString ? `?${queryString}` : ''}`, { credentials: 'include' })
     if (!response.ok) throw new Error(`Sync pull failed: ${response.status}`)
     const data = await response.json() as { changes: Array<SyncQueueItem & { createdAt: string }> }
     for (const change of data.changes) await applyRemoteChange(change)

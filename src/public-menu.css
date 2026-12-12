@@ -6,6 +6,14 @@
   font-family: 'DM Sans', sans-serif;
 }
 
+.privacy-page{padding:28px}
+.privacy-card{width:min(760px,100%);max-width:none}
+.privacy-card h1{font-size:28px}
+.privacy-card h2{margin:20px 0 8px;font:800 16px Manrope,sans-serif}
+.privacy-card p,.privacy-card li{color:#657176;font-size:12px;line-height:1.65}
+.privacy-card ul{margin:8px 0;padding-left:20px}
+.privacy-review-notice{margin-top:18px;padding:12px;border-left:4px solid #ff6b00;border-radius:8px;background:#fff7ed;color:#8a5a32!important}
+
 .public-card {
   width: min(760px, 100%);
   margin: 0 auto;

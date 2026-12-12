@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeRenderInternalDatabaseUrl, normalizeTenantDatabaseUrl } from './database-url.ts'
+import { buildSharedTenantDatabaseUrl, buildTenantDatabaseName, normalizeRenderInternalDatabaseUrl, normalizeTenantDatabaseUrl } from './database-url.ts'
 
 describe('normalizeRenderInternalDatabaseUrl', () => {
   it('requires TLS for a Render internal PostgreSQL URL', () => {
@@ -10,6 +10,7 @@ describe('normalizeRenderInternalDatabaseUrl', () => {
     it('allows authenticated loopback databases only in development', () => {
       const url = 'postgresql://test:secret@127.0.0.1:5432/brubar_test'
       expect(normalizeTenantDatabaseUrl(url, 'development')).toBe(url)
+      expect(normalizeTenantDatabaseUrl(url, 'staging')).toBe(url)
       expect(normalizeTenantDatabaseUrl(url, 'production')).toBeUndefined()
     })
 
@@ -34,5 +35,14 @@ describe('normalizeRenderInternalDatabaseUrl', () => {
   it('forces TLS even if a pasted URL requests SSL disabled', () => {
     const url = normalizeRenderInternalDatabaseUrl('postgresql://user:password@dpg-example-a/database?sslmode=disable')
     expect(url).toBe('postgresql://user:password@dpg-example-a/database?sslmode=require')
+  })
+
+  it('builds deterministic database names and URLs for staging tenants', () => {
+    const tenantId = '51e6e8e6-7f58-4f36-9a5b-123456789abc'
+    expect(buildTenantDatabaseName(tenantId)).toBe('brubar_tenant_51e6e8e67f584f36')
+    expect(buildSharedTenantDatabaseUrl('postgresql://admin:secret@127.0.0.1:5432/brubar_dev', tenantId)).toEqual({
+      databaseName: 'brubar_tenant_51e6e8e67f584f36',
+      databaseUrl: 'postgresql://admin:secret@127.0.0.1:5432/brubar_tenant_51e6e8e67f584f36?sslmode=require',
+    })
   })
 })
