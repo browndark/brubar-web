@@ -257,6 +257,18 @@ function App() {
   }
   const accountUserId = authenticatedUser?.id
   useEffect(() => {
+    if (view !== 'profile' || supportMode) return
+    let active = true
+    void fetchAccountData()
+      .then(({ profile, notifications }) => {
+        if (active) applyAccountData(profile, notifications)
+      })
+      .catch((cause) => {
+        if (active) setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível carregar sua assinatura.')
+      })
+    return () => { active = false }
+  }, [view, supportMode])
+  useEffect(() => {
     if (!accountUserId || !isSyncConfigured() || supportMode) return
     let active = true
     const refresh = async () => {
