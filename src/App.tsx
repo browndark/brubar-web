@@ -228,10 +228,8 @@ function App() {
         if (!active) return
         const message = cause instanceof Error ? cause.message : 'Não foi possível carregar as notificações.'
         if (message.includes('Tenant authentication required') || message.includes('Esta sessão foi encerrada')) {
-          localStorage.removeItem(authUserKey)
-          setAuthenticatedUser(undefined)
           setAccountProfile(undefined)
-          setNotificationError('Sua sessão expirou. Entre novamente para atualizar a assinatura.')
+          setNotificationError('A sessão ainda não foi renovada. Use Entrar novamente para atualizar a assinatura.')
           return
         }
         setNotificationError(message)
