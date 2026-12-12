@@ -4,14 +4,16 @@ PWA offline-first para operação de salão e gestão SaaS de clientes. O navega
 
 ## Documentação do projeto
 
-- [ROADMAP.md](ROADMAP.md): fases e pendências.
-- [PROGRESSO.md](PROGRESSO.md): estado atual validado.
-- [ARCHITECTURE.md](ARCHITECTURE.md): decisões arquiteturais.
-- [SECURITY.md](SECURITY.md): controles e limitações.
-- [DEPLOYMENT.md](DEPLOYMENT.md): execução local e processo de deploy.
-- [CHANGELOG.md](CHANGELOG.md): histórico de implementação.
-- [OFFLINE-FIRST.md](OFFLINE-FIRST.md): comportamento offline e sincronização.
-- [PRIVACY.md](PRIVACY.md): documento LGPD pendente de revisão jurídica.
+- [ROADMAP.md](docs/ROADMAP.md): fases e pendências.
+- [PROGRESSO.md](docs/PROGRESSO.md): estado atual validado.
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md): decisões arquiteturais.
+- [SECURITY.md](docs/SECURITY.md): controles e limitações.
+- [DEPLOYMENT.md](docs/DEPLOYMENT.md): execução local e processo de deploy.
+- [CHANGELOG.md](docs/CHANGELOG.md): histórico de implementação.
+- [OFFLINE-FIRST.md](docs/OFFLINE-FIRST.md): comportamento offline e sincronização.
+- [RETENTION_POLICY.md](docs/RETENTION_POLICY.md): retenção, ledger financeiro e LGPD operacional.
+- [BACKUP.md](docs/BACKUP.md): backup, restauração e recuperação de desastres.
+- [PRIVACY.md](docs/PRIVACY.md): documento LGPD pendente de revisão jurídica.
 
 ## CRM, equipe e assinaturas
 
@@ -35,7 +37,7 @@ Os planos Essencial (R$ 49,90/mês), Pro (R$ 99,90/mês) e Premium (R$ 199,90/m�
 
 O consumidor pode montar um pedido sem criar conta, informar o nome e acompanhar o status pela página do pedido. A cozinha move o pedido entre recebido, preparando, pronto e finalizado, ou cancela; o consumidor consulta as atualizações automaticamente. Pedidos finalizados/cancelados podem ser arquivados manualmente na cozinha ou desaparecem do Kanban após uma hora; arquivar não apaga o histórico.
 
-A seção **Histórico** lista pedidos pagos, finalizados e cancelados por dia, com resumo de vendas, ticket médio e cancelamentos. **Gerar PDF do dia** abre a impressão do navegador, onde é possível salvar o relatório como PDF. O aplicativo remove pedidos e pagamentos do histórico após 20 dias; a limpeza também sincroniza entre dispositivos e bancos dos estabelecimentos.
+A seção **Histórico** lista pedidos pagos, finalizados e cancelados por período, com filtros, pesquisa, paginação, resumo de vendas, ticket médio, cancelamentos e comparações mensais/anuais. A exportação CSV gera o arquivo no dispositivo e **Gerar PDF** abre a impressão do navegador para salvar o relatório como PDF. Dados operacionais antigos são anonimizados conforme a retenção configurada; pedidos e pagamentos não são removidos pela retenção, pois os totais ficam preservados no ledger financeiro para relatórios e integridade contábil.
 
 Na área **Perfil**, o estabelecimento acompanha o plano, a situação da assinatura e a próxima renovação. Se o CRM enviar um aviso de cobrança, ele aparece como faixa fixa separada da central de notificações e permanece até o mestre resolver o aviso ou registrar o pagamento. Uma assinatura vencida com aviso permite entrar somente para consultar o perfil, solicitar upgrade e ver o aviso; a sincronização operacional continua bloqueada até a regularização. Nesta versão, pagamentos de pedidos QR e de assinaturas são manuais; não há checkout online nem notificações push do sistema operacional. Os módulos de IA, WhatsApp, fidelidade e estoque ainda não estão integrados e não devem ser oferecidos como recursos disponíveis.
 

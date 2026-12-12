@@ -45,7 +45,7 @@ Webhook é HMAC autenticado e duplicado por provedor/evento.
 
 ## Segurança
 
-Consultar SECURITY.md para controles, limitações e LGPD.
+Consultar [SECURITY.md](SECURITY.md) para controles, limitações e LGPD.
 
 ## Baixo custo
 
