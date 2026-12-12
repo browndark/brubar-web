@@ -6,7 +6,7 @@ import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
-import { authenticateTenant, cacheEntitlements, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest } from './sync'
+import { authenticateTenant, cacheEntitlements, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest, type TenantMfaChallenge } from './sync'
 import SupportTickets from './SupportTickets'
 import './App.css'
 import './kitchen-drag.css'
@@ -91,7 +91,10 @@ const featureLabels: Record<string, string> = {
 function storedUser(): AdminUser | undefined {
   try {
     const value = localStorage.getItem(authUserKey)
-    return value ? JSON.parse(value) as AdminUser : undefined
+    if (!value) return undefined
+    const stored = JSON.parse(value) as Partial<AdminUser>
+    if (!stored.id || !stored.name || !stored.email || !stored.role) return undefined
+    return { id: stored.id, establishmentId: stored.establishmentId ?? '', name: stored.name, email: stored.email, role: stored.role, createdAt: stored.createdAt ?? '', passwordHash: '' }
   } catch {
     localStorage.removeItem(authUserKey)
     return undefined
@@ -169,6 +172,7 @@ function App() {
   const [notificationError, setNotificationError] = useState('')
   const [upgradeFeatureModal, setUpgradeFeatureModal] = useState<{ feature: string; name: string }>()
   const [profileBusy, setProfileBusy] = useState(false)
+  const [tenantMfaChallenge, setTenantMfaChallenge] = useState<TenantMfaChallenge>()
   const supportMode = localStorage.getItem('brubar-support-mode') === 'true'
   const activeOrders = orders.filter((order) => isKitchenVisible(order, clock))
   const checkoutOrders = orders.filter(isOrderOpenForCheckout)
@@ -200,7 +204,7 @@ function App() {
         localStorage.setItem('brubar-tenant-id', session.tenantId)
         localStorage.setItem('brubar-public-slug', session.publicSlug)
         localStorage.setItem('brubar-subscription-restricted', 'false')
-        localStorage.setItem(authUserKey, JSON.stringify(session.user))
+        localStorage.setItem(authUserKey, JSON.stringify({ id: session.user.id, establishmentId: session.user.establishmentId, name: session.user.name, email: session.user.email, role: session.user.role, createdAt: session.user.createdAt }))
         setAuthenticatedUser(session.user)
         setHasSyncSession(true)
         setSubscriptionRestricted(false)
@@ -482,14 +486,19 @@ function App() {
   }
   async function saveReview(rating: number, comment: string) { if (!reviewOrder) return; const review: Review = { id: makeId('review'), orderId: reviewOrder.id, attendantName: reviewOrder.attendantName, rating, comment: comment.trim() || undefined, createdAt: new Date().toISOString() }; await db.reviews.add(review); await enqueueSync('Review', review.id, 'CREATE', review); setReviewOrder(undefined); showNotice('Avaliação registrada. Obrigado!') }
   async function login(email: string, password: string) {
-    if (isSyncConfigured() && navigator.onLine) {
+    if (isSyncConfigured()) {
+      if (!navigator.onLine) return 'Você está offline. Reconecte-se para acessar sua conta.'
       try {
         const result = await authenticateTenant(email, password)
-        const user: AdminUser = { ...result.user, passwordHash: await hashPassword(password) }
+        if ('mfaRequired' in result) {
+          setTenantMfaChallenge(result)
+          return 'MFA_REQUIRED'
+        }
+        const user: AdminUser = { ...result.user, passwordHash: '' }
         setAccountProfile(undefined)
         setNotifications([])
         setNotificationError('')
-        localStorage.setItem(authUserKey, JSON.stringify(user))
+        localStorage.setItem(authUserKey, JSON.stringify({ id: user.id, establishmentId: user.establishmentId, name: user.name, email: user.email, role: user.role, createdAt: user.createdAt }))
         if (result.databaseSwitched) {
           window.location.reload()
           return true
@@ -512,7 +521,7 @@ function App() {
     }
     const user = users.find((candidate) => candidate.email.toLowerCase() === email.toLowerCase())
     if (!user || user.passwordHash !== await hashPassword(password)) return false
-    localStorage.setItem(authUserKey, JSON.stringify(user))
+    localStorage.setItem(authUserKey, JSON.stringify({ id: user.id, establishmentId: user.establishmentId, name: user.name, email: user.email, role: user.role, createdAt: user.createdAt }))
     setAuthenticatedUser(user)
     return true
   }
@@ -548,9 +557,9 @@ function App() {
   const unreadNotifications = notifications.filter((notification) => !notification.readAt).length
   if (!establishment) {
     if (!isSyncConfigured()) return <SetupScreen onSubmit={finishSetup} />
-    return <LoginScreen onLogin={login} allowWorkspaceReset={false} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
+    return <LoginScreen onLogin={login} allowWorkspaceReset={false} onConfirmMfa={async () => true} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
   }
-  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
+  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} mfaChallenge={tenantMfaChallenge} onConfirmMfa={async (code) => { if (!tenantMfaChallenge) return 'Desafio MFA inválido.'; try { const result = await confirmTenantMfa(tenantMfaChallenge.mfaToken, code, tenantMfaChallenge.mfaSetupRequired, tenantMfaChallenge.mfaSecret); const existing = await db.users.get(result.user.id); const user: AdminUser = existing ? { ...existing, name: result.user.name, email: result.user.email } : { ...result.user, passwordHash: '' }; await db.users.put(user); setAuthenticatedUser(user); setTenantMfaChallenge(undefined); setHasSyncSession(true); if (!result.subscriptionActive) { setSubscriptionRestricted(true); setView('profile') } await synchronize(); return true } catch (cause) { return cause instanceof Error ? cause.message : 'Falha ao validar MFA.' } }} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
   const activeProducts = products.filter((product) => product.active)
   const cachedEntitlements = getCachedEntitlements()
   const kitchenAvailable = accountProfile?.tenant.plan
@@ -863,9 +872,10 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
 }
 
 function SetupScreen({ onSubmit }: { onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
-function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean }) {
+function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChallenge, onConfirmMfa }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean; mfaChallenge?: TenantMfaChallenge; onConfirmMfa?: (code: string) => Promise<boolean | string> }) {
   const [mode, setMode] = useState<'login' | 'reset'>('login')
   const [error, setError] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
   const [introComplete, setIntroComplete] = useState(false)
 
   if (!introComplete) return <BrandIntro onComplete={() => setIntroComplete(true)} />
@@ -875,6 +885,14 @@ function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset }: { onLog
     const data = new FormData(event.currentTarget)
     const result = await onLogin(String(data.get('email') ?? '').trim(), String(data.get('password') ?? ''))
     if (result === false) setError('E-mail ou senha inválidos.')
+    else if (typeof result === 'string') setError(result)
+  }
+
+  async function confirmMfa(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!onConfirmMfa) return
+    const result = await onConfirmMfa(mfaCode)
+    if (result === false) setError('Código MFA inválido.')
     else if (typeof result === 'string') setError(result)
   }
 
@@ -892,7 +910,8 @@ function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset }: { onLog
       : allowWorkspaceReset
         ? 'Esse processo apaga os dados locais deste dispositivo e permite cadastrar o estabelecimento novamente.'
         : 'Solicite ao administrador do Brubar um link seguro para definir uma nova senha.'}</p>
-    {mode === 'login' && <form onSubmit={(event) => void submit(event)} className="setup-form login-form">
+    {mfaChallenge && <form onSubmit={(event) => void confirmMfa(event)} className="setup-form login-form tenant-mfa-form"><p className="eyebrow">MFA</p>{mfaChallenge.mfaSetupRequired && mfaChallenge.mfaSecret && <><p className="tenant-mfa-secret">Adicione esta chave ao autenticador: <strong>{mfaChallenge.mfaSecret}</strong></p></>}<label>Código TOTP ou recuperação<input name="mfaCode" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.toUpperCase().replace(/[^0-9A-F]/g, '').slice(0, 10))} required /></label>{error && <p className="login-error">{error}</p>}<button className="confirm-button" type="submit">Confirmar MFA <Check size={18} /></button></form>}
+    {!mfaChallenge && mode === 'login' && <form onSubmit={(event) => void submit(event)} className="setup-form login-form">
       <label>E-mail<input name="email" type="email" autoComplete="username" placeholder="voce@empresa.com" required /></label>
       <label className="full-field">Senha<input name="password" type="password" autoComplete="current-password" placeholder="Sua senha" required /></label>
       {error && <p className="login-error">{error}</p>}

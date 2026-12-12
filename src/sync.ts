@@ -82,7 +82,9 @@ export async function logoutTenant() {
   window.dispatchEvent(new Event('brubar-tenant-session'))
 }
 
-export async function authenticateTenant(email: string, password: string) {
+export type TenantMfaChallenge = { mfaRequired: true; mfaSetupRequired: boolean; mfaToken: string; mfaSecret?: string }
+
+export async function authenticateTenant(email: string, password: string): Promise<{ user: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string }; databaseSwitched: boolean; publicSlug: string; subscriptionActive: boolean } | TenantMfaChallenge> {
   if (!apiUrl) throw new Error('A API online não está configurada.')
   const response = await fetch(`${apiUrl}/api/auth/login`, {
     method: 'POST',
@@ -90,7 +92,8 @@ export async function authenticateTenant(email: string, password: string) {
     body: JSON.stringify({ email, password }),
     credentials: 'include',
   })
-  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; mfaRequired?: boolean; mfaSetupRequired?: boolean; mfaToken?: string; mfaSecret?: string; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  if (response.ok && (data.mfaRequired || data.mfaSetupRequired) && data.mfaToken) return { mfaRequired: true, mfaSetupRequired: Boolean(data.mfaSetupRequired), mfaToken: data.mfaToken, mfaSecret: data.mfaSecret }
   if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
   tenantCsrfToken = data.csrfToken ?? ''
@@ -100,6 +103,26 @@ export async function authenticateTenant(email: string, password: string) {
   localStorage.setItem(restrictedAccountKey, String(!data.subscriptionActive))
   window.dispatchEvent(new Event('brubar-tenant-session'))
   return { user: data.user, databaseSwitched, publicSlug: data.publicSlug, subscriptionActive: data.subscriptionActive }
+}
+
+export async function confirmTenantMfa(mfaToken: string, code: string, setup: boolean, mfaSecret = '') {
+  if (!apiUrl) throw new Error('A API online não está configurada.')
+  const response = await fetch(`${apiUrl}${setup ? '/api/auth/mfa/setup-confirm' : '/api/auth/mfa/verify'}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(setup ? { mfaSetupToken: mfaToken, mfaSecret, code } : { mfaToken, code }),
+  })
+  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; recoveryCodes?: string[]; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? 'Não foi possível confirmar o MFA.')
+  const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
+  tenantCsrfToken = data.csrfToken ?? ''
+  if (data.token) sessionStorage.setItem(accessTokenKey, data.token)
+  localStorage.setItem(tenantIdKey, data.tenantId)
+  localStorage.setItem(publicSlugKey, data.publicSlug)
+  localStorage.setItem(restrictedAccountKey, String(!data.subscriptionActive))
+  window.dispatchEvent(new Event('brubar-tenant-session'))
+  return { user: data.user, databaseSwitched, publicSlug: data.publicSlug, subscriptionActive: data.subscriptionActive, recoveryCodes: data.recoveryCodes }
 }
 
 async function markSyncFailure(items: SyncQueueItem[], cause: unknown) {

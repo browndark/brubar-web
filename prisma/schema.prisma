@@ -209,6 +209,8 @@ model Tenant {
   onboardingError         String?
   onboardingCompletedAt   DateTime?
   planId                  String?
+  mfaSecretEncrypted      String?
+  mfaEnabled              Boolean             @default(false)
   plan                    SubscriptionPlan?   @relation(fields: [planId], references: [id], onDelete: SetNull)
 
   @@index([subscriptionStatus, nextDueAt])
@@ -389,6 +391,26 @@ model CrmAuditLog {
   @@index([tenantId, createdAt])
 }
 
+model CrmProfileMfaEnrollment {
+  id              String   @id
+  secretEncrypted String
+  enabled         Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model MfaRecoveryCode {
+  id        String    @id @default(uuid())
+  scope     String
+  subjectId String
+  codeHash  String
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@unique([scope, codeHash])
+  @@index([scope, subjectId, usedAt])
+}
+
 model CrmProfile {
   id                  String    @id @default(uuid())
   name                String
@@ -399,6 +421,8 @@ model CrmProfile {
   active              Boolean   @default(true)
   setupTokenHash      String?   @unique
   setupTokenExpiresAt DateTime?
+  mfaSecretEncrypted  String?
+  mfaEnabled          Boolean   @default(false)
   createdAt           DateTime  @default(now())
 }
 
