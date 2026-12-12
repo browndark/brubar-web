@@ -75,6 +75,7 @@ const makeId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
 const toOrderLines = (items: Order['items']) => items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents }))
 const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', '.')) * 100)
 const authUserKey = 'brubar-authenticated-user'
+const accountApiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
 const dayInMilliseconds = 24 * 60 * 60 * 1000
 const featureLabels: Record<string, string> = {
   kitchen: 'Painel da cozinha',
@@ -184,10 +185,24 @@ function App() {
     return () => { active = false; window.clearInterval(timer) }
   }, [authenticatedUser?.id, hasSyncSession, subscriptionRestricted])
   async function fetchAccountData() {
-    const [profile, notificationData] = await Promise.all([
-      tenantAccountRequest<AccountProfile>('/api/auth/profile'),
-      tenantAccountRequest<{ notifications: AppNotification[] }>('/api/auth/notifications'),
+    if (!accountApiUrl) throw new Error('A API online não está configurada.')
+    const [profileResponse, notificationResponse] = await Promise.all([
+      fetch(`${accountApiUrl}/api/auth/profile`, { credentials: 'include' }),
+      fetch(`${accountApiUrl}/api/auth/notifications`, { credentials: 'include' }),
     ])
+    if (profileResponse.status === 401 || notificationResponse.status === 401) {
+      throw new Error('Tenant authentication required.')
+    }
+    if (!profileResponse.ok) {
+      const profileError = await profileResponse.json() as { error?: string }
+      throw new Error(profileError.error ?? 'Não foi possível carregar o perfil.')
+    }
+    if (!notificationResponse.ok) {
+      const notificationError = await notificationResponse.json() as { error?: string }
+      throw new Error(notificationError.error ?? 'Não foi possível carregar as notificações.')
+    }
+    const profile = await profileResponse.json() as AccountProfile
+    const notificationData = await notificationResponse.json() as { notifications: AppNotification[] }
     return { profile, notifications: notificationData.notifications }
   }
   function applyAccountData(profile: AccountProfile, nextNotifications: AppNotification[]) {
