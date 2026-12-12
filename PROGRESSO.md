@@ -35,6 +35,10 @@
 - Teste unitário de credenciais e nomes separados por tenant.
 - Painel Render autenticado e confirmado: instância `brubar-db` PostgreSQL 18 Free, 256 MB RAM, 1 GB storage e 4,97% utilizado.
 - Render Free confirmado sem connection pooling gerenciado, sem read replica, sem high availability e com expiração em 30 dias.
+- Pré-verificação do PostgreSQL local concluída sem alteração: PostgreSQL 18 está ativo na porta 5432.
+- Foram detectados 14 sessões conectadas e bancos locais existentes; a alteração temporária de `pg_hba.conf` foi cancelada para não afetar outros sistemas.
+- Docker está instalado, mas o engine não iniciou e o WSL não está habilitado no ambiente atual.
+- Nenhuma credencial administrativa foi criada ou armazenada.
 - Provisionamento real não executado.
 - Acesso cruzado real não executado.
 - Rollback e restauração reais não executados.

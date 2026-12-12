@@ -90,6 +90,9 @@ Os seguintes limites foram confirmados diretamente na instância atual:
 Nenhuma credencial administrativa real ou URL secreta foi adicionada ao repositório.
 Nenhum banco ou dado de produção foi alterado.
 O provedor não possui uma instância staging separada configurada para o piloto compartilhado.
+Nenhum piloto real foi executado em PostgreSQL local depois da pré-verificação identificar 14 sessões ativas e bancos já utilizados.
+O backup de `pg_hba.conf` foi criado no diretório da sessão, mas nenhuma alteração foi aplicada.
+Docker/WSL não estava disponível como alternativa isolada neste ambiente.
 Para confirmar suporte a múltiplos bancos no Render, o usuário administrativo do staging precisa testar:
 
 - Permissão para `CREATE DATABASE`.
