@@ -17,6 +17,7 @@ import { getPasswordPolicyFailures } from '../src/domain/password-policy.ts'
 import { SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
 import { InMemoryRateLimiter } from './rate-limit.ts'
 import { base32Encode, verifyTotp } from './totp.ts'
+import { MFA_SETUP_TOKEN_KIND, MFA_VERIFY_TOKEN_KIND, databaseFingerprint, hasForeignTenantData, isMfaEnrollmentOpen } from './p0-security.ts'
 
 const prisma = new PrismaClient()
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 })
@@ -34,7 +35,6 @@ const tokenSecret = process.env.AUTH_TOKEN_SECRET ?? ''
 const CRM_TOKEN_KIND = 'crm'
 const TENANT_TOKEN_KIND = 'tenant'
 const SUPPORT_TOKEN_KIND = 'support'
-const MFA_TOKEN_KIND = 'mfa'
 const CRM_SESSION_MS = 8 * 60 * 60 * 1000
 const TENANT_SESSION_MS = 30 * 24 * 60 * 60 * 1000
 const SUPPORT_SESSION_MS = 30 * 60 * 1000
@@ -154,7 +154,7 @@ const planInputSchema = z.object({
 
 type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT'
 type CrmIdentity = { crmEmail: string; crmRole: CrmRole; crmProfileId?: string }
-type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; exp: number }
+type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; mfaSecretEncrypted?: string; exp: number }
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
@@ -172,11 +172,11 @@ function requireSecretConfiguration() {
   }
 }
 
-function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }) {
+function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }, extraClaims?: { mfaSecretEncrypted?: string }) {
   if (tokenSecret.length < 32) throw new Error('AUTH_TOKEN_SECRET must contain at least 32 characters.')
-  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND ? MFA_SETUP_SESSION_MS : TENANT_SESSION_MS
+  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_SETUP_TOKEN_KIND || kind === MFA_VERIFY_TOKEN_KIND ? MFA_SETUP_SESSION_MS : TENANT_SESSION_MS
   const sid = randomUUID()
-  const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), exp: Date.now() + lifetime })).toString('base64url')
+  const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), ...extraClaims, exp: Date.now() + lifetime })).toString('base64url')
   const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
   return `${payload}.${signature}`
 }
@@ -1096,27 +1096,8 @@ app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   }
 })
 
-app.post('/api/public/:slug/orders/:orderId/complete', async (request, reply) => {
-  const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
-  if (!await persistentRateLimit(request, reply, `public-complete:${request.ip}:${params.orderId}`, 20, 10 * 60 * 1000)) return
-  const tenant = await findPublicTenant(params.slug)
-  if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
-  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
-  try {
-    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: { startsWith: `qr:${tenant.publicSlug}` } } })
-    if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
-    const closedAt = new Date()
-    const completed = await entry.client.order.update({ where: { id: order.id }, data: { productionStatus: 'COMPLETED', closedAt } })
-    await entry.client.syncChange.upsert({
-      where: { eventId: `${completed.id}:completed` },
-      create: { establishmentId: tenant.id, eventId: `${completed.id}:completed`, entityType: 'Order', entityId: completed.id, operation: 'UPDATE', payload: toPrismaJsonValue({ id: completed.id, productionStatus: 'COMPLETED', closedAt: closedAt.toISOString(), tableId: completed.tableId, status: completed.status }) },
-      update: {},
-    })
-    return { orderId: completed.id, status: 'COMPLETED' }
-  } finally {
-    releaseTenantClient(tenant.id)
-  }
-})
+// A conclusão de um pedido do QR é ação do estabelecimento (cozinha/caixa autenticados).
+// Não existe rota pública de conclusão: o consumidor só acompanha o status.
 
 app.get('/api/crm/backups', async (request, reply) => {
   const claims = bearerClaims(request)
@@ -1145,33 +1126,38 @@ app.post('/api/crm/login', async (request, reply) => {
     const expectedDigest = createHmac('sha256', tokenSecret).update(expected).digest()
     if (!timingSafeEqual(emailDigest, expectedDigest)) return reply.code(401).send({ error: 'Invalid CRM credentials.' })
     const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
-    const mfaToken = createToken(MFA_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' })
     if (!enrollment?.enabled) {
       const secret = base32Encode(randomBytes(20))
-      return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: secret }
+      // O segredo gerado pelo servidor viaja criptografado dentro do token de setup;
+      // o setup-confirm nunca aceita um segredo arbitrário vindo do cliente.
+      const mfaSetupToken = createToken(MFA_SETUP_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' }, undefined, { mfaSecretEncrypted: encryptDatabaseUrl(secret) })
+      return { mfaSetupRequired: true, mfaSetupToken, mfaSecret: secret }
     }
-    return { mfaRequired: true, mfaToken }
+    return { mfaRequired: true, mfaToken: createToken(MFA_VERIFY_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' }) }
   }
   const profile = await prisma.crmProfile.findUnique({ where: { email } })
   if (!profile || !profile.active || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT') || !await verifyPassword(input.password, profile.passwordHash)) {
     return reply.code(401).send({ error: 'Invalid CRM credentials.' })
   }
-  const mfaToken = createToken(MFA_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id })
-  if (!profile.mfaEnabled || !profile.mfaSecretEncrypted) {
+  if (isMfaEnrollmentOpen(profile.mfaEnabled, profile.mfaSecretEncrypted)) {
     const secret = base32Encode(randomBytes(20))
-    return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: secret }
+    const mfaSetupToken = createToken(MFA_SETUP_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id }, undefined, { mfaSecretEncrypted: encryptDatabaseUrl(secret) })
+    return { mfaSetupRequired: true, mfaSetupToken, mfaSecret: secret }
   }
-  return { mfaRequired: true, mfaToken }
+  return { mfaRequired: true, mfaToken: createToken(MFA_VERIFY_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id }) }
 })
 
 app.post('/api/crm/mfa/setup-confirm', async (request, reply) => {
   const input = z.object({
     mfaSetupToken: z.string().min(20),
-    mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80),
+    // Aceito só por compatibilidade com o frontend atual e ignorado: o segredo
+    // válido é o que o servidor gerou e embutiu (criptografado) no token de setup.
+    mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80).optional(),
     code: z.string().regex(/^\d{6}$/),
   }).parse(request.body)
   const claims = verifyToken(input.mfaSetupToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND) {
+  // Token de verificação (conta que já tem MFA) não serve para setup, e vice-versa.
+  if (!claims || claims.kind !== MFA_SETUP_TOKEN_KIND || !claims.mfaSecretEncrypted) {
     return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   }
   if (claims.crmRole === 'MASTER' && claims.crmEmail !== crmMasterEmail) {
@@ -1180,20 +1166,43 @@ app.post('/api/crm/mfa/setup-confirm', async (request, reply) => {
   if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT')) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
-  if (!verifyTotp(input.mfaSecret, input.code)) {
+  let mfaSecret: string
+  try {
+    mfaSecret = decryptDatabaseUrl(claims.mfaSecretEncrypted)
+  } catch {
+    return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  }
+  if (!verifyTotp(mfaSecret, input.code)) {
     return reply.code(401).send({ error: 'Código MFA inválido.' })
   }
+  // Setup só com MFA ainda inativo, com escrita condicional para não perder corrida.
+  // Trocar um MFA ativo não é possível por este fluxo.
   if (claims.crmRole === 'MASTER') {
-    await prisma.masterMfaEnrollment.upsert({
-      where: { id: 'master' },
-      create: { id: 'master', secretEncrypted: encryptDatabaseUrl(input.mfaSecret), enabled: true },
-      update: { secretEncrypted: encryptDatabaseUrl(input.mfaSecret), enabled: true },
-    })
+    const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
+    if (enrollment?.enabled) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+    if (enrollment) {
+      const enrolled = await prisma.masterMfaEnrollment.updateMany({
+        where: { id: 'master', enabled: false },
+        data: { secretEncrypted: claims.mfaSecretEncrypted, enabled: true },
+      })
+      if (enrolled.count !== 1) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+    } else {
+      try {
+        await prisma.masterMfaEnrollment.create({ data: { id: 'master', secretEncrypted: claims.mfaSecretEncrypted, enabled: true } })
+      } catch (error) {
+        if ((error as { code?: string }).code === 'P2002') return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+        throw error
+      }
+    }
   } else if (claims.crmProfileId) {
-    await prisma.crmProfile.update({
-      where: { id: claims.crmProfileId },
-      data: { mfaSecretEncrypted: encryptDatabaseUrl(input.mfaSecret), mfaEnabled: true },
+    const profile = await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId } })
+    if (!profile || !profile.active || profile.authVersion !== claims.authVersion) return reply.code(401).send({ error: 'Conta inválida.' })
+    if (!isMfaEnrollmentOpen(profile.mfaEnabled, profile.mfaSecretEncrypted)) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+    const enrolled = await prisma.crmProfile.updateMany({
+      where: { id: claims.crmProfileId, OR: [{ mfaEnabled: false }, { mfaSecretEncrypted: null }] },
+      data: { mfaSecretEncrypted: claims.mfaSecretEncrypted, mfaEnabled: true },
     })
+    if (enrolled.count !== 1) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
   }
   const recoveryCodes = Array.from({ length: 10 }, () => randomBytes(5).toString('hex').toUpperCase())
   if (claims.crmRole === 'MASTER') {
@@ -1226,7 +1235,7 @@ app.post('/api/crm/mfa/verify', async (request, reply) => {
   }).parse(request.body)
   if (!await persistentRateLimit(request, reply, `crm-mfa:${request.ip}`, 10, 15 * 60 * 1000)) return
   const claims = verifyToken(input.mfaToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND) {
+  if (!claims || claims.kind !== MFA_VERIFY_TOKEN_KIND) {
     return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   }
   if (claims.crmRole === 'MASTER' && claims.crmEmail !== crmMasterEmail) {
@@ -2529,7 +2538,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
         where: { id: tenant.id },
         data: {
           databaseStatus: 'ACTIVE',
-          databaseResourceId: null,
+          databaseResourceId: databaseFingerprint(tenantCredentialUrl, tokenSecret) ?? null,
           encryptedDatabaseUrl: encryptDatabaseUrl(tenantCredentialUrl),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
@@ -2575,6 +2584,23 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before linking a database.' })
   if (tenant.databaseStatus === 'LINKING') return reply.code(409).send({ error: 'A database link is already in progress for this client.' })
   if (tenant.databaseStatus === 'ACTIVE') return reply.code(409).send({ error: 'This client already has a linked database. Use the migration process before replacing it.' })
+  // Um banco, um cliente. O fingerprint (HMAC de host+porta+banco, sem credencial)
+  // fica no campo unique databaseResourceId. Clientes vinculados antes desta
+  // proteção têm o campo nulo, então as URLs já vinculadas também são comparadas.
+  const fingerprint = databaseFingerprint(url, tokenSecret)
+  if (!fingerprint) return reply.code(400).send({ error: 'Não foi possível identificar o banco informado.' })
+  const otherTenants = await prisma.tenant.findMany({
+    where: { id: { not: tenant.id }, OR: [{ databaseResourceId: fingerprint }, { encryptedDatabaseUrl: { not: null } }] },
+    select: { databaseResourceId: true, encryptedDatabaseUrl: true },
+  })
+  for (const other of otherTenants) {
+    if (other.databaseResourceId === fingerprint) return reply.code(409).send({ error: 'Este banco já está vinculado a outro cliente.' })
+    if (other.encryptedDatabaseUrl) {
+      let otherFingerprint: string | undefined
+      try { otherFingerprint = databaseFingerprint(decryptDatabaseUrl(other.encryptedDatabaseUrl), tokenSecret) } catch { otherFingerprint = undefined }
+      if (otherFingerprint === fingerprint) return reply.code(409).send({ error: 'Este banco já está vinculado a outro cliente.' })
+    }
+  }
   if (input.copyLegacyData) {
     if (tenant.legacyImportKey && tenant.legacyImportKey !== 'legacy-data') return reply.code(409).send({ error: 'Legacy data is already reserved for another client.' })
     if (!tenant.legacyImportKey) {
@@ -2588,18 +2614,26 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
       if (owner?.id !== tenant.id) return reply.code(409).send({ error: 'Legacy data is already reserved for another client.' })
     }
   }
-  const claim = await prisma.tenant.updateMany({
-    where: {
-      id: tenant.id,
-      databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
-    },
-    data: {
-      databaseStatus: 'LINKING',
-      onboardingStatus: 'PROVISIONING',
-      onboardingStep: 3,
-      onboardingError: null,
-    },
-  })
+  let claim: { count: number }
+  try {
+    claim = await prisma.tenant.updateMany({
+      where: {
+        id: tenant.id,
+        databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
+      },
+      data: {
+        databaseStatus: 'LINKING',
+        // Reserva o banco já no claim: o unique impede dois vínculos simultâneos.
+        databaseResourceId: fingerprint,
+        onboardingStatus: 'PROVISIONING',
+        onboardingStep: 3,
+        onboardingError: null,
+      },
+    })
+  } catch (error) {
+    if ((error as { code?: string }).code === 'P2002') return reply.code(409).send({ error: 'Este banco já está vinculado a outro cliente.' })
+    throw error
+  }
   if (claim.count !== 1) return reply.code(409).send({ error: 'This client is already being linked or has an active database.' })
   try {
     await migrateTenantDatabase(url)
@@ -2608,6 +2642,12 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
       await client.$connect()
       if (input.copyLegacyData) await copyLegacyData(client, tenant)
       else {
+        // Banco já populado por outro estabelecimento não é reaproveitado em silêncio.
+        const existingUsers = await client.adminUser.findMany({ select: { id: true } })
+        const syncMarkers = await client.syncChange.findMany({ distinct: ['establishmentId'], select: { establishmentId: true } })
+        if (hasForeignTenantData(tenant.id, existingUsers.map((user: { id: string }) => user.id), syncMarkers.map((marker: { establishmentId: string }) => marker.establishmentId))) {
+          throw new Error('DATABASE_ALREADY_POPULATED: banco com dados de outro estabelecimento')
+        }
         await client.establishment.upsert({
           where: { id: 'establishment' },
           create: { id: 'establishment', name: tenant.businessName, phone: tenant.phone, serviceChargeRate: 0.1 },
@@ -2630,7 +2670,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
         where: { id: tenant.id },
         data: {
           databaseStatus: 'ACTIVE',
-          databaseResourceId: null,
+          databaseResourceId: fingerprint,
           encryptedDatabaseUrl: encryptDatabaseUrl(url),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
@@ -2657,6 +2697,9 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
     })
     await recordCrmAudit(tenant.id, 'database.link-failed', undefined, prisma, claims.crmEmail)
     app.log.error({ tenantId: tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database linking failed')
+    if (error instanceof Error && error.message.startsWith('DATABASE_ALREADY_POPULATED')) {
+      return reply.code(409).send({ error: 'Este banco já contém dados de outro estabelecimento e não foi vinculado.' })
+    }
     return reply.code(502).send({ error: 'Database linking failed. Check the Render resource and server logs, then retry.' })
   }
 })
@@ -2682,22 +2725,36 @@ app.post('/api/auth/login', async (request, reply) => {
   }
   const subscriptionActive = hasActiveSubscription(tenant)
   if (!subscriptionActive && !tenant.billingAlertMessage) return reply.code(402).send({ error: 'Assinatura vencida ou suspensa. Entre em contato com o suporte.' })
-  const mfaToken = createToken(MFA_TOKEN_KIND, tenant.id, tenant.authVersion)
-  if (!tenant.mfaEnabled || !tenant.mfaSecretEncrypted) {
-    return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: base32Encode(randomBytes(20)), tenantId: tenant.id, publicSlug: tenant.publicSlug }
+  if (isMfaEnrollmentOpen(tenant.mfaEnabled, tenant.mfaSecretEncrypted)) {
+    const secret = base32Encode(randomBytes(20))
+    const mfaSetupToken = createToken(MFA_SETUP_TOKEN_KIND, tenant.id, tenant.authVersion, undefined, undefined, { mfaSecretEncrypted: encryptDatabaseUrl(secret) })
+    return { mfaSetupRequired: true, mfaSetupToken, mfaSecret: secret, tenantId: tenant.id, publicSlug: tenant.publicSlug }
   }
-  return { mfaRequired: true, mfaToken, tenantId: tenant.id, publicSlug: tenant.publicSlug }
+  return { mfaRequired: true, mfaToken: createToken(MFA_VERIFY_TOKEN_KIND, tenant.id, tenant.authVersion), tenantId: tenant.id, publicSlug: tenant.publicSlug }
 
 })
 
 app.post('/api/auth/mfa/setup-confirm', async (request, reply) => {
-  const input = z.object({ mfaSetupToken: z.string().min(20), mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80), code: z.string().trim().regex(/^\d{6}$/) }).parse(request.body)
+  // mfaSecret é aceito só por compatibilidade e ignorado: vale o segredo que o
+  // servidor gerou e embutiu (criptografado) no token de setup.
+  const input = z.object({ mfaSetupToken: z.string().min(20), mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80).optional(), code: z.string().trim().regex(/^\d{6}$/) }).parse(request.body)
   const claims = verifyToken(input.mfaSetupToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND || !claims.tenantId) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
-  if (!verifyTotp(input.mfaSecret, input.code)) return reply.code(401).send({ error: 'Código MFA inválido.' })
+  if (!claims || claims.kind !== MFA_SETUP_TOKEN_KIND || !claims.tenantId || !claims.mfaSecretEncrypted) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  let mfaSecret: string
+  try {
+    mfaSecret = decryptDatabaseUrl(claims.mfaSecretEncrypted)
+  } catch {
+    return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  }
+  if (!verifyTotp(mfaSecret, input.code)) return reply.code(401).send({ error: 'Código MFA inválido.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
   if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion) return reply.code(401).send({ error: 'Conta inválida.' })
-  await prisma.tenant.update({ where: { id: tenant.id }, data: { mfaSecretEncrypted: encryptDatabaseUrl(input.mfaSecret), mfaEnabled: true } })
+  if (!isMfaEnrollmentOpen(tenant.mfaEnabled, tenant.mfaSecretEncrypted)) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+  const enrolled = await prisma.tenant.updateMany({
+    where: { id: tenant.id, OR: [{ mfaEnabled: false }, { mfaSecretEncrypted: null }] },
+    data: { mfaSecretEncrypted: claims.mfaSecretEncrypted, mfaEnabled: true },
+  })
+  if (enrolled.count !== 1) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
   const recoveryCodes = Array.from({ length: 10 }, () => randomBytes(5).toString('hex').toUpperCase())
   await prisma.mfaRecoveryCode.deleteMany({ where: { scope: 'tenant', subjectId: tenant.id } })
   await prisma.mfaRecoveryCode.createMany({ data: recoveryCodes.map((code) => ({ scope: 'tenant', subjectId: tenant.id, codeHash: createHmac('sha256', tokenSecret).update(code).digest('hex') })) })
@@ -2719,7 +2776,7 @@ app.post('/api/auth/mfa/verify', async (request, reply) => {
   const input = z.object({ mfaToken: z.string().min(20), code: z.string().trim().regex(/^(?:\d{6}|[A-F0-9]{10})$/) }).parse(request.body)
   if (!await persistentRateLimit(request, reply, `tenant-mfa:${request.ip}`, 10, 15 * 60 * 1000)) return
   const claims = verifyToken(input.mfaToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  if (!claims || claims.kind !== MFA_VERIFY_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
   if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion || !tenant.mfaEnabled || !tenant.mfaSecretEncrypted) return reply.code(409).send({ error: 'Configure o MFA antes de entrar.' })
   let verified = false

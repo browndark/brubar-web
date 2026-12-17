@@ -94,8 +94,9 @@ export async function authenticateTenant(email: string, password: string): Promi
     body: JSON.stringify({ email, password }),
     credentials: 'include',
   })
-  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; mfaRequired?: boolean; mfaSetupRequired?: boolean; mfaToken?: string; mfaSecret?: string; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
-  if (response.ok && (data.mfaRequired || data.mfaSetupRequired) && data.mfaToken) return { mfaRequired: true, mfaSetupRequired: Boolean(data.mfaSetupRequired), mfaToken: data.mfaToken, mfaSecret: data.mfaSecret }
+  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; mfaRequired?: boolean; mfaSetupRequired?: boolean; mfaToken?: string; mfaSetupToken?: string; mfaSecret?: string; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  const mfaChallengeToken = data.mfaToken ?? data.mfaSetupToken
+  if (response.ok && (data.mfaRequired || data.mfaSetupRequired) && mfaChallengeToken) return { mfaRequired: true, mfaSetupRequired: Boolean(data.mfaSetupRequired), mfaToken: mfaChallengeToken, mfaSecret: data.mfaSecret }
   if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
   tenantCsrfToken = data.csrfToken ?? ''
