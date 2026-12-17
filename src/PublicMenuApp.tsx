@@ -86,21 +86,6 @@ export default function PublicMenuApp({ slug, orderId }: { slug: string; orderId
     }
   }
 
-  async function completePublicOrder() {
-    if (!orderId || busy) return
-    setBusy(true); setError('')
-    try {
-      const response = await fetch(`${apiUrl}/api/public/${encodeURIComponent(slug)}/orders/${encodeURIComponent(orderId)}/complete`, { method: 'POST' })
-      const result = await response.json() as { status?: PublicOrderStatus; error?: string }
-      if (!response.ok) throw new Error(result.error ?? 'Não foi possível concluir o pedido.')
-      setOrderStatus(result.status ?? 'COMPLETED')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Não foi possível concluir o pedido.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   if (orderId) return <main className="public-page">
     <section className="public-card public-status-card">
       <div className="public-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div>
@@ -110,7 +95,7 @@ export default function PublicMenuApp({ slug, orderId }: { slug: string; orderId
       <div className={`public-status status-${(orderStatus ?? 'RECEIVED').toLowerCase()}`}><Clock3 size={22} /><strong>{orderStatus ? statusLabels[orderStatus] : 'Consultando pedido...'}</strong></div>
       {!!orderItems.length && <div className="public-order-items">{orderItems.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><strong>{formatCurrency(item.priceCents * item.quantity)}</strong></div>)}</div>}
       {orderStatus && <p className="public-total">Total: <strong>{formatCurrency(orderTotal)}</strong></p>}
-      {orderStatus === 'READY' && <button className="confirm-button" type="button" disabled={busy} onClick={() => void completePublicOrder()}>{busy ? 'Concluindo...' : 'Recebi meu pedido'}</button>}
+      {orderStatus === 'READY' && <p className="public-hint">Seu pedido está pronto. A equipe do estabelecimento faz a entrega e conclui o pedido.</p>}
       {orderStatus === 'COMPLETED' && <p className="public-hint">Pedido concluído e enviado ao histórico.</p>}
       <p className="public-hint">Esta página atualiza automaticamente. O pagamento e a entrega são combinados com o estabelecimento.</p>
     </section>
