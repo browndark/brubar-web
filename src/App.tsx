@@ -10,6 +10,7 @@ import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
+import { getLanguage, getLocale, initI18n, setLanguage, type AppLanguage } from './i18n'
 import './App.css'
 import './kitchen-drag.css'
 import './settings.css'
@@ -18,6 +19,8 @@ import './brand-splash.css'
 import './history.css'
 import './sync-offline.css'
 import './customer-account.css'
+
+initI18n()
 
 type View = 'tables' | 'orders' | 'menu' | 'kitchen' | 'history' | 'support' | 'profile' | 'settings'
 type AccountProfile = {
@@ -78,7 +81,7 @@ const makeId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
 const stampOrder = <T extends Order>(order: T): T & { updatedAt: string } => ({ ...order, updatedAt: new Date().toISOString() })
 const toOrderLines = (items: Order['items']) => items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents }))
 const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', '.')) * 100)
-const formatTime = (iso?: string | Date | null) => iso ? new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''
+const formatTime = (iso?: string | Date | null) => iso ? new Date(iso).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' }) : ''
 function elapsedLabel(openedAt: string | undefined, now: number) {
   if (!openedAt) return ''
   const minutes = Math.max(0, Math.floor(((now || Date.now()) - Date.parse(openedAt)) / 60000))
@@ -667,7 +670,7 @@ function App() {
     }
     await db.retentionPolicies.put(policy)
     await enqueueSync('RetentionPolicy', policy.establishmentId, 'UPDATE', policy)
-    showNotice(openComandas.length ? `Configurações salvas. Taxa de ${ratePercent.toLocaleString('pt-BR')}% aplicada a ${openComandas.length} comanda(s) aberta(s).` : 'Configurações e retenção salvas')
+    showNotice(openComandas.length ? `Configurações salvas. Taxa de ${ratePercent.toLocaleString(getLocale())}% aplicada a ${openComandas.length} comanda(s) aberta(s).` : 'Configurações e retenção salvas')
   }
   async function confirmPixPassword(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -777,14 +780,14 @@ function App() {
             {notificationError && <p className="notification-error" role="alert">{notificationError}</p>}
             {!notifications.length && !notificationError && <p className="notification-empty">Você não tem notificações.</p>}
             <div className="notification-list">{notifications.map((notification) => <article className={!notification.readAt ? 'is-unread' : ''} key={notification.id}>
-              <div><strong>{notification.title}</strong><time>{new Date(notification.createdAt).toLocaleString('pt-BR')}</time></div>
+              <div><strong>{notification.title}</strong><time>{new Date(notification.createdAt).toLocaleString(getLocale())}</time></div>
               <p>{notification.message}</p>
               {!notification.readAt && <button type="button" onClick={() => void markNotificationRead(notification)}>Marcar como lida</button>}
             </article>)}</div>
           </section>}
         </div>}
         <div className="mini-avatar">{authenticatedUser.name.slice(0, 1).toUpperCase()}</div></div></header>
-      {accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div><small>Enviado em {accountProfile.tenant.billingAlertCreatedAt ? new Date(accountProfile.tenant.billingAlertCreatedAt).toLocaleString('pt-BR') : 'data não informada'} · Para dúvidas, fale com o Brubar.</small></section>}
+      {accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div><small>Enviado em {accountProfile.tenant.billingAlertCreatedAt ? new Date(accountProfile.tenant.billingAlertCreatedAt).toLocaleString(getLocale()) : 'data não informada'} · Para dúvidas, fale com o Brubar.</small></section>}
       {view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} orders={orders} checkoutOrders={checkoutOrders} clock={clock} onNew={() => setTableFormOpen(true)} onOpen={openTable} onQr={setQrTable} />}
       {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
       {view === 'menu' && <MenuView products={products} query={query} onQuery={setQuery} onNew={() => { setEditingProduct(undefined); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} />}
@@ -917,7 +920,7 @@ function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tab
           <div>
             <strong>{table?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong>
             <span>{order.items.reduce((sum, item) => sum + item.quantity, 0)} itens · {description} · aberta às {formatTime(order.openedAt)}</span>
-            {order.closedAt && <small>Encerrada em {new Date(order.closedAt).toLocaleString('pt-BR')}</small>}
+            {order.closedAt && <small>Encerrada em {new Date(order.closedAt).toLocaleString(getLocale())}</small>}
             {payment?.method === 'CASH' && <small>Recebido {formatCurrency(payment.receivedCents ?? 0)} · Troco {formatCurrency(payment.changeCents ?? 0)}</small>}
             {review && <small className="order-review">Avaliação do cliente: <b>{starsLabel(review.rating)} {review.rating}/5</b>{review.comment ? ` — “${review.comment}”` : ''}</small>}
           </div>
@@ -945,7 +948,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   const [comparisonYear, setComparisonYear] = useState(new Date().getFullYear())
   const summary = buildDailyHistorySummary(orders, selectedDate)
   const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
-  const dateLabel = selectedDate ? new Date(`${selectedDate}T12:00:00`).toLocaleDateString('pt-BR', { dateStyle: 'long' }) : ''
+  const dateLabel = selectedDate ? new Date(`${selectedDate}T12:00:00`).toLocaleDateString(getLocale(), { dateStyle: 'long' }) : ''
   const periodSummary = buildPeriodHistorySummary(orders, fromDate, toDate)
   const paymentByOrder = new Map(payments.map((payment) => [payment.orderId, payment]))
   const filteredOrders = periodSummary.orders.filter((order) => {
@@ -995,7 +998,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         <article><span>Pedidos vendidos/finalizados</span><strong>{summary.salesOrders.length}</strong></article>
         <article><span>Ticket médio</span><strong>{formatCurrency(summary.averageTicketCents)}</strong></article>
         <article><span>Cancelamentos</span><strong>{summary.canceledOrders.length}</strong></article>
-        <article><span>Avaliação média do cliente</span><strong>{(() => { const rated = periodSummary.orders.flatMap((order) => { const review = reviewByOrder.get(order.id); return review ? [review.rating] : [] }); return rated.length ? `${starsLabel(Math.round(rated.reduce((sum, rating) => sum + rating, 0) / rated.length))} ${(rated.reduce((sum, rating) => sum + rating, 0) / rated.length).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}/5 · ${rated.length}` : 'Sem avaliações' })()}</strong></article>
+        <article><span>Avaliação média do cliente</span><strong>{(() => { const rated = periodSummary.orders.flatMap((order) => { const review = reviewByOrder.get(order.id); return review ? [review.rating] : [] }); return rated.length ? `${starsLabel(Math.round(rated.reduce((sum, rating) => sum + rating, 0) / rated.length))} ${(rated.reduce((sum, rating) => sum + rating, 0) / rated.length).toLocaleString(getLocale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })}/5 · ${rated.length}` : 'Sem avaliações' })()}</strong></article>
       </div>
       <div className="history-comparison">
         <div><strong>Comparação anual</strong><label>Ano<select value={comparisonYear} onChange={(event) => setComparisonYear(Number(event.target.value))}>{[comparisonYear - 2, comparisonYear - 1, comparisonYear].map((year) => <option key={year} value={year}>{year}</option>)}</select></label></div>
@@ -1016,13 +1019,13 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
               const paymentMethod = order.paymentMethod ?? payment?.method
               const amount = order.totalCents ?? 0
               return <tr key={order.id}>
-                <td>{new Date(historyDate(order)).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</td>
+                <td>{new Date(historyDate(order)).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' })}</td>
                 <td>{table?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}<br /><small>aberta às {formatTime(order.openedAt)}{order.closedAt ? ` · paga às ${formatTime(order.closedAt)}` : ''}</small></td>
                 <td>{order.items.reduce((sum, item) => sum + item.quantity, 0)}</td>
                 <td><span className={`history-status ${canceled ? 'is-canceled' : ''}`}>{description}</span></td>
                 <td>{paymentMethod ? methodLabel[paymentMethod as PaymentMethod] ?? paymentMethod : '—'}</td>
                 <td>{formatCurrency(amount)}</td>
-                <td>{review ? <div className="history-review"><strong>{starsLabel(review.rating)} {review.rating}/5</strong><span>{review.comment ? `“${review.comment}”` : 'Sem comentário'}</span><small>{new Date(review.createdAt).toLocaleString('pt-BR')}</small></div> : '—'}</td>
+                <td>{review ? <div className="history-review"><strong>{starsLabel(review.rating)} {review.rating}/5</strong><span>{review.comment ? `“${review.comment}”` : 'Sem comentário'}</span><small>{new Date(review.createdAt).toLocaleString(getLocale())}</small></div> : '—'}</td>
               </tr>
             })}</tbody>
           </table>
@@ -1081,7 +1084,7 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
             setDropTargetStatus(undefined)
           }}
         >
-          <div className="kitchen-card-head"><strong>{tables.find((table) => table.id === effectiveTableId(order))?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong><span>{new Date(order.openedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span></div>
+          <div className="kitchen-card-head"><strong>{tables.find((table) => table.id === effectiveTableId(order))?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong><span>{new Date(order.openedAt).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' })}</span></div>
           {order.items.length === 0 ? <p className="kitchen-empty">Sem itens lançados</p> : order.items.map((item) => <div className="kitchen-item" key={item.id}><span>{item.quantity}x {item.name}</span>{item.notes && <small>{item.notes}</small>}</div>)}
           {!['COMPLETED', 'CANCELED'].includes(status) && <>
             <button className="next-status" onClick={() => onStatus(order, nextStatus)}>{status === 'RECEIVED' ? 'Começar preparo' : status === 'PREPARING' ? 'Marcar pronto' : 'Finalizar pedido'} <Check size={15} /></button>
@@ -1295,6 +1298,8 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
         <div className="settings-grid">
           <label>Tema<select name="theme" defaultValue={appearance.theme} onChange={(event) => { document.documentElement.dataset.brubarTheme = event.currentTarget.value }}><option value="light">Claro</option><option value="dark">Escuro</option></select></label>
           <label>Contraste<select name="contrast" defaultValue={appearance.contrast} onChange={(event) => { document.documentElement.dataset.brubarContrast = event.currentTarget.value }}><option value="standard">Padrão</option><option value="high">Alto contraste</option></select></label>
+          <label>Idioma<select name="language" defaultValue={getLanguage()} onChange={(event) => setLanguage(event.currentTarget.value as AppLanguage)}><option value="pt-BR">Português (Brasil)</option><option value="en">English</option></select></label>
+          <p className="settings-info full-field">O idioma vale somente para este dispositivo e não altera a conta nem outros usuários.</p>
           <label className="full-field">Brilho <strong className="range-value">{Math.min(100, Math.max(50, appearance.brightness))}%</strong><input name="brightness" type="range" min="50" max="100" defaultValue={Math.min(100, Math.max(50, appearance.brightness))} onChange={(event) => { document.documentElement.style.setProperty('--brubar-brightness', String(Number(event.currentTarget.value) / 100)); const label = event.currentTarget.parentElement?.querySelector('.range-value'); if (label) label.textContent = `${event.currentTarget.value}%` }} /></label>
           <label className="startup-audio-setting full-field"><span><strong>Som de abertura</strong><small>Silencie a animação inicial do aplicativo.</small></span><input name="startupSound" type="checkbox" defaultChecked={localStorage.getItem('brubar-startup-sound') !== 'off'} /></label>
         </div>
@@ -1322,7 +1327,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
 }
 
 function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: { profile?: AccountProfile; busy: boolean; error: string; onPlanChange: (planName: string) => void; onCancel: (reason: string) => void }) {
-  if (!profile) return <section className="module-page subscription-page"><header className="subscription-heading"><div><p className="eyebrow">MINHA ASSINATURA</p><h2>Minha assinatura</h2><p>Planos disponíveis neste dispositivo.</p></div><div className="subscription-status-chip status-trial"><span>Situação</span><strong>Local</strong></div></header>{error && <p className="account-action-error" role="alert">{error}</p>}<div className="subscription-cards">{SUBSCRIPTION_PLANS.map((plan, index) => <article className={`subscription-card${plan.name === 'Essencial' ? ' is-current' : ''}`} key={plan.name}>{plan.name === 'Essencial' && <span className="subscription-ribbon">Plano atual</span>}<div className="subscription-plan-title"><span>{index === 0 ? '✦' : index === 1 ? '↗' : '♛'}</span><h3>{plan.name}</h3></div><p>{plan.description}</p><div className="subscription-price">{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div><ul>{plan.features.map((feature) => <li key={feature.key}>{feature.status === 'AVAILABLE' ? <Check size={16} /> : <span aria-hidden="true">◯</span>}<span>{feature.name}</span></li>)}</ul></article>)}</div></section>
+  if (!profile) return <section className="module-page subscription-page"><header className="subscription-heading"><div><p className="eyebrow">MINHA ASSINATURA</p><h2>Minha assinatura</h2><p>Planos disponíveis neste dispositivo.</p></div><div className="subscription-status-chip status-trial"><span>Situação</span><strong>Local</strong></div></header>{error && <p className="account-action-error" role="alert">{error}</p>}<div className="subscription-cards">{SUBSCRIPTION_PLANS.map((plan, index) => <article className={`subscription-card${plan.name === 'Essencial' ? ' is-current' : ''}`} key={plan.name}>{plan.name === 'Essencial' && <span className="subscription-ribbon">Plano atual</span>}<div className="subscription-plan-title"><span>{index === 0 ? '✦' : index === 1 ? '↗' : '♛'}</span><h3>{plan.name}</h3></div><p>{plan.description}</p><div className="subscription-price">{new Intl.NumberFormat(getLocale(), { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div><ul>{plan.features.map((feature) => <li key={feature.key}>{feature.status === 'AVAILABLE' ? <Check size={16} /> : <span aria-hidden="true">◯</span>}<span>{feature.name}</span></li>)}</ul></article>)}</div></section>
   const tenant = profile.tenant
   const currentDate = tenant.nextDueAt ?? tenant.trialEndsAt
   const currentStatus = tenant.subscriptionStatus === 'ACTIVE' ? 'Ativa' : tenant.subscriptionStatus === 'TRIAL' ? 'Em período de teste' : tenant.subscriptionStatus === 'PAST_DUE' ? 'Pagamento pendente' : tenant.subscriptionStatus === 'SUSPENDED' ? 'Suspensa' : tenant.subscriptionStatus === 'CANCELED' ? 'Cancelada' : tenant.subscriptionStatus
@@ -1349,7 +1354,7 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
       <div className={`subscription-status-chip status-${tenant.subscriptionStatus.toLowerCase()}`}><span>Situação</span><strong>{currentStatus}</strong></div>
     </header>
     {profile.pendingPlanChangeRequest && <div className="subscription-notice" role="status"><strong>Alteração registrada</strong><span>Seu plano solicitado está registrado no CRM e será atualizado pela equipe.</span></div>}
-    {tenant.cancellationRequestedAt && <div className="subscription-notice cancellation-pending" role="status"><strong>Cancelamento solicitado</strong><span>Solicitado em {new Date(tenant.cancellationRequestedAt).toLocaleDateString('pt-BR')}. O acesso permanece ativo até o Brubar confirmar.</span></div>}
+    {tenant.cancellationRequestedAt && <div className="subscription-notice cancellation-pending" role="status"><strong>Cancelamento solicitado</strong><span>Solicitado em {new Date(tenant.cancellationRequestedAt).toLocaleDateString(getLocale())}. O acesso permanece ativo até o Brubar confirmar.</span></div>}
     {error && <p className="account-action-error" role="alert">{error}</p>}
     <section className="subscription-access">
       <div className="subscription-detail-heading"><div><p className="eyebrow">SEU PLANO</p><h3>Acesso disponível neste plano</h3></div><span>{tenant.planName}</span></div>
@@ -1368,9 +1373,9 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
       <article className="subscription-current-card">
         <span>Plano contratado</span>
         <h3>{tenant.planName}</h3>
-        <strong>{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(tenant.monthlyAmountCents / 100)}<small>/mês</small></strong>
+        <strong>{new Intl.NumberFormat(getLocale(), { style: 'currency', currency: 'BRL' }).format(tenant.monthlyAmountCents / 100)}<small>/mês</small></strong>
         <div className="subscription-overview-grid">
-          <div><span>Renovação</span><b>{currentDate ? new Date(currentDate).toLocaleDateString('pt-BR') : 'Não definida'}</b></div>
+          <div><span>Renovação</span><b>{currentDate ? new Date(currentDate).toLocaleDateString(getLocale()) : 'Não definida'}</b></div>
           <div><span>Situação</span><b>{currentStatus}</b></div>
           <div><span>Limite de usuários</span><b>{tenant.plan?.maxUsers === 0 ? 'Ilimitado' : tenant.plan?.maxUsers ? `Até ${tenant.plan.maxUsers}` : 'Não definido'}</b></div>
         </div>
@@ -1378,7 +1383,7 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
       <article className="subscription-trial-card">
         <span>{trialActive ? 'Período de teste ativo' : tenant.subscriptionStatus === 'TRIAL' ? 'Período de teste encerrado' : 'Cobrança da assinatura'}</span>
         {trialActive ? <h3>{trialDaysRemaining} dia{trialDaysRemaining === 1 ? '' : 's'} restante{trialDaysRemaining === 1 ? '' : 's'}</h3> : <h3>{tenant.subscriptionStatus === 'TRIAL' ? 'Sem período ativo' : currentStatus}</h3>}
-        <p>{tenant.trialEndsAt ? `Término em ${new Date(tenant.trialEndsAt).toLocaleDateString('pt-BR')}.` : 'Não há período de teste configurado.'} Durante o teste não é necessário criar cobrança automática.</p>
+        <p>{tenant.trialEndsAt ? `Término em ${new Date(tenant.trialEndsAt).toLocaleDateString(getLocale())}.` : 'Não há período de teste configurado.'} Durante o teste não é necessário criar cobrança automática.</p>
       </article>
     </div>
 
@@ -1395,7 +1400,7 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
           {isRecommended && <span className="subscription-ribbon is-popular">Plano recomendado</span>}
           <div className="subscription-plan-title"><span>{index === 0 ? '✦' : index === 1 ? '↗' : '♛'}</span><h3>{plan.name}</h3></div>
           <p>{plan.description}</p>
-          <div className="subscription-price">{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div>
+          <div className="subscription-price">{new Intl.NumberFormat(getLocale(), { style: 'currency', currency: 'BRL' }).format(plan.monthlyAmountCents / 100)}<small>/mês</small></div>
           <p className="subscription-user-limit">{plan.maxUsers === 0 ? 'Usuários ilimitados' : `Até ${plan.maxUsers} usuário${plan.maxUsers === 1 ? '' : 's'}`}</p>
           <ul>{plan.features.map((feature) => <li key={feature.key} className={feature.status !== 'AVAILABLE' ? 'future-feature' : ''}>{feature.status === 'AVAILABLE' ? <Check size={16} /> : <span aria-hidden="true">◷</span>}<span>{feature.name}{feature.status === 'FUTURE' ? ' — em breve' : feature.status === 'DISABLED' ? ' — indisponível' : ''}</span></li>)}</ul>
           <button type="button" className={isRecommended ? 'subscription-upgrade primary' : 'subscription-upgrade'} disabled={busy || isCurrent || Boolean(profile.pendingPlanChangeRequest)} onClick={() => onPlanChange(plan.name)}>
@@ -1424,11 +1429,11 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
     <section className="subscription-detail-card subscription-payments">
       <div className="subscription-detail-heading"><div><p className="eyebrow">FINANCEIRO</p><h3>Histórico de pagamentos</h3></div><span>{profile.payments.length} registro(s)</span></div>
       {profile.payments.length ? <div className="subscription-payment-list">{profile.payments.map((payment) => <article key={payment.id}>
-        <div><strong>{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(payment.amountCents / 100)}</strong><span>{payment.method} · {payment.provider} · {payment.status}</span></div>
-        <div><span>Pago em</span><strong>{new Date(payment.paidAt).toLocaleDateString('pt-BR')}</strong></div>
-        <div><span>Período válido até</span><strong>{payment.periodEndsAt ? new Date(payment.periodEndsAt).toLocaleDateString('pt-BR') : 'Não informado'}</strong></div>
+        <div><strong>{new Intl.NumberFormat(getLocale(), { style: 'currency', currency: 'BRL' }).format(payment.amountCents / 100)}</strong><span>{payment.method} · {payment.provider} · {payment.status}</span></div>
+        <div><span>Pago em</span><strong>{new Date(payment.paidAt).toLocaleDateString(getLocale())}</strong></div>
+        <div><span>Período válido até</span><strong>{payment.periodEndsAt ? new Date(payment.periodEndsAt).toLocaleDateString(getLocale()) : 'Não informado'}</strong></div>
         {payment.reference && <small>Ref.: {payment.reference}</small>}
-        {payment.prorationCents > 0 && <small>Proporcional: {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(payment.prorationCents / 100)}</small>}
+        {payment.prorationCents > 0 && <small>Proporcional: {new Intl.NumberFormat(getLocale(), { style: 'currency', currency: 'BRL' }).format(payment.prorationCents / 100)}</small>}
       </article>)}</div> : <p className="subscription-empty-payment">Nenhum pagamento registrado pela equipe Brubar.</p>}
     </section>
 
@@ -1475,7 +1480,7 @@ function OrderDrawer({ table, comandas, activeOrder, products, totalCents, clock
       <div className="order-summary-head"><span>Comanda de {comandaLabel(activeOrder)}</span><span>{activeOrder.items.reduce((sum, item) => sum + item.quantity, 0)} itens</span></div>
       {activeOrder.items.length === 0 ? <div className="empty-order"><ReceiptText size={27} /><span>Comanda vazia</span><small>Toque em um produto para adicionar</small></div> : activeOrder.items.map((item) => <div className="order-line" key={item.id}><div><strong>{item.quantity}x {item.name}</strong><span>{formatCurrency(item.priceCents * item.quantity)}</span></div><div className="quantity-control"><button onClick={() => onQuantity(item.id, -1)} aria-label={`Diminuir ${item.name}`}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.id, 1)} aria-label={`Aumentar ${item.name}`}>+</button></div></div>)}
       <div className="total-line"><span>Total sem taxa</span><strong>{formatCurrency(totalCents)}</strong></div>
-      <p className="drawer-tax-note">Taxa de serviço de {(activeOrder.serviceChargeRate * 100).toLocaleString('pt-BR')}% é opcional e decidida no fechamento desta comanda.</p>
+      <p className="drawer-tax-note">Taxa de serviço de {(activeOrder.serviceChargeRate * 100).toLocaleString(getLocale())}% é opcional e decidida no fechamento desta comanda.</p>
       <button className="checkout-button" disabled={!activeOrder.items.length} onClick={onCheckout}><CreditCard size={18} /> Fechar comanda de {comandaLabel(activeOrder)}</button>
     </div>
   </section>
@@ -1507,6 +1512,6 @@ function TableQrModal({ table, comandas, clock, onClose }: { table: VenueTable; 
   </div>
 }
 
-function CheckoutModal({ order, establishment, tableName, onClose, onConfirm }: { order: Order; establishment: Establishment; tableName?: string; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; const pixPayload = method === 'PIX' && establishment.appearance?.pixKey ? buildPixPayload({ key: establishment.appearance.pixKey, receiverName: establishment.appearance.pixReceiverName || establishment.name, city: establishment.appearance.pixCity || 'Brasil', amountCents: total, txid: `BRUBAR${order.id}` }) : null; const [pixCopied, setPixCopied] = useState(false); return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString('pt-BR')}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'PIX' && (pixPayload ? <div className="pix-checkout"><QRCodeSVG value={pixPayload} size={190} includeMargin /><div><strong>Pix de {formatCurrency(total)}</strong><span>Cliente escaneia e paga o valor exato desta comanda. Confira o recebimento no banco antes de confirmar.</span><button type="button" className="small-action" onClick={() => { void navigator.clipboard?.writeText(pixPayload); setPixCopied(true) }}><Copy size={14} /> {pixCopied ? 'Código copiado' : 'Copiar código Pix (copia e cola)'}</button></div></div> : <p className="pix-missing">Nenhuma chave Pix cadastrada. Cadastre em Configurações &gt; Recebimento por Pix para gerar o QR Code com o valor da comanda.</p>)}{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado no Brubar. Este comprovante de comanda não tem valor fiscal; emita a NFC-e pelo emissor fiscal quando exigida. Dados de cartão não são armazenados.</p></div></div> }
+function CheckoutModal({ order, establishment, tableName, onClose, onConfirm }: { order: Order; establishment: Establishment; tableName?: string; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; const pixPayload = method === 'PIX' && establishment.appearance?.pixKey ? buildPixPayload({ key: establishment.appearance.pixKey, receiverName: establishment.appearance.pixReceiverName || establishment.name, city: establishment.appearance.pixCity || 'Brasil', amountCents: total, txid: `BRUBAR${order.id}` }) : null; const [pixCopied, setPixCopied] = useState(false); return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString(getLocale())}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'PIX' && (pixPayload ? <div className="pix-checkout"><QRCodeSVG value={pixPayload} size={190} includeMargin /><div><strong>Pix de {formatCurrency(total)}</strong><span>Cliente escaneia e paga o valor exato desta comanda. Confira o recebimento no banco antes de confirmar.</span><button type="button" className="small-action" onClick={() => { void navigator.clipboard?.writeText(pixPayload); setPixCopied(true) }}><Copy size={14} /> {pixCopied ? 'Código copiado' : 'Copiar código Pix (copia e cola)'}</button></div></div> : <p className="pix-missing">Nenhuma chave Pix cadastrada. Cadastre em Configurações &gt; Recebimento por Pix para gerar o QR Code com o valor da comanda.</p>)}{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado no Brubar. Este comprovante de comanda não tem valor fiscal; emita a NFC-e pelo emissor fiscal quando exigida. Dados de cartão não são armazenados.</p></div></div> }
 
 export default App
