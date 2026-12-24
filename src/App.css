@@ -7,3 +7,38 @@
 @media(max-width:700px){.module-page{padding-top:24px}.module-toolbar{gap:14px;flex-direction:column}.menu-controls{align-items:stretch;flex-direction:column}.menu-search{width:100%}.kitchen-board{grid-template-columns:1fr}.order-card{align-items:flex-start;flex-wrap:wrap}.order-card>b{margin-left:auto}.small-action{width:100%}}
 .cash-fields{display:flex;align-items:end;gap:14px;margin:0 25px 18px;padding:13px;border:1px solid #ffd9be;border-radius:9px;background:var(--cream)}.cash-fields label{display:grid;flex:1;gap:6px;color:#68757a;font-size:10px;font-weight:700}.cash-fields input{padding:9px;border:1px solid #e8cbb8;border-radius:7px;background:#fff;outline:0;font-size:12px}.cash-fields strong{padding-bottom:10px;color:var(--green);font-size:12px}.cash-fields strong.missing-cash{color:#ef4444}.payment-options{grid-template-columns:repeat(3,1fr)}.review-modal{width:min(460px,100%);padding:34px 30px 26px;border-radius:17px;background:#fff;text-align:center;box-shadow:0 20px 60px #161a1d30}.review-icon{display:grid;place-items:center;width:48px;height:48px;margin:0 auto 17px;border-radius:14px;background:var(--cream);color:var(--orange);font-size:25px}.review-modal h2{margin:0;font:800 23px Manrope,sans-serif;letter-spacing:-.04em}.review-lead{margin:9px auto 20px;max-width:330px;color:var(--muted);font-size:12px;line-height:1.5}.stars{display:flex;justify-content:center;gap:7px;margin-bottom:23px}.stars button{padding:0;border:0;background:transparent;color:#dfe3e2;font-size:35px;line-height:1}.stars button.filled{color:#ffb11b}.review-comment{display:grid;gap:8px;margin-bottom:17px;color:#68757a;text-align:left;font-size:11px;font-weight:700}.review-comment textarea{resize:vertical;padding:11px;border:1px solid var(--line);border-radius:8px;outline:0;color:var(--ink);font:12px 'DM Sans',sans-serif}.review-comment textarea:focus{border-color:var(--orange);box-shadow:0 0 0 3px #ff6b0016}.review-modal .confirm-button{width:100%;padding:13px}.review-modal .confirm-button:disabled{cursor:not-allowed;opacity:.4}.skip-review{margin-top:14px;border:0;background:transparent;color:#9ca6a9;font-size:11px}
 .service-toggle{width:100%;margin:10px 0;padding:10px;border:1px dashed #cbd5e1;border-radius:10px;background:transparent;cursor:pointer;font-weight:600}
+
+/* Sessão de atendimento por mesa: QR próprio, comandas separadas e avaliação no histórico */
+.table-card{padding:0;overflow:hidden}
+.table-card-main{display:flex;flex-direction:column;align-items:flex-start;flex:1;width:100%;padding:17px 17px 10px;border:0;background:transparent;color:inherit;text-align:left}
+.table-meta span{display:inline-flex;align-items:center;gap:4px}
+.table-qr-button{display:flex;align-items:center;justify-content:center;gap:7px;width:calc(100% - 24px);margin:0 12px 12px;padding:9px;border:1px solid #ffd2b3;border-radius:8px;background:#fff7ed;color:#d85d00;font-size:11px;font-weight:700}
+.table-qr-button:hover{background:#ffead6}
+.drawer-header-actions{display:flex;gap:8px}
+.comanda-list{display:flex;gap:8px;padding:0 25px 14px;overflow-x:auto}
+.comanda-chip{display:grid;gap:3px;flex:none;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);text-align:left}
+.comanda-chip strong{font-size:12px}
+.comanda-chip span{color:var(--muted);font-size:10px}
+.comanda-chip.selected{border-color:var(--orange);background:var(--cream);box-shadow:inset 0 0 0 1px var(--orange)}
+.comanda-new{display:flex;align-items:center;gap:6px;color:#d85d00;font-size:11px;font-weight:700}
+.drawer-tax-note{margin:-6px 0 12px;color:var(--muted);font-size:10px;line-height:1.45}
+.table-qr-modal{width:min(460px,100%);max-height:92vh;overflow:auto;border-radius:16px;background:#fff;box-shadow:0 20px 60px #161a1d30}
+.table-qr-body{display:grid;justify-items:center;gap:12px;padding:22px 25px 26px;text-align:center}
+.table-qr-session{display:flex;align-items:flex-start;gap:7px;margin:0;padding:11px 12px;border-radius:9px;background:#fff7ed;color:#8a5a32;font-size:11px;line-height:1.5;text-align:left}
+.table-qr-session svg{flex:none;margin-top:1px}
+.table-qr-name{font:800 20px Manrope,sans-serif}
+.table-qr-hint{color:var(--muted);font-size:11px}
+.table-qr-body a{max-width:100%;overflow-wrap:anywhere;color:#d85d00;font-size:10px}
+.table-qr-actions{display:flex;gap:9px;flex-wrap:wrap;justify-content:center}
+.table-qr-actions button{display:flex;align-items:center;gap:7px;padding:10px 13px;border:1px solid #ffd2b3;border-radius:8px;background:#fff7ed;color:#d85d00;font-size:11px;font-weight:700}
+.order-review{color:#8a5a32!important;line-height:1.5}
+.history-review{display:grid;gap:3px;min-width:180px}
+.history-review strong{color:#d85d00}
+.history-review span{white-space:normal;line-height:1.45}
+.history-review small{color:var(--muted)}
+@media print{
+  body *{visibility:hidden}
+  .qr-print-area,.qr-print-area *{visibility:visible}
+  .qr-print-area{position:fixed;inset:0;width:100%;max-height:none;box-shadow:none}
+  .qr-print-area .icon-button,.table-qr-actions{display:none}
+}

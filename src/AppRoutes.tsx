@@ -4,7 +4,6 @@ import TenantPasswordSetup from './TenantPasswordSetup.tsx'
 import CrmProfileSetup from './CrmProfileSetup.tsx'
 import SupportSession from './SupportSession.tsx'
 import PublicMenuApp from './PublicMenuApp.tsx'
-import TenantQrCodeView from './TenantQrCodeView.tsx'
 import PrivacyPolicyPage from './PrivacyPolicyPage.tsx'
 import './app-shortcuts.css'
 import './public-menu.css'
@@ -22,9 +21,7 @@ export default function AppRoutes() {
           ? <TenantPasswordSetup />
           : window.location.pathname === '/acesso-suporte'
             ? <SupportSession />
-            : window.location.pathname === '/qr'
-              ? <TenantQrCodeView />
-              : pathParts[0] === 'menu' && pathParts[1]
+            : pathParts[0] === 'menu' && pathParts[1]
                 ? <PublicMenuApp slug={decodeURIComponent(pathParts[1])} />
                 : pathParts[0] === 'pedido' && pathParts[1] && pathParts[2]
                   ? <PublicMenuApp slug={decodeURIComponent(pathParts[1])} orderId={decodeURIComponent(pathParts[2])} />

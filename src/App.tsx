@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { Bell, Check, ChevronLeft, Coffee, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, WifiOff, X } from 'lucide-react'
+import { Bell, Check, ChevronLeft, Clock3, Coffee, Copy, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, Printer, QrCode, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, WifiOff, X } from 'lucide-react'
+import { QRCodeSVG } from 'qrcode.react'
 import { calculateCheckout, formatCurrency } from './domain/finance'
-import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display'
+import { comandaLabel, effectiveTableId, isKitchenVisible, isOrderOpenForCheckout, isQrOrder, orderSubtotalCents } from './domain/order-display'
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
-import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
+import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
 import './App.css'
@@ -76,6 +77,15 @@ const makeId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
 const stampOrder = <T extends Order>(order: T): T & { updatedAt: string } => ({ ...order, updatedAt: new Date().toISOString() })
 const toOrderLines = (items: Order['items']) => items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents }))
 const parsePriceCents = (value: string) => Math.round(Number(value.replace(',', '.')) * 100)
+const formatTime = (iso?: string | Date | null) => iso ? new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''
+function elapsedLabel(openedAt: string | undefined, now: number) {
+  if (!openedAt) return ''
+  const minutes = Math.max(0, Math.floor(((now || Date.now()) - Date.parse(openedAt)) / 60000))
+  if (minutes < 1) return 'agora'
+  if (minutes < 60) return `${minutes} min`
+  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}`
+}
+const starsLabel = (rating: number) => '★'.repeat(rating) + '☆'.repeat(Math.max(0, 5 - rating))
 const authUserKey = 'brubar-authenticated-user'
 const accountApiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
 const dayInMilliseconds = 24 * 60 * 60 * 1000
@@ -160,13 +170,14 @@ function App() {
   const [view, setView] = useState<View>(() => hasRestrictedSubscription() ? 'profile' : 'tables')
   const [clock, setClock] = useState(0)
   const [selectedTableId, setSelectedTableId] = useState<string>()
+  const [selectedOrderId, setSelectedOrderId] = useState<string>()
+  const [qrTable, setQrTable] = useState<VenueTable>()
   const [checkoutOpen, setCheckoutOpen] = useState(false)
   const [tableFormOpen, setTableFormOpen] = useState(false)
   const [productFormOpen, setProductFormOpen] = useState(false)
   const [editingProduct, setEditingProduct] = useState<Product>()
   const [query, setQuery] = useState('')
   const [notice, setNotice] = useState('')
-  const [reviewOrder, setReviewOrder] = useState<Order>()
   const [authenticatedUser, setAuthenticatedUser] = useState<AdminUser | undefined>(storedUser)
   const [syncState, setSyncState] = useState<'offline' | 'syncing' | 'synced'>('offline')
   const [hasSyncSession, setHasSyncSession] = useState(hasTenantSession)
@@ -182,8 +193,12 @@ function App() {
   const supportMode = localStorage.getItem('brubar-support-mode') === 'true'
   const activeOrders = orders.filter((order) => isKitchenVisible(order, clock))
   const checkoutOrders = orders.filter(isOrderOpenForCheckout)
-  const activeOrder = checkoutOrders.find((order) => order.tableId === selectedTableId)
-  const totals = activeOrder ? calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }) : undefined
+  const tableComandas = checkoutOrders
+    .filter((order) => effectiveTableId(order) === selectedTableId)
+    .sort((left, right) => Date.parse(left.openedAt) - Date.parse(right.openedAt))
+  const activeOrder = tableComandas.find((order) => order.id === selectedOrderId) ?? tableComandas[0]
+  const selectedTable = tables.find((table) => table.id === selectedTableId)
+  const totals = activeOrder ? { subtotalCents: orderSubtotalCents(activeOrder), totalCents: orderSubtotalCents(activeOrder) } : undefined
 
   useEffect(() => { if (authenticatedUser) void db.users.put(authenticatedUser) }, [authenticatedUser])
   useEffect(() => {
@@ -404,16 +419,49 @@ function App() {
     showNotice('Estabelecimento criado. Cadastre seu primeiro produto e mesa.')
   }
 
-  async function openTable(table: VenueTable) {
-    const existing = checkoutOrders.find((item) => item.tableId === table.id)
-    if (!existing) { const order = stampOrder({ id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order); await db.transaction('rw', db.orders, db.venueTables, db.syncQueue, async () => { await db.orders.add(order); await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }); await enqueueSync('Order', order.id, 'CREATE', order); await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }) }) }
-    setSelectedTableId(table.id); setCheckoutOpen(false)
+  async function openTable(table: VenueTable, orderId?: string) {
+    const comandas = checkoutOrders.filter((item) => effectiveTableId(item) === table.id)
+    if (!comandas.length) {
+      const order = stampOrder({ id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order)
+      await db.transaction('rw', db.orders, db.venueTables, db.syncQueue, async () => {
+        await db.orders.add(order)
+        await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt, totalCents: 0 })
+        await enqueueSync('Order', order.id, 'CREATE', order)
+        await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt, totalCents: 0 })
+      })
+      setSelectedOrderId(order.id)
+    } else {
+      // Atendimento já em andamento (salão e/ou QR): mantém a hora de abertura da sessão.
+      const sessionOpenedAt = table.openedAt ?? comandas.map((item) => item.openedAt).sort()[0]
+      if (table.status === 'FREE' || table.status === 'CLOSED' || !table.openedAt) {
+        const totalCents = comandas.reduce((sum, item) => sum + orderSubtotalCents(item), 0)
+        await db.venueTables.update(table.id, { status: 'OCCUPIED', openedAt: sessionOpenedAt, totalCents })
+        await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', openedAt: sessionOpenedAt, totalCents })
+      }
+      setSelectedOrderId(orderId && comandas.some((item) => item.id === orderId) ? orderId : comandas[0].id)
+    }
+    setSelectedTableId(table.id); setCheckoutOpen(false); setView('tables')
+  }
+
+  async function newSalonComanda() {
+    if (!selectedTable) return
+    const existing = tableComandas.find((item) => !isQrOrder(item))
+    if (existing) { setSelectedOrderId(existing.id); return }
+    const openedAt = selectedTable.openedAt ?? new Date().toISOString()
+    const order = stampOrder({ id: makeId('order'), tableId: selectedTable.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order)
+    await db.transaction('rw', db.orders, db.venueTables, db.syncQueue, async () => {
+      await db.orders.add(order)
+      await db.venueTables.update(selectedTable.id, { status: 'OCCUPIED', openedAt })
+      await enqueueSync('Order', order.id, 'CREATE', order)
+      await enqueueSync('VenueTable', selectedTable.id, 'UPDATE', { ...selectedTable, status: 'OCCUPIED', openedAt })
+    })
+    setSelectedOrderId(order.id)
   }
 
   async function addTable(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); const form = event.currentTarget; const data = new FormData(form); const name = String(data.get('name') ?? '').trim(); if (!name) return
     const table: VenueTable = { id: makeId('table'), name, sector: String(data.get('sector') ?? '').trim() || 'Salão', status: 'FREE', totalCents: 0 }
-    await db.venueTables.add(table); await enqueueSync('VenueTable', table.id, 'CREATE', table); form.reset(); setTableFormOpen(false); showNotice(`${name} cadastrada com sucesso`)
+    await db.venueTables.add(table); await enqueueSync('VenueTable', table.id, 'CREATE', table); form.reset(); setTableFormOpen(false); showNotice(`${name} cadastrada. QR de atendimento criado.`); setQrTable(table)
   }
 
   async function saveProduct(event: SubmitEvent<HTMLFormElement>) {
@@ -423,8 +471,18 @@ function App() {
   }
 
   async function toggleProduct(product: Product) { const updated = { ...product, active: !product.active, updatedAt: new Date().toISOString() }; await db.products.put(updated); await enqueueSync('Product', product.id, 'UPDATE', updated); showNotice(updated.active ? 'Produto ativado' : 'Produto desativado') }
-  async function addProduct(product: Product) { if (!activeOrder) return; const found = activeOrder.items.find((item) => item.id === product.id); const items = found ? activeOrder.items.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item) : [...activeOrder.items, { ...product, quantity: 1 }]; const updatedOrder = stampOrder({ ...activeOrder, items }); await db.orders.update(activeOrder.id, { items, updatedAt: updatedOrder.updatedAt }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', updatedOrder); showNotice(`${product.name} adicionado`) }
-  async function changeQuantity(productId: string, delta: number) { if (!activeOrder) return; const items = activeOrder.items.map((item) => item.id === productId ? { ...item, quantity: item.quantity + delta } : item).filter((item) => item.quantity > 0); const updatedOrder = stampOrder({ ...activeOrder, items }); await db.orders.update(activeOrder.id, { items, updatedAt: updatedOrder.updatedAt }); await db.venueTables.update(activeOrder.tableId, { totalCents: calculateCheckout({ lines: toOrderLines(items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }).totalCents }); await enqueueSync('Order', activeOrder.id, 'UPDATE', updatedOrder) }
+  async function updateComandaItems(items: Order['items']) {
+    if (!activeOrder) return
+    const updatedOrder = stampOrder({ ...activeOrder, tableId: effectiveTableId(activeOrder), items, totalCents: orderSubtotalCents({ items, discountCents: activeOrder.discountCents }), productionStatus: activeOrder.productionStatus === 'COMPLETED' ? 'RECEIVED' as const : activeOrder.productionStatus, closedAt: undefined })
+    const tableTotal = tableComandas.reduce((sum, item) => sum + (item.id === activeOrder.id ? orderSubtotalCents(updatedOrder) : orderSubtotalCents(item)), 0)
+    await db.transaction('rw', db.orders, db.venueTables, db.syncQueue, async () => {
+      await db.orders.put(updatedOrder)
+      await db.venueTables.update(effectiveTableId(activeOrder), { totalCents: tableTotal })
+      await enqueueSync('Order', activeOrder.id, 'UPDATE', updatedOrder)
+    })
+  }
+  async function addProduct(product: Product) { if (!activeOrder) return; const found = activeOrder.items.find((item) => item.id === product.id); const items = found ? activeOrder.items.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item) : [...activeOrder.items, { ...product, quantity: 1 }]; await updateComandaItems(items); showNotice(`${product.name} adicionado à comanda de ${comandaLabel(activeOrder)}`) }
+  async function changeQuantity(productId: string, delta: number) { if (!activeOrder) return; const items = activeOrder.items.map((item) => item.id === productId ? { ...item, quantity: item.quantity + delta } : item).filter((item) => item.quantity > 0); await updateComandaItems(items) }
   async function updateProduction(order: Order, productionStatus: ProductionStatus) {
     const closedAt = ['COMPLETED', 'CANCELED'].includes(productionStatus) ? new Date().toISOString() : order.closedAt
     const updated = stampOrder({ ...order, productionStatus, status: productionStatus === 'CANCELED' ? 'CANCELED' as const : order.status, closedAt })
@@ -462,7 +520,9 @@ function App() {
   }
   async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number; serviceChargeRate?: number }) {
     if (!activeOrder) return
-    const rate = paymentInput.serviceChargeRate ?? activeOrder.serviceChargeRate; const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: rate }).totalCents
+    const tableId = effectiveTableId(activeOrder)
+    const rate = paymentInput.serviceChargeRate ?? 0
+    const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: rate }).totalCents
     const payment: Payment = {
       id: makeId('payment'),
       orderId: activeOrder.id,
@@ -472,17 +532,23 @@ function App() {
       changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents,
       createdAt: new Date().toISOString(),
     }
-    const paidOrder = stampOrder({ ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
-    const table = tables.find((item) => item.id === activeOrder.tableId)
+    const paidOrder = stampOrder({ ...activeOrder, tableId, status: 'PAID' as const, productionStatus: 'COMPLETED' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
+    const table = tables.find((item) => item.id === tableId)
+    const remaining = tableComandas.filter((item) => item.id !== activeOrder.id)
+    const remainingTotal = remaining.reduce((sum, item) => sum + orderSubtotalCents(item), 0)
+    // A mesa só encerra o atendimento quando a última comanda é paga.
+    const nextTable = table ? (remaining.length
+      ? { ...table, status: 'OCCUPIED' as const, totalCents: remainingTotal, openedAt: table.openedAt ?? remaining.map((item) => item.openedAt).sort()[0] }
+      : { ...table, status: 'CLOSED' as const, totalCents: 0, attendantName: undefined, openedAt: undefined }) : undefined
     const saved = await db.transaction('rw', [db.orders, db.payments, db.venueTables, db.syncQueue], async () => {
       const current = await db.orders.get(activeOrder.id)
       if (current?.status !== 'OPEN' || current.updatedAt !== activeOrder.updatedAt) return false
       await db.payments.add(payment)
       await db.orders.put(paidOrder)
-      await db.venueTables.update(activeOrder.tableId, { status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined })
+      if (nextTable) await db.venueTables.put(nextTable)
       await enqueueSync('Payment', payment.id, 'CREATE', payment, payment.id)
       await enqueueSync('Order', activeOrder.id, 'UPDATE', paidOrder, payment.id)
-      if (table) await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined }, payment.id)
+      if (nextTable) await enqueueSync('VenueTable', nextTable.id, 'UPDATE', nextTable, payment.id)
       return true
     })
     if (!saved) {
@@ -498,11 +564,18 @@ function App() {
         setSyncState('offline')
       }
     }
-    setSelectedTableId(undefined)
     setCheckoutOpen(false)
-    setReviewOrder(paidOrder)
+    if (remaining.length) {
+      setSelectedOrderId(remaining[0].id)
+      showNotice(`Comanda de ${comandaLabel(activeOrder)} paga. ${table?.name ?? 'Mesa'} segue em atendimento com ${remaining.length} comanda(s).`)
+    } else {
+      setSelectedTableId(undefined)
+      setSelectedOrderId(undefined)
+      showNotice(isQrOrder(activeOrder)
+        ? `Pagamento registrado. Atendimento da ${table?.name ?? 'mesa'} encerrado; a avaliação aparece no celular do cliente.`
+        : `Pagamento registrado. Atendimento da ${table?.name ?? 'mesa'} encerrado.`)
+    }
   }
-  async function saveReview(rating: number, comment: string) { if (!reviewOrder) return; const review: Review = { id: makeId('review'), orderId: reviewOrder.id, attendantName: reviewOrder.attendantName, rating, comment: comment.trim() || undefined, createdAt: new Date().toISOString() }; await db.reviews.add(review); await enqueueSync('Review', review.id, 'CREATE', review); setReviewOrder(undefined); showNotice('Avaliação registrada. Obrigado!') }
   async function login(email: string, password: string) {
     if (isSyncConfigured()) {
       if (!navigator.onLine) return 'Você está offline. Reconecte-se para acessar sua conta.'
@@ -557,9 +630,18 @@ function App() {
     document.documentElement.dataset.brubarTheme = appearance.theme
     document.documentElement.dataset.brubarContrast = appearance.contrast
     document.documentElement.style.setProperty('--brubar-brightness', String(appearance.brightness / 100))
-    const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: Number(data.get('serviceChargeRate')) / 100, appearance }
+    const ratePercent = Number(String(data.get('serviceChargeRate') ?? '').replace(',', '.'))
+    if (!Number.isFinite(ratePercent) || ratePercent < 0 || ratePercent > 100) { showNotice('Taxa de serviço inválida. Use um valor entre 0% e 100%.'); return }
+    const updated = { ...establishment, name: String(data.get('name') ?? '').trim(), phone: String(data.get('phone') ?? '').trim(), address: String(data.get('address') ?? '').trim() || undefined, serviceChargeRate: ratePercent / 100, appearance }
     await db.settings.put(updated)
     await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+    // A taxa nova vale para as comandas abertas e para as próximas; comandas pagas não mudam.
+    const openComandas = checkoutOrders.filter((order) => order.serviceChargeRate !== updated.serviceChargeRate)
+    for (const order of openComandas) {
+      const changed = stampOrder({ ...order, serviceChargeRate: updated.serviceChargeRate })
+      await db.orders.put(changed)
+      await enqueueSync('Order', order.id, 'UPDATE', changed)
+    }
     const operationalDays = Number(data.get('operationalRetention'))
     const policy: RetentionPolicy = {
       establishmentId: 'establishment',
@@ -570,7 +652,7 @@ function App() {
     }
     await db.retentionPolicies.put(policy)
     await enqueueSync('RetentionPolicy', policy.establishmentId, 'UPDATE', policy)
-    showNotice('Configurações e retenção salvas')
+    showNotice(openComandas.length ? `Configurações salvas. Taxa de ${ratePercent.toLocaleString('pt-BR')}% aplicada a ${openComandas.length} comanda(s) aberta(s).` : 'Configurações e retenção salvas')
   }
   async function resolveLocalConflicts() {
     const conflicts = await db.syncConflicts.filter((item) => !item.resolvedAt).toArray()
@@ -663,7 +745,7 @@ function App() {
         </div>}
         <div className="mini-avatar">{authenticatedUser.name.slice(0, 1).toUpperCase()}</div></div></header>
       {accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div><small>Enviado em {accountProfile.tenant.billingAlertCreatedAt ? new Date(accountProfile.tenant.billingAlertCreatedAt).toLocaleString('pt-BR') : 'data não informada'} · Para dúvidas, fale com o Brubar.</small></section>}
-      {view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} orders={orders} onNew={() => setTableFormOpen(true)} onOpen={openTable} />}
+      {view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} orders={orders} checkoutOrders={checkoutOrders} clock={clock} onNew={() => setTableFormOpen(true)} onOpen={openTable} onQr={setQrTable} />}
       {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
       {view === 'menu' && <MenuView products={products} query={query} onQuery={setQuery} onNew={() => { setEditingProduct(undefined); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} />}
       {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
@@ -672,11 +754,11 @@ function App() {
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
       {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
     </main>
-    {activeOrder && view === 'tables' && <OrderDrawer tables={tables} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => setSelectedTableId(undefined)} onCheckout={() => setCheckoutOpen(true)} />}
+    {activeOrder && selectedTable && view === 'tables' && <OrderDrawer table={selectedTable} comandas={tableComandas} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} clock={clock} onSelectOrder={setSelectedOrderId} onNewSalon={() => void newSalonComanda()} onQr={() => setQrTable(selectedTable)} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => { setSelectedTableId(undefined); setSelectedOrderId(undefined) }} onCheckout={() => setCheckoutOpen(true)} />}
     {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
     {productFormOpen && <ProductModal product={editingProduct} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined) }} onSubmit={saveProduct} />}
-    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
-    {reviewOrder && <ReviewModal order={reviewOrder} onSkip={() => { setReviewOrder(undefined); showNotice('Pagamento registrado. Mesa liberada.') }} onSubmit={saveReview} />}
+    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} tableName={selectedTable?.name} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
+    {qrTable && <TableQrModal table={tables.find((item) => item.id === qrTable.id) ?? qrTable} comandas={checkoutOrders.filter((order) => effectiveTableId(order) === qrTable.id)} clock={clock} onClose={() => setQrTable(undefined)} />}
     {upgradeFeatureModal && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUpgradeFeatureModal(undefined) }}>
       <section className="feature-entitlement-modal" role="dialog" aria-modal="true" aria-labelledby="feature-entitlement-title">
         <button className="icon-button feature-modal-close" type="button" onClick={() => setUpgradeFeatureModal(undefined)} aria-label="Fechar"><X size={18} /></button>
@@ -722,7 +804,7 @@ function Sidebar({ view, setView, establishment, user, activeOrders, supportAvai
   </aside>
 }
 
-function TablesView({ tables, activeOrders, orders, onNew, onOpen }: { tables: VenueTable[]; activeOrders: Order[]; orders: Order[]; onNew: () => void; onOpen: (table: VenueTable) => void }) {
+function TablesView({ tables, activeOrders, orders, checkoutOrders, clock, onNew, onOpen, onQr }: { tables: VenueTable[]; activeOrders: Order[]; orders: Order[]; checkoutOrders: Order[]; clock: number; onNew: () => void; onOpen: (table: VenueTable) => void; onQr: (table: VenueTable) => void }) {
   const today = localDateKey(new Date())
   const todayOrders = orders.filter((order) => isSaleHistoryOrder(order) && localDateKey(historyDate(order)) === today)
   const sales = todayOrders.reduce((sum, order) => sum + (order.totalCents ?? 0), 0)
@@ -737,47 +819,58 @@ function TablesView({ tables, activeOrders, orders, onNew, onOpen }: { tables: V
       <button className="primary-button" onClick={onNew}><Plus size={18} /> Nova mesa</button>
     </section>
     <div className="content-heading">
-      <div><h2>Mapa de mesas</h2><p>{tables.length ? 'Toque em uma mesa para abrir o pedido.' : 'Cadastre sua primeira mesa para começar.'}</p></div>
-      <div className="legend"><span><i className="legend-dot free" /> Livre</span><span><i className="legend-dot occupied" /> Ocupada</span><span><i className="legend-dot waiting" /> Conta</span></div>
+      <div><h2>Mapa de mesas</h2><p>{tables.length ? 'Cada mesa tem seu QR de atendimento. Toque para abrir as comandas.' : 'Cadastre sua primeira mesa para começar. O QR dela é criado junto.'}</p></div>
+      <div className="legend"><span><i className="legend-dot free" /> Livre</span><span><i className="legend-dot occupied" /> Em atendimento</span><span><i className="legend-dot waiting" /> Conta</span></div>
     </div>
     <section className="table-grid">
-      {tables.map((table) => <button key={table.id} className={`table-card ${table.status.toLowerCase()}`} onClick={() => onOpen(table)}>
-        <div className="table-card-top"><span className="table-sector">{table.sector}</span><span className="table-icon"><Coffee size={18} /></span></div>
-        <strong>{table.name}</strong><div className="table-total">{table.totalCents ? formatCurrency(table.totalCents) : statusLabel[table.status]}</div>
-        {table.status !== 'FREE' && <div className="table-meta"><span>{table.attendantName}</span><span>agora</span></div>}
-      </button>)}
-      <button className="table-card add-table" onClick={onNew}><Plus size={24} /><strong>Nova mesa</strong><span>Adicionar ao salão</span></button>
+      {tables.map((table) => {
+        const comandas = checkoutOrders.filter((order) => effectiveTableId(order) === table.id)
+        const total = comandas.reduce((sum, order) => sum + orderSubtotalCents(order), 0)
+        const inService = comandas.length > 0
+        return <article key={table.id} className={`table-card ${inService ? 'occupied' : table.status.toLowerCase()}`}>
+          <button type="button" className="table-card-main" onClick={() => onOpen(table)} aria-label={`Abrir ${table.name}`}>
+            <span className="table-card-top"><span className="table-sector">{table.sector}</span><span className="table-icon"><Coffee size={18} /></span></span>
+            <strong>{table.name}</strong>
+            <span className="table-total">{inService ? formatCurrency(total) : statusLabel[table.status === 'CLOSED' ? 'FREE' : table.status]}</span>
+            {inService
+              ? <span className="table-meta"><span><Clock3 size={12} /> desde {formatTime(table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0])} · {elapsedLabel(table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0], clock)}</span><span>{comandas.length} comanda(s)</span></span>
+              : <span className="table-meta"><span>Sem atendimento</span><span>QR pronto</span></span>}
+          </button>
+          <button type="button" className="table-qr-button" onClick={() => onQr(table)} aria-label={`QR de atendimento da ${table.name}`}><QrCode size={15} /> QR da mesa</button>
+        </article>
+      })}
+      <button className="table-card add-table" onClick={onNew}><Plus size={24} /><strong>Nova mesa</strong><span>Cria a mesa e o QR dela</span></button>
     </section>
   </>
 }
 
-function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tables: VenueTable[]; payments: Payment[]; onOpen: (table: VenueTable) => void }) {
+function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tables: VenueTable[]; payments: Payment[]; onOpen: (table: VenueTable, orderId?: string) => void }) {
+  const reviews = useLiveQuery(() => db.reviews.toArray(), []) ?? []
   const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
   return <section className="module-page">
-    <div className="module-toolbar"><div><p className="eyebrow">HISTÓRICO OPERACIONAL</p><h2>Pedidos e vendas</h2><p>Pedidos concluídos e cancelados continuam no histórico para conferência.</p></div></div>
+    <div className="module-toolbar"><div><p className="eyebrow">HISTÓRICO OPERACIONAL</p><h2>Pedidos e vendas</h2><p>Cada comanda é separada por mesa e cliente. Pedidos concluídos e cancelados continuam no histórico para conferência.</p></div></div>
     {orders.length === 0
-      ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido ainda" text="Abra uma mesa ou receba um pedido pelo cardápio QR." />
+      ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido ainda" text="Abra uma mesa ou receba um pedido pelo QR da mesa." />
       : <div className="orders-list">{orders.map((order) => {
         const payment = payments.find((item) => item.orderId === order.id)
-        const table = tables.find((item) => item.id === order.tableId)
-        const isQrOrder = order.tableId.startsWith('qr:')
+        const review = reviews.find((item) => item.orderId === order.id)
+        const table = tables.find((item) => item.id === effectiveTableId(order))
         const description = order.status === 'CANCELED'
           ? 'Cancelado'
-          : order.productionStatus === 'COMPLETED'
-            ? 'Finalizado'
-            : order.status === 'PAID'
-              ? `Pago · ${methodLabel[payment?.method ?? 'OTHER']}`
-              : productionLabel[order.productionStatus]
-        const amount = order.totalCents ?? calculateCheckout({ lines: toOrderLines(order.items), discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate }).totalCents
+          : order.status === 'PAID'
+            ? `Pago · ${methodLabel[payment?.method ?? 'OTHER']}`
+            : productionLabel[order.productionStatus]
+        const amount = order.status === 'PAID' ? (order.totalCents ?? 0) : orderSubtotalCents(order)
         return <article className="order-card" key={order.id}>
           <div>
-            <strong>{isQrOrder ? `Pedido QR · ${order.attendantName}` : table?.name ?? 'Pedido'}</strong>
-            <span>{order.items.reduce((sum, item) => sum + item.quantity, 0)} itens · {description}</span>
-            {order.closedAt && <small>{new Date(order.closedAt).toLocaleString('pt-BR')}</small>}
+            <strong>{table?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong>
+            <span>{order.items.reduce((sum, item) => sum + item.quantity, 0)} itens · {description} · aberta às {formatTime(order.openedAt)}</span>
+            {order.closedAt && <small>Encerrada em {new Date(order.closedAt).toLocaleString('pt-BR')}</small>}
             {payment?.method === 'CASH' && <small>Recebido {formatCurrency(payment.receivedCents ?? 0)} · Troco {formatCurrency(payment.changeCents ?? 0)}</small>}
+            {review && <small className="order-review">Avaliação do cliente: <b>{starsLabel(review.rating)} {review.rating}/5</b>{review.comment ? ` — “${review.comment}”` : ''}</small>}
           </div>
           <b>{formatCurrency(amount)}</b>
-          {!isQrOrder && isOrderOpenForCheckout(order) && table && <button className="small-action" onClick={() => onOpen(table)}>{order.productionStatus === 'COMPLETED' ? 'Abrir conta' : 'Abrir pedido'}</button>}
+          {isOrderOpenForCheckout(order) && table && <button className="small-action" onClick={() => onOpen(table, order.id)}>Abrir comanda</button>}
         </article>
       })}</div>}
   </section>
@@ -785,6 +878,8 @@ function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tab
 
 function HistoryView({ establishment, orders, tables, payments }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[] }) {
   const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
+  const reviews = useLiveQuery(() => db.reviews.toArray(), []) ?? []
+  const reviewByOrder = new Map(reviews.map((review) => [review.orderId, review]))
   const retentionPolicy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
   const [selectedDate] = useState(() => localDateKey(new Date()))
   const [today] = useState(() => localDateKey(new Date()))
@@ -802,9 +897,10 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   const periodSummary = buildPeriodHistorySummary(orders, fromDate, toDate)
   const paymentByOrder = new Map(payments.map((payment) => [payment.orderId, payment]))
   const filteredOrders = periodSummary.orders.filter((order) => {
-    const table = tables.find((item) => item.id === order.tableId)
+    const table = tables.find((item) => item.id === effectiveTableId(order))
     const payment = paymentByOrder.get(order.id)
-    const haystack = `${order.attendantName} ${order.tableId} ${table?.name ?? ''}`.toLowerCase()
+    const review = reviewByOrder.get(order.id)
+    const haystack = `${order.attendantName} ${table?.name ?? ''} ${review?.comment ?? ''} ${review ? `${review.rating} estrelas avaliação` : ''}`.toLowerCase()
     if (search.trim() && !haystack.includes(search.trim().toLowerCase())) return false
     if (statusFilter !== 'TODOS' && !(statusFilter === 'PAGO' ? order.status === 'PAID' : statusFilter === 'CANCELADO' ? order.status === 'CANCELED' || order.productionStatus === 'CANCELED' : order.productionStatus === statusFilter)) return false
     if (paymentFilter !== 'TODOS' && (order.paymentMethod ?? payment?.method) !== paymentFilter) return false
@@ -813,7 +909,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   const paginated = paginateHistory(filteredOrders, page, 25)
   const comparison = buildMonthlyHistoryComparison(orders, comparisonYear)
   function exportCsv() {
-    const csv = buildHistoryCsv(filteredOrders, paymentByOrder)
+    const csv = buildHistoryCsv(filteredOrders, paymentByOrder, reviewByOrder, tables)
     const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
@@ -847,6 +943,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         <article><span>Pedidos vendidos/finalizados</span><strong>{summary.salesOrders.length}</strong></article>
         <article><span>Ticket médio</span><strong>{formatCurrency(summary.averageTicketCents)}</strong></article>
         <article><span>Cancelamentos</span><strong>{summary.canceledOrders.length}</strong></article>
+        <article><span>Avaliação média do cliente</span><strong>{(() => { const rated = periodSummary.orders.flatMap((order) => { const review = reviewByOrder.get(order.id); return review ? [review.rating] : [] }); return rated.length ? `${starsLabel(Math.round(rated.reduce((sum, rating) => sum + rating, 0) / rated.length))} ${(rated.reduce((sum, rating) => sum + rating, 0) / rated.length).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}/5 · ${rated.length}` : 'Sem avaliações' })()}</strong></article>
       </div>
       <div className="history-comparison">
         <div><strong>Comparação anual</strong><label>Ano<select value={comparisonYear} onChange={(event) => setComparisonYear(Number(event.target.value))}>{[comparisonYear - 2, comparisonYear - 1, comparisonYear].map((year) => <option key={year} value={year}>{year}</option>)}</select></label></div>
@@ -857,22 +954,23 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste período" text={`Escolha uma data dentro da janela operacional de ${retentionPolicy.operationalDays} dias.`} />
         : <div className="history-table-wrap">
           <table className="history-table">
-            <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th></tr></thead>
+            <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th><th>Avaliação do cliente</th></tr></thead>
             <tbody>{paginated.items.map((order) => {
               const payment = paymentByOrder.get(order.id)
-              const table = tables.find((item) => item.id === order.tableId)
-              const isQrOrder = order.tableId.startsWith('qr:')
+              const table = tables.find((item) => item.id === effectiveTableId(order))
+              const review = reviewByOrder.get(order.id)
               const canceled = order.status === 'CANCELED' || order.productionStatus === 'CANCELED'
               const description = canceled ? 'Cancelado' : order.productionStatus === 'COMPLETED' ? 'Finalizado' : order.status === 'PAID' ? 'Pago' : productionLabel[order.productionStatus]
               const paymentMethod = order.paymentMethod ?? payment?.method
               const amount = order.totalCents ?? 0
               return <tr key={order.id}>
                 <td>{new Date(historyDate(order)).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</td>
-                <td>{isQrOrder ? `QR · ${order.attendantName}` : table?.name ?? 'Pedido'}</td>
+                <td>{table?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}<br /><small>aberta às {formatTime(order.openedAt)}{order.closedAt ? ` · paga às ${formatTime(order.closedAt)}` : ''}</small></td>
                 <td>{order.items.reduce((sum, item) => sum + item.quantity, 0)}</td>
                 <td><span className={`history-status ${canceled ? 'is-canceled' : ''}`}>{description}</span></td>
                 <td>{paymentMethod ? methodLabel[paymentMethod as PaymentMethod] ?? paymentMethod : '—'}</td>
                 <td>{formatCurrency(amount)}</td>
+                <td>{review ? <div className="history-review"><strong>{starsLabel(review.rating)} {review.rating}/5</strong><span>{review.comment ? `“${review.comment}”` : 'Sem comentário'}</span><small>{new Date(review.createdAt).toLocaleString('pt-BR')}</small></div> : '—'}</td>
               </tr>
             })}</tbody>
           </table>
@@ -915,7 +1013,6 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
     >
       <div className="kitchen-column-title"><strong>{productionLabel[status]}</strong><span>{orders.filter((order) => order.productionStatus === status).length}</span></div>
       {orders.filter((order) => order.productionStatus === status).map((order) => {
-        const qrOrder = order.tableId.startsWith('qr:')
         const nextStatus: ProductionStatus = status === 'RECEIVED' ? 'PREPARING' : status === 'PREPARING' ? 'READY' : 'COMPLETED'
         const canDrag = !['COMPLETED', 'CANCELED'].includes(status)
         return <article
@@ -932,7 +1029,7 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
             setDropTargetStatus(undefined)
           }}
         >
-          <div className="kitchen-card-head"><strong>{qrOrder ? `QR · ${order.attendantName}` : tables.find((table) => table.id === order.tableId)?.name ?? 'Pedido'}</strong><span>{new Date(order.openedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span></div>
+          <div className="kitchen-card-head"><strong>{tables.find((table) => table.id === effectiveTableId(order))?.name ?? 'Pedido'} · {comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong><span>{new Date(order.openedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span></div>
           {order.items.length === 0 ? <p className="kitchen-empty">Sem itens lançados</p> : order.items.map((item) => <div className="kitchen-item" key={item.id}><span>{item.quantity}x {item.name}</span>{item.notes && <small>{item.notes}</small>}</div>)}
           {!['COMPLETED', 'CANCELED'].includes(status) && <>
             <button className="next-status" onClick={() => onStatus(order, nextStatus)}>{status === 'RECEIVED' ? 'Começar preparo' : status === 'PREPARING' ? 'Marcar pronto' : 'Finalizar pedido'} <Check size={15} /></button>
@@ -945,7 +1042,7 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
   </section>
 }
 
-function SetupScreen({ onSubmit }: { onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
+function SetupScreen({ onSubmit }: { onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão (%)<input name="serviceChargeRate" type="number" min="0" max="100" step="0.1" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
 function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChallenge, onConfirmMfa, passwordChangeChallenge, onConfirmPasswordChange }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean; mfaChallenge?: TenantMfaChallenge; onConfirmMfa?: (code: string) => Promise<boolean | string>; passwordChangeChallenge?: TenantPasswordChangeChallenge; onConfirmPasswordChange?: (password: string) => Promise<boolean | string> }) {
   const [mode, setMode] = useState<'login' | 'reset'>('login')
   const [error, setError] = useState('')
@@ -1127,7 +1224,8 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
           <label>Nome<input name="name" defaultValue={establishment.name} required /></label>
           <label>Telefone<input name="phone" defaultValue={establishment.phone} required /></label>
           <label className="full-field">Endereço<input name="address" defaultValue={establishment.address} /></label>
-          <label>Taxa de serviço (%)<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue={establishment.serviceChargeRate * 100} /></label>
+          <label>Taxa de serviço (%)<input name="serviceChargeRate" type="number" min="0" max="100" step="0.1" defaultValue={establishment.serviceChargeRate * 100} /></label>
+          <p className="settings-info full-field">A taxa é opcional: o fechamento inicia sem ela e o operador adiciona ou retira no pagamento. Ao salvar, o percentual novo vale para as comandas abertas e para os próximos pedidos pelo QR da mesa.</p>
           <p className="settings-info full-field">Pedidos finalizados e cancelados saem da cozinha após 1 hora. Você também pode arquivá-los manualmente; eles continuam no Histórico.</p>
         </div>
       </section>
@@ -1286,11 +1384,68 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
 }
 
 function EmptyState({ icon, title, text }: { icon: ReactNode; title: string; text: string }) { return <div className="empty-module">{icon}<strong>{title}</strong><span>{text}</span></div> }
-function TableModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal"><div className="modal-header"><div><p className="eyebrow">CADASTRO</p><h2>Nova mesa</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Nome da mesa<input name="name" placeholder="Ex.: Mesa 01" autoFocus required /></label><label>Setor <span>(opcional)</span><input name="sector" placeholder="Salão, Varanda ou Balcão" /></label><button className="confirm-button" type="submit">Salvar mesa <Check size={18} /></button></form></div></div> }
+function TableModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal"><div className="modal-header"><div><p className="eyebrow">CADASTRO</p><h2>Nova mesa</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Nome da mesa<input name="name" placeholder="Ex.: Mesa 01" autoFocus required /></label><label>Setor <span>(opcional)</span><input name="sector" placeholder="Salão, Varanda ou Balcão" /></label><p className="settings-info">Ao salvar, o QR de atendimento desta mesa é criado automaticamente para imprimir e deixar na mesa.</p><button className="confirm-button" type="submit">Salvar mesa e criar QR <Check size={18} /></button></form></div></div> }
 function ProductModal({ product, onClose, onSubmit }: { product?: Product; onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal product-modal"><div className="modal-header"><div><p className="eyebrow">CARDÁPIO</p><h2>{product ? 'Editar produto' : 'Novo produto'}</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Tipo<select name="section" defaultValue={product?.section ?? 'FOOD'}><option value="FOOD">Comida</option><option value="DRINK">Bebida</option></select></label><label>Categoria<input name="category" defaultValue={product?.category} placeholder="Ex.: Hambúrgueres, Refrigerantes" required /></label><label>Nome do produto<input name="name" defaultValue={product?.name} placeholder="Ex.: X-Bacon" autoFocus required /></label><label>Descrição <span>(opcional)</span><input name="description" defaultValue={product?.description} placeholder="Ingredientes ou detalhes" /></label><label>Preço (R$)<input name="price" defaultValue={product ? (product.priceCents / 100).toFixed(2).replace('.', ',') : ''} placeholder="0,00" inputMode="decimal" required /></label><button className="confirm-button" type="submit">Salvar produto <Check size={18} /></button></form></div></div> }
-function OrderDrawer({ tables, activeOrder, products, totalCents, query, onQuery, onAdd, onQuantity, onClose, onCheckout }: { tables: VenueTable[]; activeOrder: Order; products: Product[]; totalCents: number; query: string; onQuery: (value: string) => void; onAdd: (product: Product) => void; onQuantity: (productId: string, delta: number) => void; onClose: () => void; onCheckout: () => void }) { return <section className="order-drawer"><div className="drawer-header"><div><p className="eyebrow">PEDIDO EM ABERTO</p><h2>{tables.find((table) => table.id === activeOrder.tableId)?.name}</h2><span className="drawer-subtitle">Atendido por {activeOrder.attendantName}</span></div><button className="icon-button" onClick={onClose} title="Fechar pedido"><X size={19} /></button></div><div className="drawer-search"><Search size={17} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Buscar no cardápio" /></div><div className="product-list">{products.length ? products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase())).map((product) => <button className="product-row" key={product.id} onClick={() => onAdd(product)}><div className="product-thumb">{product.name.slice(0, 1)}</div><div className="product-info"><strong>{product.name}</strong><span>{product.description}</span></div><b>{formatCurrency(product.priceCents)}</b><Plus size={17} /></button>) : <EmptyState icon={<PackagePlus size={25} />} title="Cardápio vazio" text="Cadastre produtos no Cardápio." />}</div><div className="order-summary"><div className="order-summary-head"><span>Itens do pedido</span><span>{activeOrder.items.reduce((sum, item) => sum + item.quantity, 0)} itens</span></div>{activeOrder.items.length === 0 ? <div className="empty-order"><ReceiptText size={27} /><span>Seu pedido está vazio</span><small>Toque em um produto para adicionar</small></div> : activeOrder.items.map((item) => <div className="order-line" key={item.id}><div><strong>{item.quantity}x {item.name}</strong><span>{formatCurrency(item.priceCents * item.quantity)}</span></div><div className="quantity-control"><button onClick={() => onQuantity(item.id, -1)}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.id, 1)}>+</button></div></div>)}<div className="total-line"><span>Total</span><strong>{formatCurrency(totalCents)}</strong></div><button className="checkout-button" disabled={!activeOrder.items.length} onClick={onCheckout}><CreditCard size={18} /> Fechar conta</button></div></section> }
-function CheckoutModal({ order, onClose, onConfirm }: { order: Order; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço ({Math.round(order.serviceChargeRate * 100)}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado localmente. Dados de cartão não são armazenados.</p></div></div> }
+function OrderDrawer({ table, comandas, activeOrder, products, totalCents, clock, onSelectOrder, onNewSalon, onQr, query, onQuery, onAdd, onQuantity, onClose, onCheckout }: { table: VenueTable; comandas: Order[]; activeOrder: Order; products: Product[]; totalCents: number; clock: number; onSelectOrder: (orderId: string) => void; onNewSalon: () => void; onQr: () => void; query: string; onQuery: (value: string) => void; onAdd: (product: Product) => void; onQuantity: (productId: string, delta: number) => void; onClose: () => void; onCheckout: () => void }) {
+  const sessionOpenedAt = table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0]
+  const tableTotal = comandas.reduce((sum, order) => sum + orderSubtotalCents(order), 0)
+  return <section className="order-drawer">
+    <div className="drawer-header">
+      <div>
+        <p className="eyebrow">ATENDIMENTO · DESDE {formatTime(sessionOpenedAt)} · {elapsedLabel(sessionOpenedAt, clock)}</p>
+        <h2>{table.name}</h2>
+        <span className="drawer-subtitle">{comandas.length} comanda(s) separada(s) · total da mesa {formatCurrency(tableTotal)} sem taxa</span>
+      </div>
+      <div className="drawer-header-actions">
+        <button className="icon-button" onClick={onQr} title={`QR de atendimento da ${table.name}`} aria-label={`QR de atendimento da ${table.name}`}><QrCode size={18} /></button>
+        <button className="icon-button" onClick={onClose} title="Fechar atendimento" aria-label="Fechar atendimento"><X size={19} /></button>
+      </div>
+    </div>
+    <div className="comanda-list" role="tablist" aria-label="Comandas da mesa">
+      {comandas.map((order) => <button key={order.id} type="button" role="tab" aria-selected={order.id === activeOrder.id} className={`comanda-chip ${order.id === activeOrder.id ? 'selected' : ''}`} onClick={() => onSelectOrder(order.id)}>
+        <strong>{comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong>
+        <span>desde {formatTime(order.openedAt)} · {formatCurrency(orderSubtotalCents(order))}</span>
+      </button>)}
+      {!comandas.some((order) => !isQrOrder(order)) && <button type="button" className="comanda-chip comanda-new" onClick={onNewSalon}><Plus size={14} /> Comanda do salão</button>}
+    </div>
+    <div className="drawer-search"><Search size={17} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={`Buscar no cardápio para ${comandaLabel(activeOrder)}`} /></div>
+    <div className="product-list">{products.length ? products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase())).map((product) => <button className="product-row" key={product.id} onClick={() => onAdd(product)}><div className="product-thumb">{product.name.slice(0, 1)}</div><div className="product-info"><strong>{product.name}</strong><span>{product.description}</span></div><b>{formatCurrency(product.priceCents)}</b><Plus size={17} /></button>) : <EmptyState icon={<PackagePlus size={25} />} title="Cardápio vazio" text="Cadastre produtos no Cardápio." />}</div>
+    <div className="order-summary">
+      <div className="order-summary-head"><span>Comanda de {comandaLabel(activeOrder)}</span><span>{activeOrder.items.reduce((sum, item) => sum + item.quantity, 0)} itens</span></div>
+      {activeOrder.items.length === 0 ? <div className="empty-order"><ReceiptText size={27} /><span>Comanda vazia</span><small>Toque em um produto para adicionar</small></div> : activeOrder.items.map((item) => <div className="order-line" key={item.id}><div><strong>{item.quantity}x {item.name}</strong><span>{formatCurrency(item.priceCents * item.quantity)}</span></div><div className="quantity-control"><button onClick={() => onQuantity(item.id, -1)} aria-label={`Diminuir ${item.name}`}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.id, 1)} aria-label={`Aumentar ${item.name}`}>+</button></div></div>)}
+      <div className="total-line"><span>Total sem taxa</span><strong>{formatCurrency(totalCents)}</strong></div>
+      <p className="drawer-tax-note">Taxa de serviço de {(activeOrder.serviceChargeRate * 100).toLocaleString('pt-BR')}% é opcional e decidida no fechamento desta comanda.</p>
+      <button className="checkout-button" disabled={!activeOrder.items.length} onClick={onCheckout}><CreditCard size={18} /> Fechar comanda de {comandaLabel(activeOrder)}</button>
+    </div>
+  </section>
+}
 
-function ReviewModal({ order, onSkip, onSubmit }: { order: Order; onSkip: () => void; onSubmit: (rating: number, comment: string) => void }) { const [rating, setRating] = useState(0); const [comment, setComment] = useState(''); return <div className="modal-backdrop"><div className="review-modal"><div className="review-icon">★</div><p className="eyebrow">ATENDIMENTO ENCERRADO</p><h2>Como foi seu atendimento?</h2><p className="review-lead">Sua avaliação ajuda {order.attendantName} e o estabelecimento a melhorar.</p><div className="stars" aria-label="Avaliação em estrelas">{[1, 2, 3, 4, 5].map((star) => <button key={star} className={star <= rating ? 'filled' : ''} onClick={() => setRating(star)} aria-label={`${star} estrelas`}>★</button>)}</div><label className="review-comment">Quer deixar um comentário?<textarea value={comment} onChange={(event) => setComment(event.target.value)} placeholder="O que você achou do lugar? O que podemos melhorar?" rows={4} /></label><button className="confirm-button" disabled={!rating} onClick={() => onSubmit(rating, comment)}>Enviar avaliação <Check size={18} /></button><button className="skip-review" onClick={onSkip}>Agora não</button></div></div> }
+function TableQrModal({ table, comandas, clock, onClose }: { table: VenueTable; comandas: Order[]; clock: number; onClose: () => void }) {
+  const slug = localStorage.getItem('brubar-public-slug')
+  const menuUrl = slug ? `${window.location.origin}/menu/${encodeURIComponent(slug)}?mesa=${encodeURIComponent(table.id)}` : ''
+  const sessionOpenedAt = table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0]
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+    <section className="table-qr-modal qr-print-area" role="dialog" aria-modal="true" aria-label={`QR de atendimento da ${table.name}`}>
+      <div className="modal-header"><div><p className="eyebrow">QR DE ATENDIMENTO</p><h2>{table.name} · {table.sector}</h2></div><button className="icon-button" onClick={onClose} title="Fechar" aria-label="Fechar"><X size={19} /></button></div>
+      <div className="table-qr-body">
+        {comandas.length
+          ? <p className="table-qr-session"><Clock3 size={15} /> Atendimento em andamento desde {formatTime(sessionOpenedAt)} · {elapsedLabel(sessionOpenedAt, clock)} · {comandas.length} comanda(s). Termina quando a última comanda for paga.</p>
+          : <p className="table-qr-session">QR pronto para deixar na mesa. O atendimento começa na abertura da mesa ou no primeiro pedido do cliente e termina quando a última comanda for paga.</p>}
+        {menuUrl ? <>
+          <QRCodeSVG value={menuUrl} size={240} level="M" />
+          <strong className="table-qr-name">{table.name}</strong>
+          <span className="table-qr-hint">Escaneie para ver o cardápio, pedir e acompanhar seu atendimento.</span>
+          <a href={menuUrl} target="_blank" rel="noreferrer">{menuUrl}</a>
+          <div className="table-qr-actions">
+            <button type="button" onClick={() => void navigator.clipboard.writeText(menuUrl).then(() => window.alert('Link copiado.')).catch(() => window.alert('Não foi possível acessar a área de transferência.'))}><Copy size={16} /> Copiar link</button>
+            <button type="button" onClick={() => window.print()}><Printer size={16} /> Imprimir QR</button>
+          </div>
+        </> : <p>Entre no painel do Brubar online para carregar o link exclusivo deste estabelecimento.</p>}
+      </div>
+    </section>
+  </div>
+}
+
+function CheckoutModal({ order, tableName, onClose, onConfirm }: { order: Order; tableName?: string; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString('pt-BR')}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado localmente. Dados de cartão não são armazenados.</p></div></div> }
 
 export default App

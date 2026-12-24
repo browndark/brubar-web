@@ -740,7 +740,8 @@ async function applyChange(tx: Prisma.TransactionClient, tenantId: string, chang
     if (value.id !== change.entityId) syncConflict('Order ID mismatch.')
     if (value.status === 'PAID') settlements.add(value.id)
     const existing = await tx.order.findUnique({ where: { id: value.id } })
-    if (!kitchen && (value.productionStatus !== (existing?.productionStatus ?? 'RECEIVED') ||
+    const paidCompletion = value.status === 'PAID' && value.productionStatus === 'COMPLETED'
+    if (!kitchen && !paidCompletion && (value.productionStatus !== (existing?.productionStatus ?? 'RECEIVED') ||
         (value.kanbanHiddenAt ?? null) !== (existing?.kanbanHiddenAt?.toISOString() ?? null))) {
       throw Object.assign(new Error('Kitchen feature required.'), { statusCode: 403 })
     }
@@ -973,20 +974,24 @@ async function findPublicTenant(slug: string) {
 
 app.get('/api/public/:slug/menu', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
-  reply.header('cache-control', 'public, max-age=60, stale-while-revalidate=300')
+  const query = z.object({ mesa: z.string().trim().min(1).max(120).optional() }).parse(request.query)
+  reply.header('cache-control', 'no-store')
   const tenant = await findPublicTenant(params.slug)
   if (!tenant) return reply.code(404).send({ error: 'Cardápio não disponível.' })
   const entitlements = await resolveTenantEntitlements(tenant)
   if (entitlements.features.qr_menu !== 'AVAILABLE') return entitlementDenied(reply, 'qr_menu')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
-    const [establishment, products] = await Promise.all([
+    const [establishment, products, table] = await Promise.all([
       entry.client.establishment.findUnique({ where: { id: 'establishment' } }),
       entry.client.product.findMany({ where: { establishmentId: 'establishment', active: true }, orderBy: [{ section: 'asc' }, { category: 'asc' }, { name: 'asc' }] }),
+      query.mesa ? entry.client.venueTable.findUnique({ where: { id: query.mesa } }) : Promise.resolve(null),
     ])
     if (!establishment) return reply.code(404).send({ error: 'Cardápio não disponível.' })
+    if (query.mesa && (!table || table.establishmentId !== 'establishment')) return reply.code(400).send({ error: 'QR de mesa inválido. Peça ajuda ao atendimento.' })
     return {
       establishment: { name: establishment.name, phone: establishment.phone, address: establishment.address, serviceChargeRate: establishment.serviceChargeRate },
+      table: table ? { id: table.id, name: table.name, sector: table.sector, status: table.status, openedAt: table.openedAt?.toISOString() ?? null } : null,
       products: products.map(({ id, section, category, name, description, priceCents }) => ({ id, section, category, name, description, priceCents })),
     }
   } finally {
@@ -1004,7 +1009,7 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
   const input = z.object({
     requestId: z.uuid(),
     customerName: z.string().trim().min(1).max(120),
-    tableId: z.string().trim().min(1).max(120).optional(),
+    tableId: z.string().trim().min(1).max(120),
     items: z.array(z.object({ productId: z.string().min(1).max(120), quantity: z.number().int().min(1).max(30) })).min(1).max(40),
   }).parse(request.body)
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
@@ -1018,57 +1023,125 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
         duplicated: true,
       })
     }
-    const products = await entry.client.product.findMany({
-      where: { id: { in: input.items.map((item) => item.productId) }, establishmentId: 'establishment', active: true },
-    })
+    const [products, table, establishment] = await Promise.all([
+      entry.client.product.findMany({
+        where: { id: { in: input.items.map((item) => item.productId) }, establishmentId: 'establishment', active: true },
+      }),
+      entry.client.venueTable.findUnique({ where: { id: input.tableId } }),
+      entry.client.establishment.findUnique({ where: { id: 'establishment' } }),
+    ])
     const productById = new Map(products.map((product) => [product.id, product]))
     if (input.items.some((item) => !productById.has(item.productId))) return reply.code(400).send({ error: 'Um ou mais produtos não estão disponíveis. Atualize o cardápio.' })
-    if (input.tableId) {
-      const table = await entry.client.venueTable.findUnique({ where: { id: input.tableId } })
-      if (!table || table.establishmentId !== 'establishment') return reply.code(400).send({ error: 'Mesa inválida para este estabelecimento.' })
-    }
-    const establishment = await entry.client.establishment.findUnique({ where: { id: 'establishment' } })
+    if (!table || table.establishmentId !== 'establishment') return reply.code(400).send({ error: 'QR de mesa inválido. Peça ajuda ao atendimento.' })
     if (!establishment) return reply.code(404).send({ error: 'Cardápio não disponível.' })
-    const items = input.items.map(({ productId, quantity }) => {
+
+    const now = new Date()
+    // Sessão de atendimento da mesa: começa na abertura ou no primeiro pedido pelo QR
+    // e só termina quando a última comanda da mesa é paga no painel.
+    const sessionInProgress = (table.status === 'OCCUPIED' || table.status === 'WAITING_PAYMENT') && table.openedAt
+    const sessionOpenedAt: Date = sessionInProgress && table.openedAt ? table.openedAt : now
+    const legacyTableId = `qr:${tenant.publicSlug}:${table.id}`
+
+    // Comanda separada por cliente dentro da mesma sessão da mesa.
+    const openComanda = sessionInProgress ? await entry.client.order.findFirst({
+      where: {
+        establishmentId: 'establishment',
+        status: 'OPEN',
+        publicRequestId: { not: null },
+        tableId: { in: [table.id, legacyTableId] },
+        attendantName: { equals: input.customerName, mode: 'insensitive' },
+        openedAt: { gte: sessionOpenedAt },
+      },
+      orderBy: { openedAt: 'asc' },
+    }) : null
+
+    const incoming = input.items.map(({ productId, quantity }) => {
       const product = productById.get(productId)!
       return { id: product.id, section: product.section, category: product.category, name: product.name, description: product.description, priceCents: product.priceCents, favorite: product.favorite, active: product.active, createdAt: product.createdAt.toISOString(), updatedAt: product.updatedAt.toISOString(), quantity }
     })
+    const previousItems = openComanda && Array.isArray(openComanda.items) ? openComanda.items as Array<Record<string, unknown> & { id: string; quantity: number; priceCents: number }> : []
+    const items = [...previousItems]
+    for (const item of incoming) {
+      const found = items.find((current) => current.id === item.id)
+      if (found) found.quantity += item.quantity
+      else items.push(item)
+    }
+    // Total da comanda sem taxa: a taxa de serviço é opcional e decidida no pagamento.
     const totalCents = calculateCheckout({
       lines: items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents })),
-      discountCents: 0,
-      serviceChargeRate: establishment.serviceChargeRate,
+      discountCents: openComanda?.discountCents ?? 0,
+      serviceChargeRate: 0,
     }).totalCents
-    const openedAt = new Date()
     const order = {
-      id: randomUUID(),
+      id: openComanda?.id ?? randomUUID(),
       publicRequestId: input.requestId,
-      tableId: input.tableId ? `qr:${tenant.publicSlug}:${input.tableId}` : `qr:${tenant.publicSlug}`,
-      attendantName: input.customerName,
+      tableId: table.id,
+      attendantName: openComanda?.attendantName ?? input.customerName,
       items,
-      openedAt: openedAt.toISOString(),
-      discountCents: 0,
+      openedAt: (openComanda?.openedAt ?? now).toISOString(),
+      updatedAt: now.toISOString(),
+      discountCents: openComanda?.discountCents ?? 0,
       serviceChargeRate: establishment.serviceChargeRate,
       status: 'OPEN' as const,
       productionStatus: 'RECEIVED' as const,
       totalCents,
     }
+    const tablePayload = {
+      id: table.id,
+      name: table.name,
+      sector: table.sector,
+      status: 'OCCUPIED' as const,
+      attendantName: table.attendantName ?? input.customerName,
+      openedAt: sessionOpenedAt.toISOString(),
+      totalCents: 0,
+    }
     await entry.client.$transaction(async (tx) => {
       await tx.order.upsert({
-        where: { publicRequestId: input.requestId },
-        create: { ...order, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt },
-        update: {},
+        where: { id: order.id },
+        create: { ...order, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt: new Date(order.openedAt) },
+        update: { publicRequestId: order.publicRequestId, tableId: order.tableId, attendantName: order.attendantName, items: toPrismaJsonValue(items), discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate, status: order.status, productionStatus: order.productionStatus, totalCents: order.totalCents, closedAt: null },
+      })
+      const openOrders = await tx.order.findMany({ where: { establishmentId: 'establishment', status: 'OPEN', tableId: { in: [table.id, legacyTableId] } } })
+      tablePayload.totalCents = openOrders.reduce((sum, current) => {
+        const lines = Array.isArray(current.items) ? current.items as Array<{ quantity?: number; priceCents?: number }> : []
+        return sum + Math.max(0, lines.reduce((lineSum, line) => lineSum + (line.quantity ?? 0) * (line.priceCents ?? 0), 0) - current.discountCents)
+      }, 0)
+      await tx.venueTable.update({
+        where: { id: table.id },
+        data: { status: tablePayload.status, attendantName: tablePayload.attendantName, openedAt: sessionOpenedAt, totalCents: tablePayload.totalCents },
       })
       await tx.syncChange.upsert({
         where: { eventId: input.requestId },
-        create: { establishmentId: tenant.id, eventId: input.requestId, entityType: 'Order', entityId: order.id, operation: 'CREATE', payload: toPrismaJsonValue(order) },
+        create: { establishmentId: tenant.id, eventId: input.requestId, entityType: 'Order', entityId: order.id, operation: openComanda ? 'UPDATE' : 'CREATE', payload: toPrismaJsonValue(order) },
+        update: {},
+      })
+      await tx.syncChange.upsert({
+        where: { eventId: `${input.requestId}:table` },
+        create: { establishmentId: tenant.id, eventId: `${input.requestId}:table`, entityType: 'VenueTable', entityId: table.id, operation: 'UPDATE', payload: toPrismaJsonValue(tablePayload) },
         update: {},
       })
     })
-    return reply.code(201).send({ orderId: order.id, totalCents, status: order.productionStatus })
+    return reply.code(openComanda ? 200 : 201).send({
+      orderId: order.id,
+      totalCents,
+      status: order.productionStatus,
+      customerName: order.attendantName,
+      table: { id: table.id, name: table.name, sector: table.sector, openedAt: sessionOpenedAt.toISOString() },
+    })
   } finally {
     releaseTenantClient(tenant.id)
   }
 })
+
+async function findPublicOrder(client: PrismaClient, slug: string, orderId: string) {
+  return client.order.findFirst({
+    where: {
+      id: orderId,
+      establishmentId: 'establishment',
+      OR: [{ publicRequestId: { not: null } }, { tableId: { startsWith: `qr:${slug}` } }],
+    },
+  })
+}
 
 app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
@@ -1079,9 +1152,26 @@ app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   if (entitlements.features.digital_orders !== 'AVAILABLE') return entitlementDenied(reply, 'digital_orders')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
-    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: { startsWith: `qr:${tenant.publicSlug}` } } })
+    const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
     if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
-    return { orderId: order.id, customerName: order.attendantName, status: order.productionStatus, totalCents: order.totalCents, openedAt: order.openedAt, items: order.items }
+    const tableId = order.tableId.startsWith('qr:') ? order.tableId.split(':').slice(2).join(':') : order.tableId
+    const [table, review] = await Promise.all([
+      entry.client.venueTable.findUnique({ where: { id: tableId } }),
+      entry.client.review.findFirst({ where: { establishmentId: 'establishment', orderId: order.id }, orderBy: { createdAt: 'desc' } }),
+    ])
+    return {
+      orderId: order.id,
+      customerName: order.attendantName,
+      status: order.productionStatus,
+      paymentStatus: order.status,
+      totalCents: order.totalCents,
+      serviceChargeRate: order.serviceChargeRate,
+      openedAt: order.openedAt,
+      closedAt: order.closedAt,
+      items: order.items,
+      table: table ? { id: table.id, name: table.name, sector: table.sector, openedAt: table.openedAt?.toISOString() ?? null } : null,
+      review: review ? { rating: review.rating, comment: review.comment, createdAt: review.createdAt.toISOString() } : null,
+    }
   } finally {
     releaseTenantClient(tenant.id)
   }
@@ -1094,16 +1184,69 @@ app.post('/api/public/:slug/orders/:orderId/complete', async (request, reply) =>
   if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
-    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: { startsWith: `qr:${tenant.publicSlug}` } } })
+    const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
     if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
-    const closedAt = new Date()
-    const completed = await entry.client.order.update({ where: { id: order.id }, data: { productionStatus: 'COMPLETED', closedAt } })
+    if (order.status === 'PAID') return { orderId: order.id, status: order.productionStatus, paymentStatus: order.status }
+    const now = new Date()
+    const completed = await entry.client.order.update({ where: { id: order.id }, data: { productionStatus: 'COMPLETED' } })
+    const payload = {
+      id: completed.id,
+      publicRequestId: completed.publicRequestId ?? undefined,
+      tableId: completed.tableId.startsWith('qr:') ? completed.tableId.split(':').slice(2).join(':') : completed.tableId,
+      attendantName: completed.attendantName,
+      items: completed.items,
+      openedAt: completed.openedAt.toISOString(),
+      updatedAt: now.toISOString(),
+      discountCents: completed.discountCents,
+      serviceChargeRate: completed.serviceChargeRate,
+      status: completed.status,
+      productionStatus: completed.productionStatus,
+      totalCents: completed.totalCents ?? undefined,
+    }
     await entry.client.syncChange.upsert({
-      where: { eventId: `${completed.id}:completed` },
-      create: { establishmentId: tenant.id, eventId: `${completed.id}:completed`, entityType: 'Order', entityId: completed.id, operation: 'UPDATE', payload: toPrismaJsonValue({ id: completed.id, productionStatus: 'COMPLETED', closedAt: closedAt.toISOString(), tableId: completed.tableId, status: completed.status }) },
+      where: { eventId: `${completed.id}:completed:${now.getTime()}` },
+      create: { establishmentId: tenant.id, eventId: `${completed.id}:completed:${now.getTime()}`, entityType: 'Order', entityId: completed.id, operation: 'UPDATE', payload: toPrismaJsonValue(payload) },
       update: {},
     })
-    return { orderId: completed.id, status: 'COMPLETED' }
+    return { orderId: completed.id, status: 'COMPLETED', paymentStatus: completed.status }
+  } finally {
+    releaseTenantClient(tenant.id)
+  }
+})
+
+app.post('/api/public/:slug/orders/:orderId/review', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
+  if (!await persistentRateLimit(request, reply, `public-review:${request.ip}:${params.orderId}`, 10, 60 * 60 * 1000)) return
+  const input = z.object({
+    rating: z.number().int().min(1).max(5),
+    comment: z.string().trim().max(1000).optional(),
+  }).parse(request.body)
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
+  try {
+    const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
+    if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+    if (order.status !== 'PAID') return reply.code(409).send({ error: 'A avaliação abre depois do pagamento da comanda.' })
+    const existing = await entry.client.review.findFirst({ where: { establishmentId: 'establishment', orderId: order.id }, orderBy: { createdAt: 'desc' } })
+    if (existing) return { review: { rating: existing.rating, comment: existing.comment, createdAt: existing.createdAt.toISOString() }, duplicated: true }
+    const review = {
+      id: randomUUID(),
+      orderId: order.id,
+      attendantName: order.attendantName,
+      rating: input.rating,
+      comment: input.comment?.trim() || undefined,
+      createdAt: new Date().toISOString(),
+    }
+    await entry.client.$transaction(async (tx) => {
+      await tx.review.create({ data: { ...review, establishmentId: 'establishment', createdAt: new Date(review.createdAt) } })
+      await tx.syncChange.upsert({
+        where: { eventId: `${review.id}:review` },
+        create: { establishmentId: tenant.id, eventId: `${review.id}:review`, entityType: 'Review', entityId: review.id, operation: 'CREATE', payload: toPrismaJsonValue(review) },
+        update: {},
+      })
+    })
+    return reply.code(201).send({ review: { rating: review.rating, comment: review.comment ?? null, createdAt: review.createdAt } })
   } finally {
     releaseTenantClient(tenant.id)
   }
