@@ -4,6 +4,7 @@ export const SUBSCRIPTION_PLANS = [
     monthlyAmountCents: 4990,
     maxUsers: 2,
     description: 'O essencial para digitalizar seu atendimento.',
+    slug: 'essencial',
     features: [
       { key: 'qr_menu', name: 'Cardápio digital por QR Code', status: 'AVAILABLE' },
       { key: 'digital_orders', name: 'Pedidos digitais', status: 'AVAILABLE' },
@@ -16,6 +17,7 @@ export const SUBSCRIPTION_PLANS = [
     monthlyAmountCents: 9990,
     maxUsers: 10,
     description: 'Mais controle e agilidade para o seu negócio.',
+    slug: 'pro',
     features: [
       { key: 'qr_menu', name: 'Cardápio digital por QR Code', status: 'AVAILABLE' },
       { key: 'digital_orders', name: 'Pedidos digitais', status: 'AVAILABLE' },
@@ -32,6 +34,7 @@ export const SUBSCRIPTION_PLANS = [
     monthlyAmountCents: 19990,
     maxUsers: 0,
     description: 'Máximo desempenho para quem quer escalar.',
+    slug: 'premium',
     features: [
       { key: 'qr_menu', name: 'Cardápio digital por QR Code', status: 'AVAILABLE' },
       { key: 'digital_orders', name: 'Pedidos digitais', status: 'AVAILABLE' },

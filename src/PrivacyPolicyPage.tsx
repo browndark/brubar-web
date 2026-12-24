@@ -22,9 +22,9 @@ export default function PrivacyPolicyPage() {
       <h2>Direitos dos titulares</h2>
       <p>O titular pode solicitar confirmação, acesso, correção, exclusão quando aplicável, portabilidade, informação e revisão de tratamento, conforme os canais de contato definidos pelo controlador.</p>
       <h2>Retenção</h2>
-      <p>Pedidos e pagamentos operacionais seguem retenção automática configurada no sistema. Tickets e registros de auditoria permanecem para revisão administrativa conforme a política aprovada.</p>
+      <p>A rotina de retenção reduz algumas informações de pedidos antigos, mas outras cópias, inclusive sincronizações e backups, podem conter dados pessoais. Registros financeiros são preservados; os prazos estão em revisão.</p>
       <h2>Contato</h2>
-      <p>Antes da publicação comercial, o controlador deve informar canal do encarregado, controlador, prazos e processo formal de atendimento.</p>
+      <p>Estabelecimentos com acesso à conta podem abrir um ticket em Suporte Brubar, na categoria Privacidade ou dados. Clientes de estabelecimentos podem procurar o estabelecimento responsável pelo pedido. Um canal público do Brubar ainda precisa ser definido.</p>
       <p className="privacy-review-notice">Esta versão é técnica e não substitui revisão jurídica ou certificação de conformidade LGPD.</p>
       <a className="confirm-button setup-link-button" href="/">Voltar ao Brubar</a>
     </section>

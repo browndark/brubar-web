@@ -9,7 +9,7 @@ export type PaymentMethod = 'PIX' | 'CASH' | 'DEBIT' | 'CREDIT' | 'OTHER'
 export type Payment = { id: string; orderId: string; method: PaymentMethod; amountCents: number; receivedCents?: number; changeCents?: number; createdAt: string }
 export type Review = { id: string; orderId: string; attendantName: string; rating: number; comment?: string; createdAt: string }
 export type SyncQueueStatus = 'PENDING' | 'FAILED' | 'CONFLICT' | 'BLOCKED'
-export type SyncQueueItem = { id: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string; nextRetryAt?: string; lastError?: string; status?: SyncQueueStatus; httpStatus?: number }
+export type SyncQueueItem = { id: string; groupId?: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string; nextRetryAt?: string; lastError?: string; status?: SyncQueueStatus; httpStatus?: number }
 export type SyncConflict = { id: string; entityType: string; entityId: string; localPayload: string; remotePayload: string; createdAt: string; resolvedAt?: string }
 export type AppearanceSettings = { theme: 'light' | 'dark'; contrast: 'standard' | 'high'; brightness: number }
 export type RetentionPolicy = { establishmentId: string; operationalDays: number; archiveDays: number; financialDays: number; updatedAt: string }
@@ -100,6 +100,10 @@ export async function deactivateTenantLocalDatabase() {
   previousDb.close()
 }
 
-export async function enqueueSync(entityType: string, entityId: string, operation: SyncQueueItem['operation'], payload: unknown) {
-  await db.syncQueue.add({ id: crypto.randomUUID(), entityType, entityId, operation, payload: JSON.stringify(payload), attempts: 0, createdAt: new Date().toISOString() })
+export async function enqueueSync(entityType: string, entityId: string, operation: SyncQueueItem['operation'], payload: unknown, groupId?: string) {
+  await db.transaction('rw', db.syncQueue, async () => {
+    const last = await db.syncQueue.orderBy('createdAt').last()
+    const timestamp = Math.max(Date.now(), (Date.parse(last?.createdAt ?? '') || 0) + 1)
+    await db.syncQueue.add({ id: crypto.randomUUID(), groupId, entityType, entityId, operation, payload: JSON.stringify(payload), attempts: 0, createdAt: new Date(timestamp).toISOString() })
+  })
 }

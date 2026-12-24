@@ -1,15 +1,18 @@
+import { encryptionKey, encryptDatabaseUrl, decryptDatabaseUrl } from './database-crypto.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { releaseRevision, validateRemoteStage } from './release.ts'
 import 'dotenv/config'
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+import { bindDatabase, prepareTenant, verifyNeonRuntime } from './database-binding.ts'
+import { databaseResourceId, isNeon, neonUrl } from './database-url.ts'
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
+import { buildOverdueSuspensionFilter } from './subscription-lifecycle.ts'
 import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantDatabaseRole, normalizeTenantDatabaseUrl } from './database-url.ts'
 import { calculateCheckout } from '../src/domain/finance.ts'
 import { normalizeRetentionPolicy } from '../src/domain/order-history.ts'
@@ -18,23 +21,36 @@ import { SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
 import { InMemoryRateLimiter } from './rate-limit.ts'
 import { base32Encode, verifyTotp } from './totp.ts'
 
-const prisma = new PrismaClient()
+const centralUrl = process.env.DATABASE_URL ?? ''
+const prisma = new PrismaClient({ datasourceUrl: isNeon(centralUrl) ? neonUrl(centralUrl, true) : centralUrl })
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 })
+const maintenance = process.env.BRUBAR_MAINTENANCE === 'true'
+if (maintenance) {
+  app.addHook('onRequest', async (request, reply) => {
+    if (request.url !== '/live' && request.url !== '/health') {
+      return reply.header('retry-after', '60').header('cache-control', 'no-store')
+        .code(503).send({ error: 'Manutenção temporária. Sincronização pausada.' })
+    }
+  })
+}
 app.setErrorHandler((error, _request, reply) => {
   const fastifyError = error as { code?: string; validation?: unknown }
   if (fastifyError.code === 'FST_ERR_CTP_INVALID_JSON_BODY') return reply.code(400).send({ error: 'JSON inválido.' })
   if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Dados inválidos.', details: error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })) })
   const statusCode = (error as { statusCode?: number }).statusCode
+  if (statusCode === 403) return reply.code(403).send({ error: 'Feature unavailable.', code: 'FEATURE_NOT_AVAILABLE' })
   if (statusCode === 409) return reply.code(409).send({ error: 'Conflito entre alterações da comanda.', code: 'SYNC_CONFLICT' })
   app.log.warn({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Request handling failed')
   return reply.code(500).send({ error: 'Erro interno temporário.' })
 })
-const execFileAsync = promisify(execFile)
 const tokenSecret = process.env.AUTH_TOKEN_SECRET ?? ''
 const CRM_TOKEN_KIND = 'crm'
 const TENANT_TOKEN_KIND = 'tenant'
 const SUPPORT_TOKEN_KIND = 'support'
 const MFA_TOKEN_KIND = 'mfa'
+const PASSWORD_CHANGE_TOKEN_KIND = 'password-change'
+const TEMPORARY_PASSWORD = 'adm123'
+const TEMPORARY_PASSWORD_MARKER_PREFIX = 'temporary-password:'
 const CRM_SESSION_MS = 8 * 60 * 60 * 1000
 const TENANT_SESSION_MS = 30 * 24 * 60 * 60 * 1000
 const SUPPORT_SESSION_MS = 30 * 60 * 1000
@@ -102,7 +118,7 @@ const paymentSchema = z.object({
   id: z.string(),
   orderId: z.string(),
   method: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']),
-  amountCents: z.number(),
+  amountCents: z.number().int().nonnegative(),
   receivedCents: z.number().optional(),
   changeCents: z.number().optional(),
   createdAt: z.iso.datetime(),
@@ -158,12 +174,13 @@ type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?:
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
-const tenantMigrations = new Map<string, Promise<void>>()
+const tenantMigrations = new Map<string, { encryptedUrl: string; task: Promise<void> }>()
 const TENANT_CLIENT_LIMIT = 20
 const TENANT_CLIENT_IDLE_MS = 5 * 60 * 1000
 const crmMasterEmail = (process.env.CRM_ADMIN_EMAIL ?? 'browndarklive@gmail.com').trim().toLowerCase()
 
 function requireSecretConfiguration() {
+  validateRemoteStage(process.env)
   if (process.env.NODE_ENV === 'production' && (tokenSecret.length < 32 || !process.env.CRM_ADMIN_PASSWORD)) {
     throw new Error('Configure AUTH_TOKEN_SECRET (32+ chars) and CRM_ADMIN_PASSWORD.')
   }
@@ -174,7 +191,7 @@ function requireSecretConfiguration() {
 
 function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }) {
   if (tokenSecret.length < 32) throw new Error('AUTH_TOKEN_SECRET must contain at least 32 characters.')
-  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND ? MFA_SETUP_SESSION_MS : TENANT_SESSION_MS
+  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND ? MFA_SETUP_SESSION_MS : kind === PASSWORD_CHANGE_TOKEN_KIND ? 15 * 60 * 1000 : TENANT_SESSION_MS
   const sid = randomUUID()
   const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), exp: Date.now() + lifetime })).toString('base64url')
   const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
@@ -357,28 +374,6 @@ async function verifyPassword(password: string, stored: string) {
   return expected.length === actual.length && timingSafeEqual(expected, actual)
 }
 
-function encryptionKey() {
-  const key = Buffer.from(process.env.TENANT_DB_ENCRYPTION_KEY ?? '', 'base64')
-  if (key.length !== 32) throw new Error('TENANT_DB_ENCRYPTION_KEY must be a base64-encoded 32-byte key.')
-  return key
-}
-
-function encryptDatabaseUrl(value: string) {
-  const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', encryptionKey(), iv)
-  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()])
-  return `${iv.toString('base64url')}.${cipher.getAuthTag().toString('base64url')}.${encrypted.toString('base64url')}`
-}
-
-function decryptDatabaseUrl(value: string) {
-  const [iv, tag, encrypted] = value.split('.')
-  if (!iv || !tag || !encrypted) throw new Error('Stored database credential is invalid.')
-  const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(iv, 'base64url'))
-  decipher.setAuthTag(Buffer.from(tag, 'base64url'))
-  return Buffer.concat([decipher.update(Buffer.from(encrypted, 'base64url')), decipher.final()]).toString('utf8')
-}
-
-
 function tenantDatabaseUrl(tenantId: string, encryptedUrl: string) {
   const now = Date.now()
   const existing = tenantClients.get(tenantId)
@@ -423,6 +418,17 @@ function hasActiveSubscription(tenant: { subscriptionStatus: string; trialEndsAt
   if (tenant.subscriptionStatus === 'TRIAL') return Boolean(tenant.trialEndsAt && tenant.trialEndsAt > now)
   if (tenant.subscriptionStatus !== 'ACTIVE') return false
   return !tenant.nextDueAt || tenant.nextDueAt > now
+}
+
+function isAllowedSubscriptionTransition(from: string, to: string) {
+  const allowed: Record<string, string[]> = {
+    TRIAL: ['TRIAL', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'],
+    ACTIVE: ['ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'],
+    PAST_DUE: ['PAST_DUE', 'ACTIVE', 'SUSPENDED', 'CANCELED'],
+    SUSPENDED: ['SUSPENDED', 'ACTIVE', 'CANCELED'],
+    CANCELED: ['CANCELED', 'ACTIVE'],
+  }
+  return Boolean(allowed[from]?.includes(to))
 }
 
 type TenantEntitlements = {
@@ -648,36 +654,50 @@ async function copyLegacyData(client: TenantClient, tenant: { id: string; busine
   })
 }
 
-async function migrateTenantDatabase(url: string) {
-  const prismaCli = fileURLToPath(new URL('../node_modules/prisma/build/index.js', import.meta.url))
-  await execFileAsync(process.execPath, [prismaCli, 'migrate', 'deploy'], {
-    cwd: process.cwd(),
-    env: { ...process.env, DATABASE_URL: url },
-    timeout: 10 * 60 * 1000,
-    maxBuffer: 8 * 1024 * 1024,
-  })
-}
-
 function ensureTenantDatabaseMigrated(tenantId: string, encryptedUrl: string) {
   const existing = tenantMigrations.get(tenantId)
-  if (existing) return existing
-  const migration = migrateTenantDatabase(decryptDatabaseUrl(encryptedUrl)).catch((error: unknown) => {
-    tenantMigrations.delete(tenantId)
+  if (existing?.encryptedUrl === encryptedUrl) return existing.task
+  const migration = prepareTenant(decryptDatabaseUrl(encryptedUrl), tenantId).catch((error: unknown) => {
+    if (tenantMigrations.get(tenantId)?.task === migration) tenantMigrations.delete(tenantId)
     throw error
   })
-  tenantMigrations.set(tenantId, migration)
+  tenantMigrations.set(tenantId, { encryptedUrl, task: migration })
   return migration
 }
 
-async function recordExpiredDelete(client: TenantClient, tenantId: string, eventId: string, entityType: 'Order' | 'Payment', entityId: string) {
-  await client.$transaction(async (tx) => {
-    await tx.syncChange.upsert({
-      where: { eventId },
-      create: { eventId, establishmentId: tenantId, entityType, entityId, operation: 'DELETE', payload: toPrismaJsonValue({ id: entityId }) },
-      update: {},
-    })
-    if (entityType === 'Order') {
-      const order = await tx.order.findUnique({ where: { id: entityId } })
+function syncConflict(message: string): never {
+  throw Object.assign(new Error(message), { statusCode: 409 })
+}
+
+async function hasRecentDeleteTombstone(client: Prisma.TransactionClient, entityType: 'Order' | 'Payment', entityId: string) {
+  const tombstone = await client.syncChange.findFirst({
+    where: { entityType, entityId, operation: 'DELETE' },
+    select: { id: true },
+  })
+  return Boolean(tombstone)
+}
+
+async function applyChange(tx: Prisma.TransactionClient, tenantId: string, change: z.infer<typeof changeSchema>, kitchen: boolean, settlements: Set<string>) {
+  if (change.entityType === 'AdminUser') syncConflict('Use account management for users.')
+  const payloadValue = typeof change.payload === 'string' ? JSON.parse(change.payload) as unknown : change.payload
+  const payload = toPrismaJsonValue(z.record(z.string(), z.unknown()).parse(payloadValue))
+  const prior = await tx.syncChange.findUnique({ where: { eventId: change.id } })
+  if (prior) {
+    if (prior.establishmentId !== tenantId || prior.entityType !== change.entityType || prior.entityId !== change.entityId ||
+        prior.operation !== change.operation || !isDeepStrictEqual(prior.payload, payload)) syncConflict('Conflicting event ID.')
+    return
+  }
+  if (change.operation !== 'DELETE' && (change.entityType === 'Order' || change.entityType === 'Payment')) {
+    if (await hasRecentDeleteTombstone(tx, change.entityType, change.entityId)) syncConflict('Deleted financial record.')
+  }
+  await tx.syncChange.create({
+    data: { eventId: change.id, establishmentId: tenantId, entityType: change.entityType, entityId: change.entityId, operation: change.operation, payload },
+  })
+  if (change.operation === 'DELETE') {
+    if (change.entityType === 'VenueTable') await tx.venueTable.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+    if (change.entityType === 'Product') await tx.product.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+    if (change.entityType === 'Order') {
+      const order = await tx.order.findUnique({ where: { id: change.entityId } })
       if (order) {
         const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
         const payment = payments[0]
@@ -690,118 +710,77 @@ async function recordExpiredDelete(client: TenantClient, tenantId: string, event
           create: { id: `ledger:${order.id}`, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: new Date() },
           update: { closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
         })
-        await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', items: [] } })
+        await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', closedAt: order.closedAt ?? new Date(), items: [] } })
       }
     }
-  })
-}
-
-async function hasRecentDeleteTombstone(client: TenantClient, entityType: 'Order' | 'Payment', entityId: string) {
-  const tombstone = await client.syncChange.findFirst({
-    where: { entityType, entityId, operation: 'DELETE' },
-    select: { id: true },
-  })
-  return Boolean(tombstone)
-}
-
-async function applyChange(client: TenantClient, tenantId: string, change: z.infer<typeof changeSchema>) {
-  if (change.entityType === 'AdminUser') return
-  const payloadValue = typeof change.payload === 'string' ? JSON.parse(change.payload) as unknown : change.payload
-  const payload = toPrismaJsonValue(z.record(z.string(), z.unknown()).parse(payloadValue))
-  if (change.operation !== 'DELETE' && change.entityType === 'Order') {
-    const order = orderSchema.parse(payload)
-    if (await hasRecentDeleteTombstone(client, 'Order', order.id)) {
-      await recordExpiredDelete(client, tenantId, change.id, 'Order', order.id)
-      return
+    if (change.entityType === 'Payment') {
+      const payment = await tx.payment.findUnique({ where: { id: change.entityId } })
+      if (payment) {
+        await tx.financialLedger.updateMany({ where: { establishmentId: 'establishment', orderId: payment.orderId }, data: { paymentMethod: payment.method, totalCents: payment.amountCents } })
+      }
     }
+    if (change.entityType === 'Review') await tx.review.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+    return
   }
-  if (change.operation !== 'DELETE' && change.entityType === 'Payment') {
-    const payment = paymentSchema.parse(payload)
-    const order = await client.order.findUnique({ where: { id: payment.orderId }, select: { status: true, productionStatus: true, openedAt: true, closedAt: true, tableId: true } })
-    if (!order || await hasRecentDeleteTombstone(client, 'Payment', payment.id)) {
-      await recordExpiredDelete(client, tenantId, change.id, 'Payment', payment.id)
-      return
-    }
-  }
-  await client.$transaction(async (tx) => {
-    await tx.syncChange.upsert({
-      where: { eventId: change.id },
-      create: { eventId: change.id, establishmentId: tenantId, entityType: change.entityType, entityId: change.entityId, operation: change.operation, payload },
-      update: {},
+  if (change.entityType === 'Establishment') {
+    const value = establishmentSchema.parse(payload)
+    await tx.establishment.upsert({
+      where: { id: 'establishment' },
+      create: { id: 'establishment', name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance, createdAt: new Date(value.createdAt) },
+      update: { name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance },
     })
-    if (change.operation === 'DELETE') {
-      if (change.entityType === 'VenueTable') await tx.venueTable.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      if (change.entityType === 'Product') await tx.product.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      if (change.entityType === 'Order') {
-        const order = await tx.order.findUnique({ where: { id: change.entityId } })
-        if (order) {
-          const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
-          const payment = payments[0]
-          const items = Array.isArray(order.items) ? order.items as Array<{ quantity?: number; priceCents?: number }> : []
-          const itemCount = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
-          const subtotalCents = items.reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.priceCents) || 0), 0)
-          const totalCents = order.totalCents ?? subtotalCents
-          await tx.financialLedger.upsert({
-            where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
-            create: { id: `ledger:${order.id}`, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: new Date() },
-            update: { closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
-          })
-          await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', closedAt: order.closedAt ?? new Date(), items: [] } })
-        }
-      }
-      if (change.entityType === 'Payment') {
-        const payment = await tx.payment.findUnique({ where: { id: change.entityId } })
-        if (payment) {
-          await tx.financialLedger.updateMany({ where: { establishmentId: 'establishment', orderId: payment.orderId }, data: { paymentMethod: payment.method, totalCents: payment.amountCents } })
-        }
-      }
-      if (change.entityType === 'Review') await tx.review.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      return
+  } else if (change.entityType === 'VenueTable') {
+    const value = tableSchema.parse(payload)
+    await tx.venueTable.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', openedAt: value.openedAt ? new Date(value.openedAt) : null }, update: { name: value.name, sector: value.sector, status: value.status, attendantName: value.attendantName, openedAt: value.openedAt ? new Date(value.openedAt) : null, totalCents: value.totalCents } })
+  } else if (change.entityType === 'Product') {
+    const value = productSchema.parse(payload)
+    await tx.product.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt), updatedAt: new Date(value.updatedAt) }, update: { section: value.section, category: value.category, name: value.name, description: value.description, priceCents: value.priceCents, favorite: value.favorite, active: value.active, updatedAt: new Date(value.updatedAt) } })
+  } else if (change.entityType === 'Order') {
+    const value = orderSchema.parse(payload)
+    if (value.id !== change.entityId) syncConflict('Order ID mismatch.')
+    if (value.status === 'PAID') settlements.add(value.id)
+    const existing = await tx.order.findUnique({ where: { id: value.id } })
+    if (!kitchen && (value.productionStatus !== (existing?.productionStatus ?? 'RECEIVED') ||
+        (value.kanbanHiddenAt ?? null) !== (existing?.kanbanHiddenAt?.toISOString() ?? null))) {
+      throw Object.assign(new Error('Kitchen feature required.'), { statusCode: 403 })
     }
-    if (change.entityType === 'Establishment') {
-      const value = establishmentSchema.parse(payload)
-      await tx.establishment.upsert({
-        where: { id: 'establishment' },
-        create: { id: 'establishment', name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance, createdAt: new Date(value.createdAt) },
-        update: { name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance },
-      })
-    } else if (change.entityType === 'VenueTable') {
-      const value = tableSchema.parse(payload)
-      await tx.venueTable.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', openedAt: value.openedAt ? new Date(value.openedAt) : null }, update: { name: value.name, sector: value.sector, status: value.status, attendantName: value.attendantName, openedAt: value.openedAt ? new Date(value.openedAt) : null, totalCents: value.totalCents } })
-    } else if (change.entityType === 'Product') {
-      const value = productSchema.parse(payload)
-      await tx.product.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt), updatedAt: new Date(value.updatedAt) }, update: { section: value.section, category: value.category, name: value.name, description: value.description, priceCents: value.priceCents, favorite: value.favorite, active: value.active, updatedAt: new Date(value.updatedAt) } })
-    } else if (change.entityType === 'Order') {
-      const value = orderSchema.parse(payload)
-      const existing = await tx.order.findUnique({ where: { id: value.id }, select: { updatedAt: true } })
-      if (value.updatedAt && existing && existing.updatedAt.getTime() > Date.parse(value.updatedAt)) {
-        const conflict = new Error('Comanda foi alterada em outro dispositivo.') as Error & { statusCode: number }
-        conflict.statusCode = 409
-        throw conflict
-      }
-      await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
-    } else if (change.entityType === 'Payment') {
-      const value = paymentSchema.parse(payload)
-      await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })
-    } else if (change.entityType === 'RetentionPolicy') {
-      const value = retentionPolicySchema.parse(payload)
-      await tx.retentionPolicy.upsert({
-        where: { establishmentId: 'establishment' },
-        create: { establishmentId: 'establishment', operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
-        update: { operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
-      })
-    } else if (change.entityType === 'FinancialLedger') {
-      const value = financialLedgerSchema.parse(payload)
-      await tx.financialLedger.upsert({
-        where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: value.orderId } },
-        create: { id: value.id, establishmentId: 'establishment', orderId: value.orderId, closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
-        update: { closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
-      })
-    } else if (change.entityType === 'Review') {
-      const value = reviewSchema.parse(payload)
-      await tx.review.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, attendantName: value.attendantName, rating: value.rating, comment: value.comment, createdAt: new Date(value.createdAt) } })
+    if (existing?.status === 'PAID' && (value.status !== 'PAID' || value.totalCents !== existing.totalCents ||
+        value.paymentMethod !== existing.paymentMethod || value.closedAt !== existing.closedAt?.toISOString() ||
+        !isDeepStrictEqual(value.items, existing.items) || value.discountCents !== existing.discountCents ||
+        value.serviceChargeRate !== existing.serviceChargeRate)) syncConflict('Order already settled.')
+    if (value.updatedAt && existing && existing.updatedAt.getTime() > Date.parse(value.updatedAt)) {
+      const conflict = new Error('Comanda foi alterada em outro dispositivo.') as Error & { statusCode: number }
+      conflict.statusCode = 409
+      throw conflict
     }
-  })
+    await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
+  } else if (change.entityType === 'Payment') {
+    const value = paymentSchema.parse(payload)
+    if (value.id !== change.entityId) syncConflict('Payment ID mismatch.')
+    settlements.add(value.orderId)
+    const order = await tx.order.findUnique({ where: { id: value.orderId } })
+    if (!order || order.status === 'CANCELED') syncConflict('Order unavailable.')
+    const paid = await tx.payment.findFirst({ where: { OR: [{ orderId: value.orderId }, { id: value.id }] } })
+    if (paid) syncConflict('Payment already recorded.')
+    await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })
+  } else if (change.entityType === 'RetentionPolicy') {
+    const value = retentionPolicySchema.parse(payload)
+    await tx.retentionPolicy.upsert({
+      where: { establishmentId: 'establishment' },
+      create: { establishmentId: 'establishment', operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
+      update: { operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
+    })
+  } else if (change.entityType === 'FinancialLedger') {
+    const value = financialLedgerSchema.parse(payload)
+    await tx.financialLedger.upsert({
+      where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: value.orderId } },
+      create: { id: value.id, establishmentId: 'establishment', orderId: value.orderId, closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
+      update: { closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
+    })
+  } else if (change.entityType === 'Review') {
+    const value = reviewSchema.parse(payload)
+    await tx.review.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, attendantName: value.attendantName, rating: value.rating, comment: value.comment, createdAt: new Date(value.createdAt) } })
+  }
 }
 
 async function purgeTenantHistory(client: TenantClient, now = new Date()) {
@@ -830,11 +809,11 @@ async function purgeTenantHistory(client: TenantClient, now = new Date()) {
       await tx.financialLedger.upsert({
         where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
         create: { id: ledgerId, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: order.status, paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: now },
-        update: { closedAt: order.closedAt ?? order.openedAt, status: order.status, paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
+        update: {},
       })
       await tx.order.update({
         where: { id: order.id },
-        data: { attendantName: 'Cliente anonimizado', items: [], kanbanHiddenAt: order.kanbanHiddenAt ?? now },
+        data: { attendantName: 'Cliente anonimizado', kanbanHiddenAt: order.kanbanHiddenAt ?? now },
       })
       await tx.review.updateMany({
         where: { orderId: order.id },
@@ -857,6 +836,7 @@ function runTenantHistoryRetention() {
     for (const tenant of tenants) {
       if (!tenant.encryptedDatabaseUrl) continue
       try {
+        await ensureTenantDatabaseMigrated(tenant.id, tenant.encryptedDatabaseUrl)
         const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
         try {
           const removed = await purgeTenantHistory(entry.client)
@@ -899,6 +879,8 @@ app.addHook('preHandler', async (request, reply) => {
     '/api/crm/profiles/setup-password',
     '/api/auth/login',
     '/api/auth/setup-password',
+    '/api/auth/password-reset-request',
+    '/api/auth/change-temporary-password',
   ].some((path) => request.url.startsWith(path))
   if (exempt) return
   const claims = verifyToken(cookieToken)
@@ -961,12 +943,21 @@ function rateLimit(
 const tenantClientReaper = setInterval(evictTenantClients, 60_000)
 tenantClientReaper.unref()
 requireSecretConfiguration()
+if (!maintenance) {
+  if (isNeon(centralUrl)) await verifyNeonRuntime(prisma, 'master')
+  else await bindDatabase(prisma, 'master')
+}
+
+app.get('/live', async (_request, reply) => {
+  reply.header('cache-control', 'no-store')
+  return { ok: true, maintenance, revision: releaseRevision(process.env) }
+})
 
 app.get('/health', async (_request, reply) => {
   reply.header('cache-control', 'no-store')
   try {
     await prisma.$queryRaw`SELECT 1`
-    return { ok: true, service: 'brubar-api', database: 'connected' }
+    return { ok: true, service: 'brubar-api', database: 'connected', revision: releaseRevision(process.env) }
   } catch (error) {
     app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Central database health check failed')
     return reply.code(503).send({ ok: false, service: 'brubar-api', database: 'unavailable' })
@@ -1932,28 +1923,32 @@ app.post('/api/crm/tenants/:id/reset-password', async (request, reply) => {
   const claims = await requireCrmRole(request, reply, ['MASTER'])
   if (!claims) return
   const params = z.object({ id: z.uuid() }).parse(request.params)
-  const setupToken = randomBytes(32).toString('base64url')
-  const setupTokenHash = createHmac('sha256', tokenSecret).update(setupToken).digest('hex')
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
   const updated = await prisma.$transaction(async (client) => {
     const result = await client.tenant.updateMany({
       where: { id: params.id, archivedAt: null },
       data: {
-        passwordSetupTokenHash: setupTokenHash,
-        passwordSetupExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        passwordHash: await hashPassword(TEMPORARY_PASSWORD),
+        passwordSetupTokenHash: `${TEMPORARY_PASSWORD_MARKER_PREFIX}${params.id}`,
+        passwordSetupExpiresAt: expiresAt,
         authVersion: { increment: 1 },
-        onboardingStatus: 'INVITE_PENDING',
-        onboardingStep: 4,
         onboardingError: null,
       },
     })
-    if (result.count) await recordCrmAudit(params.id, 'password.setup-link-issued', undefined, client, claims.crmEmail)
+    if (result.count) {
+      await client.supportTicket.updateMany({
+        where: { tenantId: params.id, category: 'PASSWORD_RESET', status: { in: ['OPEN', 'IN_PROGRESS', 'WAITING_CUSTOMER'] } },
+        data: { status: 'RESOLVED', resolvedAt: new Date() },
+      })
+      await recordCrmAudit(params.id, 'password.temporary-reset', { expiresAt: expiresAt.toISOString() }, client, claims.crmEmail)
+    }
     return result
   })
   if (!updated.count) {
     const tenant = await prisma.tenant.findUnique({ where: { id: params.id }, select: { id: true } })
-    return reply.code(tenant ? 409 : 404).send({ error: tenant ? 'Restore this client before resetting access.' : 'Client not found.' })
+    return reply.code(tenant ? 409 : 404).send({ error: tenant ? 'Restaure este cliente antes de resetar a senha.' : 'Cliente não encontrado.' })
   }
-  return { setupToken }
+  return { temporaryPassword: TEMPORARY_PASSWORD, expiresAt: expiresAt.toISOString() }
 })
 
 app.get('/api/auth/session', async (request, reply) => {
@@ -2033,6 +2028,9 @@ app.patch('/api/crm/tenants/:id/subscription', async (request, reply) => {
   }).parse(request.body)
   const currentTenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!currentTenant) return reply.code(404).send({ error: 'Client not found.' })
+  if (!isAllowedSubscriptionTransition(currentTenant.subscriptionStatus, input.subscriptionStatus)) {
+    return reply.code(409).send({ error: `Transição de assinatura inválida: ${currentTenant.subscriptionStatus} -> ${input.subscriptionStatus}.` })
+  }
   const configuredPlan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
   if (!configuredPlan && input.planName !== currentTenant.planName) {
     return reply.code(400).send({ error: 'Select a plan available in the subscription catalog.' })
@@ -2079,14 +2077,28 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
   const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before registering a payment.' })
-  if (input.idempotencyKey) {
-    const existing = await prisma.tenantPayment.findUnique({ where: { idempotencyKey: input.idempotencyKey } })
+  const idempotencyKey = input.idempotencyKey ?? 'manual:' + createHash('sha256').update(JSON.stringify([
+    tenant.id, input.amountCents, input.method, Date.parse(input.paidAt), Date.parse(input.periodEndsAt), input.paymentKind,
+  ])).digest('hex')
+  const result = await prisma.$transaction(async (client) => {
+    await client.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'manual:' + idempotencyKey}))`
+    const existing = await client.tenantPayment.findUnique({ where: { idempotencyKey } })
     if (existing) {
-      if (existing.tenantId !== tenant.id) return reply.code(409).send({ error: 'This idempotency key belongs to another client.' })
-      return { payment: existing, duplicated: true }
+      if (existing.tenantId !== tenant.id || existing.provider !== 'MANUAL' || existing.amountCents !== input.amountCents ||
+          existing.method !== input.method || existing.paymentKind !== input.paymentKind || existing.prorationCents !== input.prorationCents ||
+          existing.paidAt.getTime() !== Date.parse(input.paidAt) || existing.periodEndsAt?.getTime() !== Date.parse(input.periodEndsAt) ||
+          existing.periodStartsAt?.getTime() !== (input.periodStartsAt ? Date.parse(input.periodStartsAt) : undefined) ||
+          existing.reference !== (input.reference ?? null) || existing.note !== (input.note ?? null)) {
+        return { conflict: true } as const
+      }
+      return { payment: existing, duplicated: true } as const
     }
-  }
-  const payment = await prisma.$transaction(async (client) => {
+    const updated = await client.tenant.updateMany({
+      where: { id: tenant.id, archivedAt: null, subscriptionStatus: { not: 'CANCELED' },
+        OR: [{ nextDueAt: null }, { nextDueAt: { lte: new Date(input.periodEndsAt) } }] },
+      data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
+    })
+    if (!updated.count) return { conflict: true } as const
     const created = await client.tenantPayment.create({
       data: {
         tenantId: tenant.id,
@@ -2094,7 +2106,7 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
         method: input.method,
         status: 'CONFIRMED',
         provider: 'MANUAL',
-        idempotencyKey: input.idempotencyKey ?? null,
+        idempotencyKey,
         paymentKind: input.paymentKind,
         prorationCents: input.prorationCents,
         confirmedAt: new Date(input.paidAt),
@@ -2105,18 +2117,19 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
         note: input.note,
       },
     })
-    await client.tenant.update({
-      where: { id: tenant.id },
-      data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
-    })
     await recordCrmAudit(tenant.id, 'payment.recorded', { amountCents: input.amountCents, method: input.method, periodEndsAt: input.periodEndsAt }, client, claims.crmEmail)
-    return created
+    return { payment: created, duplicated: false } as const
   })
-  return reply.code(201).send({ payment })
+  if ('conflict' in result) return reply.code(409).send({ error: 'Confira a chave, os dados do pagamento e o vencimento da assinatura.' })
+  return reply.code(result.duplicated ? 200 : 201).send(result)
 })
 
 app.post('/api/webhooks/:provider/payments', async (request, reply) => {
   const params = z.object({ provider: z.enum(['TEST', 'ASAAS', 'MERCADO_PAGO']) }).parse(request.params)
+  if (params.provider !== process.env.PAYMENT_WEBHOOK_PROVIDER ||
+      (params.provider === 'TEST' && process.env.NODE_ENV === 'production')) {
+    return reply.code(503).send({ error: 'Automatic billing disabled for this provider.' })
+  }
   const signature = request.headers['x-webhook-signature']
   const secret = process.env.PAYMENT_WEBHOOK_SECRET ?? ''
   if (!secret) return reply.code(503).send({ error: 'Payment webhook authentication is not configured.' })
@@ -2149,83 +2162,73 @@ app.post('/api/webhooks/:provider/payments', async (request, reply) => {
         ? 'REFUNDED'
         : 'FAILED'
   const outcome = await prisma.$transaction(async (client) => {
-    const event = await client.paymentWebhookEvent.create({
-      data: {
-        provider: params.provider,
-        eventId: input.eventId,
-        tenantId: tenant.id,
-        eventType: input.eventType,
-      },
-    }).catch((error: unknown) => {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') return null
-      throw error
+    // Serialize provider transitions before looking up either payment identifier.
+    await client.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'billing:' + params.provider}))`
+    const provider = params.provider
+    const eventId = input.eventId
+    const seen = await client.paymentWebhookEvent.findUnique({ where: { provider_eventId: { provider, eventId } } })
+    if (seen) {
+      if (seen.tenantId !== tenant.id || seen.eventType !== input.eventType) syncConflict('Conflicting billing event.')
+      return 'duplicate' as const
+    }
+    const matches = await client.tenantPayment.findMany({
+      where: { OR: [{ idempotencyKey: input.idempotencyKey }, { provider, providerPaymentId: input.providerPaymentId }] },
+      take: 2,
     })
-    if (!event) return 'duplicate' as const
-    if (status === 'CONFIRMED') {
-      const existing = await client.tenantPayment.findFirst({
-        where: {
-          OR: [
-            { idempotencyKey: input.idempotencyKey },
-            { provider: params.provider, providerPaymentId: input.providerPaymentId },
-          ],
-        },
-      })
-      if (existing) {
-        await client.paymentWebhookEvent.update({
-          where: { id: event.id },
-          data: { processedAt: new Date() },
-        })
-        return 'duplicate' as const
-      }
+    const existing = matches[0]
+    if (matches.length > 1 || (existing && (existing.tenantId !== tenant.id || existing.provider !== provider ||
+        existing.providerPaymentId !== input.providerPaymentId || existing.amountCents !== input.amountCents ||
+        existing.paymentKind !== input.paymentKind || existing.periodEndsAt?.getTime() !== Date.parse(input.periodEndsAt)))) {
+      syncConflict('Conflicting payment reference.')
+    }
+    const event = await client.paymentWebhookEvent.create({
+      data: { provider, eventId, tenantId: tenant.id, eventType: input.eventType },
+    })
+    if (existing && (existing.status === status || existing.status === 'REFUNDED' ||
+        (existing.status === 'CONFIRMED' && status !== 'REFUNDED') ||
+        (existing.status === 'FAILED' && status === 'PENDING'))) {
+      await client.paymentWebhookEvent.update({ where: { id: event.id }, data: { processedAt: new Date() } })
+      return 'duplicate' as const
+    }
+    const now = new Date()
+    const transition = {
+      status, gatewayEventId: eventId,
+      ...(status === 'CONFIRMED' ? { confirmedAt: now, paidAt: now } : {}),
+    }
+    if (existing) {
+      await client.tenantPayment.update({ where: { id: existing.id }, data: transition })
+    } else {
       await client.tenantPayment.create({
         data: {
-          tenantId: tenant.id,
-          amountCents: input.amountCents,
-          method: params.provider === 'ASAAS' ? 'PIX' : params.provider === 'MERCADO_PAGO' ? 'PIX' : 'OTHER',
-          status,
-          provider: params.provider,
-          providerPaymentId: input.providerPaymentId,
-          idempotencyKey: input.idempotencyKey,
-          gatewayEventId: input.eventId,
-          paymentKind: input.paymentKind,
-          confirmedAt: new Date(),
-          paidAt: new Date(),
+          ...transition, tenantId: tenant.id, provider, providerPaymentId: input.providerPaymentId,
+          amountCents: input.amountCents, method: 'OTHER', idempotencyKey: input.idempotencyKey,
+          paymentKind: input.paymentKind, periodEndsAt: new Date(input.periodEndsAt),
           periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
-          periodEndsAt: new Date(input.periodEndsAt),
         },
       })
-      await client.tenant.update({
-        where: { id: tenant.id },
-        data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
+    }
+    if (status === 'CONFIRMED') {
+      const due = new Date(input.periodEndsAt)
+      if (due > now) await client.tenant.updateMany({
+        where: { id: tenant.id, subscriptionStatus: { not: 'CANCELED' }, OR: [{ nextDueAt: null }, { nextDueAt: { lte: due } }] },
+        data: { subscriptionStatus: 'ACTIVE', nextDueAt: due, billingAlertMessage: null, billingAlertCreatedAt: null },
       })
-    } else {
-      await client.tenantPayment.upsert({
-        where: { idempotencyKey: input.idempotencyKey },
-        create: {
-          tenantId: tenant.id,
-          amountCents: input.amountCents,
-          method: 'OTHER',
-          status,
-          provider: params.provider,
-          providerPaymentId: input.providerPaymentId,
-          idempotencyKey: input.idempotencyKey,
-          gatewayEventId: input.eventId,
-          paymentKind: input.paymentKind,
-          paidAt: new Date(),
-          periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
-          periodEndsAt: new Date(input.periodEndsAt),
-        },
-        update: { status, gatewayEventId: input.eventId, providerPaymentId: input.providerPaymentId },
+    } else if (status === 'REFUNDED') {
+      await client.tenant.updateMany({
+        where: { id: tenant.id, billingAlertMessage: null },
+        data: { billingAlertMessage: 'Estorno registrado. Revise o periodo da assinatura com o suporte.', billingAlertCreatedAt: now },
       })
-      if (status === 'FAILED') {
-        await client.tenant.update({ where: { id: tenant.id }, data: { subscriptionStatus: 'PAST_DUE' } })
-      }
+    } else if (status === 'FAILED') {
+      await client.tenant.updateMany({
+        where: { id: tenant.id, subscriptionStatus: 'ACTIVE', nextDueAt: { lte: now } },
+        data: { subscriptionStatus: 'PAST_DUE' },
+      })
     }
     await client.paymentWebhookEvent.update({
       where: { id: event.id },
       data: { processedAt: new Date() },
     })
-    await recordCrmAudit(tenant.id, 'payment.webhook-confirmed', {
+    await recordCrmAudit(tenant.id, `payment.webhook-${status.toLowerCase()}`, {
       provider: params.provider,
       eventId: input.eventId,
       status,
@@ -2356,11 +2359,11 @@ app.patch('/api/crm/plan-requests/:id', async (request, reply) => {
     }
     const message = input.decision === 'APPROVE'
       ? `Sua solicitação foi aprovada. Seu plano agora é ${plan.name}.`
-      : `Sua solicitação de upgrade para ${plan.name} não foi aprovada. Fale com a equipe Brubar se precisar de ajuda.`
+      : `Sua solicitação de plano para ${plan.name} não foi aprovada. Fale com a equipe Brubar se precisar de ajuda.`
     await client.crmNotification.create({
-      data: { tenantId: planRequest.tenantId, title: 'Solicitação de upgrade atualizada', message, senderEmail: claims.crmEmail ?? crmMasterEmail },
+      data: { tenantId: planRequest.tenantId, title: 'Solicitação de plano atualizada', message, senderEmail: claims.crmEmail ?? crmMasterEmail },
     })
-    await recordCrmAudit(planRequest.tenantId, `subscription.upgrade-${input.decision.toLowerCase()}`, { requestId: planRequest.id, planName: plan.name }, client, claims.crmEmail)
+    await recordCrmAudit(planRequest.tenantId, `subscription.plan-${input.decision.toLowerCase()}`, { requestId: planRequest.id, planName: plan.name }, client, claims.crmEmail)
     return { tenantId: planRequest.tenantId, requestedPlanName: plan.name, decision: input.decision }
   })
   if (outcome === 'missing') return reply.code(404).send({ error: 'Upgrade request not found.' })
@@ -2497,7 +2500,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
       throw new Error('Could not generate the tenant database credential URL.')
     }
     await admin.$disconnect()
-    await migrateTenantDatabase(tenantCredentialUrl)
+    await prepareTenant(tenantCredentialUrl, tenant.id, true)
     const client = new PrismaClient({ datasourceUrl: tenantCredentialUrl })
     try {
       await client.$connect()
@@ -2529,7 +2532,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
         where: { id: tenant.id },
         data: {
           databaseStatus: 'ACTIVE',
-          databaseResourceId: null,
+          databaseResourceId: databaseResourceId(tenantCredentialUrl),
           encryptedDatabaseUrl: encryptDatabaseUrl(tenantCredentialUrl),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
@@ -2552,7 +2555,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
         databaseResourceId: null,
         onboardingStatus: 'FAILED',
         onboardingStep: 3,
-        onboardingError: error instanceof Error ? error.message : 'Provisionamento compartilhado falhou.',
+        onboardingError: 'Provisionamento compartilhado falhou.',
       },
     })
     await recordCrmAudit(tenant.id, 'database.shared-staging-failed', undefined, prisma, claims.crmEmail)
@@ -2569,7 +2572,12 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   const params = z.object({ id: z.uuid() }).parse(request.params)
   const input = z.object({ databaseUrl: z.string().trim().min(30).max(2000), copyLegacyData: z.boolean() }).parse(request.body)
   const url = normalizeTenantDatabaseUrl(input.databaseUrl)
-  if (!url) return reply.code(400).send({ error: 'Informe uma URL interna PostgreSQL do Render. Em desenvolvimento local, somente localhost pode ser usado.' })
+  if (!url) return reply.code(400).send({ error: 'Informe uma conexão PostgreSQL válida do Render ou da Neon.' })
+  const resource = databaseResourceId(url)
+  if (resource === databaseResourceId(centralUrl) ||
+      await prisma.tenant.findFirst({ where: { databaseResourceId: resource, id: { not: params.id } } })) {
+    return reply.code(409).send({ error: 'Banco reservado para outro uso.' })
+  }
   const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before linking a database.' })
@@ -2602,7 +2610,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   })
   if (claim.count !== 1) return reply.code(409).send({ error: 'This client is already being linked or has an active database.' })
   try {
-    await migrateTenantDatabase(url)
+    await prepareTenant(url, tenant.id, true)
     const client = new PrismaClient({ datasourceUrl: url })
     try {
       await client.$connect()
@@ -2630,7 +2638,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
         where: { id: tenant.id },
         data: {
           databaseStatus: 'ACTIVE',
-          databaseResourceId: null,
+          databaseResourceId: resource,
           encryptedDatabaseUrl: encryptDatabaseUrl(url),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
@@ -2652,12 +2660,12 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
         databaseResourceId: null,
         onboardingStatus: 'FAILED',
         onboardingStep: 3,
-        onboardingError: error instanceof Error ? error.message : 'Provisionamento falhou.',
+        onboardingError: 'Falha ao validar ou preparar o banco. Confira a identidade e as permissões.',
       },
     })
     await recordCrmAudit(tenant.id, 'database.link-failed', undefined, prisma, claims.crmEmail)
     app.log.error({ tenantId: tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database linking failed')
-    return reply.code(502).send({ error: 'Database linking failed. Check the Render resource and server logs, then retry.' })
+    return reply.code(502).send({ error: 'Falha ao vincular o banco. Confira identidade, migrations e permissões.' })
   }
 })
 
@@ -2665,7 +2673,19 @@ app.post('/api/auth/login', async (request, reply) => {
   const input = z.object({ email: z.string().trim().pipe(z.email()), password: z.string().min(1) }).parse(request.body)
   if (!await persistentRateLimit(request, reply, `tenant-login:${request.ip}:${input.email.toLowerCase()}`, 5, 15 * 60 * 1000)) return
   const tenant = await prisma.tenant.findUnique({ where: { email: input.email.toLowerCase() } })
-  if (!tenant || tenant.archivedAt || tenant.passwordSetupTokenHash || !await verifyPassword(input.password, tenant.passwordHash)) return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
+  const temporaryPasswordActive = Boolean(tenant?.passwordSetupTokenHash?.startsWith(TEMPORARY_PASSWORD_MARKER_PREFIX))
+  if (!tenant || tenant.archivedAt || (tenant.passwordSetupTokenHash && !temporaryPasswordActive) || !await verifyPassword(input.password, tenant.passwordHash)) return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
+  if (temporaryPasswordActive) {
+    if (!tenant.passwordSetupExpiresAt || tenant.passwordSetupExpiresAt <= new Date()) {
+      return reply.code(403).send({ error: 'A senha temporária expirou. Solicite uma nova redefinição ao administrador do Brubar.' })
+    }
+    return {
+      passwordChangeRequired: true,
+      passwordChangeToken: createToken(PASSWORD_CHANGE_TOKEN_KIND, tenant.id, tenant.authVersion),
+      tenantId: tenant.id,
+      publicSlug: tenant.publicSlug,
+    }
+  }
   if (tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) return reply.code(403).send({ error: 'A conta ainda aguarda a configuração do banco de dados.' })
   const entitlements = await resolveTenantEntitlements(tenant)
   if (entitlements.maxUsers > 0) {
@@ -2682,11 +2702,18 @@ app.post('/api/auth/login', async (request, reply) => {
   }
   const subscriptionActive = hasActiveSubscription(tenant)
   if (!subscriptionActive && !tenant.billingAlertMessage) return reply.code(402).send({ error: 'Assinatura vencida ou suspensa. Entre em contato com o suporte.' })
-  const mfaToken = createToken(MFA_TOKEN_KIND, tenant.id, tenant.authVersion)
-  if (!tenant.mfaEnabled || !tenant.mfaSecretEncrypted) {
-    return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: base32Encode(randomBytes(20)), tenantId: tenant.id, publicSlug: tenant.publicSlug }
+  // MFA is only for the CRM control panel. Shop clients log in with password only.
+  const token = createToken(TENANT_TOKEN_KIND, tenant.id, tenant.authVersion)
+  const sessionClaims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(TENANT_COOKIE, token, TENANT_SESSION_MS / 1000))
+  return {
+    token,
+    csrfToken: csrfForClaims(sessionClaims),
+    tenantId: tenant.id,
+    publicSlug: tenant.publicSlug,
+    subscriptionActive,
+    user: { id: `user-${tenant.id}`, establishmentId: 'establishment', name: tenant.contactName, email: tenant.email, role: 'ADMIN' as const, createdAt: tenant.createdAt.toISOString() },
   }
-  return { mfaRequired: true, mfaToken, tenantId: tenant.id, publicSlug: tenant.publicSlug }
 
 })
 
@@ -2772,6 +2799,79 @@ app.post('/api/auth/setup-password', async (request, reply) => {
     },
   })
   if (updated.count !== 1) return reply.code(400).send({ error: 'O convite já foi utilizado ou expirou. Solicite um novo link ao administrador.' })
+  return { ok: true }
+})
+
+app.post('/api/auth/password-reset-request', async (request, reply) => {
+  const input = z.object({ email: z.string().trim().pipe(z.email()) }).parse(request.body)
+  const email = input.email.toLowerCase()
+  if (!await persistentRateLimit(request, reply, `password-reset-request:${request.ip}:${email}`, 3, 60 * 60 * 1000)) return
+  const tenant = await prisma.tenant.findUnique({ where: { email } })
+  if (tenant && !tenant.archivedAt) {
+    const existing = await prisma.supportTicket.findFirst({
+      where: { tenantId: tenant.id, category: 'PASSWORD_RESET', status: { in: ['OPEN', 'IN_PROGRESS', 'WAITING_CUSTOMER'] } },
+      select: { id: true },
+    })
+    if (!existing) {
+      await prisma.$transaction(async (client) => {
+        const ticket = await client.supportTicket.create({
+          data: {
+            tenantId: tenant.id,
+            subject: `Redefinição de senha solicitada — ${tenant.businessName}`,
+            category: 'PASSWORD_RESET',
+            messages: {
+              create: {
+                authorType: 'TENANT',
+                authorName: tenant.contactName,
+                authorEmail: tenant.email,
+                body: 'O cliente informou que esqueceu a senha e confirmou a solicitação de redefinição na tela de login. Pesquise o cliente em Clientes e use a opção de resetar a senha.',
+              },
+            },
+          },
+        })
+        await recordCrmAudit(tenant.id, 'password.reset-requested', { ticketId: ticket.id }, client, tenant.email)
+      })
+    }
+  }
+  return { ok: true }
+})
+
+app.post('/api/auth/change-temporary-password', async (request, reply) => {
+  const input = z.object({ token: z.string().min(20), password: z.string().max(128) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `temporary-password-change:${request.ip}`, 10, 60 * 60 * 1000)) return
+  const claims = verifyToken(input.token)
+  if (!claims || claims.kind !== PASSWORD_CHANGE_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
+    return reply.code(401).send({ error: 'A sessão de troca de senha expirou. Entre novamente com a senha temporária.' })
+  }
+  if (input.password === TEMPORARY_PASSWORD) return reply.code(400).send({ error: 'Escolha uma senha diferente da senha temporária.' })
+  const passwordFailures = getPasswordPolicyFailures(input.password)
+  if (passwordFailures.length) return reply.code(400).send({ error: `A senha precisa atender a estes requisitos: ${passwordFailures.join(', ')}.` })
+  const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
+  if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion
+    || tenant.passwordSetupTokenHash !== `${TEMPORARY_PASSWORD_MARKER_PREFIX}${tenant.id}`
+    || !tenant.passwordSetupExpiresAt || tenant.passwordSetupExpiresAt <= new Date()) {
+    return reply.code(403).send({ error: 'A senha temporária não é mais válida. Solicite uma nova redefinição ao administrador do Brubar.' })
+  }
+  const updated = await prisma.$transaction(async (client) => {
+    const result = await client.tenant.updateMany({
+      where: {
+        id: tenant.id,
+        authVersion: claims.authVersion,
+        passwordSetupTokenHash: `${TEMPORARY_PASSWORD_MARKER_PREFIX}${tenant.id}`,
+        passwordSetupExpiresAt: { gt: new Date() },
+      },
+      data: {
+        passwordHash: await hashPassword(input.password),
+        passwordSetupTokenHash: null,
+        passwordSetupExpiresAt: null,
+        authVersion: { increment: 1 },
+        onboardingError: null,
+      },
+    })
+    if (result.count) await recordCrmAudit(tenant.id, 'password.temporary-changed', undefined, client, tenant.email)
+    return result
+  })
+  if (updated.count !== 1) return reply.code(409).send({ error: 'A senha já foi alterada. Entre com a nova senha.' })
   return { ok: true }
 })
 
@@ -2970,6 +3070,9 @@ app.post('/api/auth/subscription/upgrade-request', async (request, reply) => {
 app.post('/api/auth/subscription/change-request', async (request, reply) => {
   const tenant = await authenticatedTenantAccount(request, reply)
   if (!tenant) return
+  if (tenant.subscriptionStatus === 'SUSPENDED' || tenant.subscriptionStatus === 'CANCELED') {
+    return reply.code(409).send({ error: 'A assinatura suspensa ou cancelada precisa ser regularizada antes de alterar o plano.' })
+  }
   const input = z.object({ planName: z.string().trim().min(2).max(80) }).parse(request.body)
   const plan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
   const currentPlan = tenant.planId
@@ -2977,51 +3080,27 @@ app.post('/api/auth/subscription/change-request', async (request, reply) => {
     : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
   if (!plan || !currentPlan) return reply.code(400).send({ error: 'O plano solicitado não está disponível.' })
   if (plan.sortOrder === currentPlan.sortOrder) return reply.code(400).send({ error: 'Selecione um plano diferente do plano atual.' })
-  const outcome = await prisma.$transaction(async (client) => {
-    const planRequest = await client.planChangeRequest.create({
+  const existingRequest = await prisma.planChangeRequest.findFirst({ where: { tenantId: tenant.id, status: 'PENDING' }, select: { id: true } })
+  if (existingRequest) return reply.code(409).send({ error: 'Já existe uma solicitação de plano aguardando aprovação.' })
+  const planRequest = await prisma.$transaction(async (client) => {
+    const created = await client.planChangeRequest.create({
       data: {
         tenantId: tenant.id,
         requestedPlanName: plan.name,
         requestedMonthlyAmountCents: plan.monthlyAmountCents,
-        status: 'APPROVED',
-        resolvedAt: new Date(),
-        resolvedBy: 'AUTOMATIC',
+        status: 'PENDING',
       },
     })
-    await client.tenant.update({
-      where: { id: tenant.id },
-      data: {
-        planName: plan.name,
-        planId: plan.id,
-        monthlyAmountCents: plan.monthlyAmountCents,
-      },
-    })
-    await client.crmNotification.create({
-      data: {
-        tenantId: tenant.id,
-        title: 'Plano atualizado',
-        message: plan.sortOrder > currentPlan.sortOrder
-          ? `Seu plano foi atualizado automaticamente para ${plan.name}. Os recursos Premium já estão disponíveis.`
-          : `Seu plano foi alterado automaticamente para ${plan.name}.`,
-        senderEmail: 'sistema',
-      },
-    })
-    await recordCrmAudit(
-      tenant.id,
-      plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-approved-auto' : 'subscription.downgrade-approved-auto',
-      { requestId: planRequest.id, planName: plan.name, previousPlanName: tenant.planName },
-      client,
-      tenant.email,
-    )
-    return planRequest
+    await recordCrmAudit(tenant.id, plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-requested' : 'subscription.downgrade-requested', { requestId: created.id, planName: plan.name, previousPlanName: tenant.planName }, client, tenant.email)
+    return created
   })
-  return reply.code(200).send({
+  return reply.code(201).send({
     request: {
-      id: outcome.id,
-      requestedPlanName: outcome.requestedPlanName,
-      requestedAt: outcome.requestedAt,
-      status: outcome.status,
-      appliedAutomatically: true,
+      id: planRequest.id,
+      requestedPlanName: planRequest.requestedPlanName,
+      requestedAt: planRequest.requestedAt,
+      status: planRequest.status,
+      appliedAutomatically: false,
     },
   })
 })
@@ -3123,38 +3202,25 @@ app.post('/api/sync/push', async (request, reply) => {
   if (!context) return
   try {
     const input = pushSchema.parse(request.body)
-    if (context.entitlements.features.kitchen !== 'AVAILABLE') {
-      const hasKitchenChange = input.changes.some((change) => {
-        if (change.entityType !== 'Order') return false
-        try {
-          const payload = typeof change.payload === 'string' ? JSON.parse(change.payload) : change.payload
-          return typeof payload === 'object' && payload !== null && 'productionStatus' in payload
-        } catch {
-          return false
-        }
-      })
-      if (hasKitchenChange) return entitlementDenied(reply, 'kitchen')
-    }
-    if (context.entitlements.features.team_permissions !== 'AVAILABLE') {
-      const addsUser = input.changes.some((change) => change.entityType === 'AdminUser' && change.operation !== 'DELETE')
-      if (addsUser) return entitlementDenied(reply, 'team_permissions')
-    }
-    if (context.entitlements.maxUsers > 0) {
-      const createsUser = input.changes.filter((change) => change.entityType === 'AdminUser' && change.operation === 'CREATE')
-      if (createsUser.length) {
-        const currentUsers = await context.client.adminUser.count({ where: { establishmentId: 'establishment' } })
-        if (currentUsers + createsUser.length > context.entitlements.maxUsers) {
-          return reply.code(403).send({
-            error: 'O limite de usuários deste plano foi atingido.',
-            code: 'USER_LIMIT_REACHED',
-            maxUsers: context.entitlements.maxUsers,
-          })
+    if (input.changes.some(change => change.entityType === 'AdminUser')) return entitlementDenied(reply, 'team_permissions')
+    if (new Set(input.changes.map(change => change.id)).size !== input.changes.length) syncConflict('Duplicate event ID in batch.')
+    await context.client.$transaction(async tx => {
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${context.tenant.id}))`
+      const settlements = new Set<string>()
+      for (const change of input.changes) {
+        await applyChange(tx, context.tenant.id, change, context.entitlements.features.kitchen === 'AVAILABLE', settlements)
+      }
+      for (const orderId of settlements) {
+        const order = await tx.order.findUnique({ where: { id: orderId } })
+        const payments = await tx.payment.findMany({ where: { orderId }, take: 2 })
+        if (order?.status !== 'PAID' || !order.closedAt || payments.length !== 1 ||
+            payments[0].method !== order.paymentMethod || payments[0].amountCents !== order.totalCents) {
+          syncConflict('Inconsistent checkout.')
         }
       }
-    }
-    for (const change of input.changes) await applyChange(context.client, context.tenant.id, change)
+    }, { timeout: 30000 })
     if (context.support) await recordCrmAudit(context.tenant.id, 'support-session.data-changed', { changeCount: input.changes.length, entities: [...new Set(input.changes.map((change) => change.entityType))] }, prisma, context.supportActorEmail ?? crmMasterEmail)
-    return reply.send({ accepted: input.changes.length })
+    return reply.send({ accepted: input.changes.length, acceptedIds: input.changes.map(change => change.id) })
   } finally {
     releaseTenantClient(context.tenant.id)
   }
@@ -3320,10 +3386,16 @@ async function runSubscriptionLifecycle() {
       where: { archivedAt: null, subscriptionStatus: 'ACTIVE', nextDueAt: { lte: now } },
       data: { subscriptionStatus: 'PAST_DUE' },
     })
-    if (expiredTrials.count || expiredActive.count) {
+    const graceCutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
+    const overdueSuspended = await client.tenant.updateMany({
+      where: buildOverdueSuspensionFilter(graceCutoff),
+      data: { subscriptionStatus: 'SUSPENDED', authVersion: { increment: 1 } },
+    })
+    if (expiredTrials.count || expiredActive.count || overdueSuspended.count) {
       await recordCrmAudit(null, 'subscription.lifecycle-overdue', {
         expiredTrials: expiredTrials.count,
         expiredActive: expiredActive.count,
+        overdueSuspended: overdueSuspended.count,
       }, client, 'system')
     }
   })
@@ -3332,37 +3404,39 @@ async function runSubscriptionLifecycle() {
 const port = Number(process.env.PORT ?? 8787)
 const host = process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'
 await app.listen({ port, host })
-const historyRetentionTimer = setInterval(() => {
-  void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Scheduled history retention failed'))
-}, 24 * 60 * 60 * 1000)
-historyRetentionTimer.unref()
-const backupTimer = setInterval(() => {
-  if (process.env.BACKUP_ENABLED !== 'true') return
-  void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Scheduled backup run failed'))
-}, 24 * 60 * 60 * 1000)
-backupTimer.unref()
-const subscriptionLifecycleTimer = setInterval(() => {
-  void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Subscription lifecycle update failed'))
-}, 60 * 60 * 1000)
-subscriptionLifecycleTimer.unref()
-const revokedSessionCleanupTimer = setInterval(() => {
-  void purgeExpiredRevokedSessions().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Revoked-session cleanup failed'))
-}, 60 * 60 * 1000)
-revokedSessionCleanupTimer.unref()
-void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup history retention failed'))
-void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup subscription lifecycle update failed'))
-if (process.env.BACKUP_ENABLED === 'true') void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Startup backup run failed'))
+if (!maintenance) {
+  const historyRetentionTimer = setInterval(() => {
+    void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Scheduled history retention failed'))
+  }, 24 * 60 * 60 * 1000)
+  historyRetentionTimer.unref()
+  const backupTimer = setInterval(() => {
+    if (process.env.BACKUP_ENABLED !== 'true') return
+    void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Scheduled backup run failed'))
+  }, 24 * 60 * 60 * 1000)
+  backupTimer.unref()
+  const subscriptionLifecycleTimer = setInterval(() => {
+    void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Subscription lifecycle update failed'))
+  }, 60 * 60 * 1000)
+  subscriptionLifecycleTimer.unref()
+  const revokedSessionCleanupTimer = setInterval(() => {
+    void purgeExpiredRevokedSessions().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Revoked-session cleanup failed'))
+  }, 60 * 60 * 1000)
+  revokedSessionCleanupTimer.unref()
+  void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup history retention failed'))
+  void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup subscription lifecycle update failed'))
+  if (process.env.BACKUP_ENABLED === 'true') void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Startup backup run failed'))
 
-async function shutdown() {
-  clearInterval(tenantClientReaper)
-  clearInterval(historyRetentionTimer)
-  clearInterval(subscriptionLifecycleTimer)
-  clearInterval(backupTimer)
-  clearInterval(revokedSessionCleanupTimer)
-  await app.close()
-  await Promise.all([...tenantClients.values()].map(({ client }) => client.$disconnect()))
-  await prisma.$disconnect()
+  async function shutdown() {
+    clearInterval(tenantClientReaper)
+    clearInterval(historyRetentionTimer)
+    clearInterval(subscriptionLifecycleTimer)
+    clearInterval(backupTimer)
+    clearInterval(revokedSessionCleanupTimer)
+    await app.close()
+    await Promise.all([...tenantClients.values()].map(({ client }) => client.$disconnect()))
+    await prisma.$disconnect()
+  }
+
+  process.on('SIGTERM', () => { void shutdown() })
+  process.on('SIGINT', () => { void shutdown() })
 }
-
-process.on('SIGTERM', () => { void shutdown() })
-process.on('SIGINT', () => { void shutdown() })

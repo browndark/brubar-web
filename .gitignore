@@ -12,6 +12,8 @@ dist
 dist-ssr
 *.local
 backups/
+test-results/
+playwright-report/
 .env
 .env.*
 !.env.example
@@ -27,3 +29,4 @@ backups/
 *.njsproj
 *.sln
 *.sw?
+.neon

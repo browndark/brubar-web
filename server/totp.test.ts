@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { base32Encode, totpCode, verifyTotp } from './totp.ts'
 
 describe('TOTP MFA', () => {
+  it('matches the RFC 6238 SHA-1 test vector truncated to six digits', () => {
+    const secret = base32Encode(Buffer.from('12345678901234567890'))
+    expect(totpCode(secret, 59_000)).toBe('287082')
+    expect(verifyTotp(secret, '287082', 59_000)).toBe(true)
+    expect(verifyTotp(secret, '287083', 59_000)).toBe(false)
+  })
+
   it('accepts the current code and rejects malformed codes', () => {
     const secret = base32Encode(Buffer.from('brubar-master-mfa-test'))
     const now = Date.parse('2026-12-12T21:47:00.000Z')

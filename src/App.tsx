@@ -6,7 +6,7 @@ import { isKitchenVisible, isOrderOpenForCheckout } from './domain/order-display
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type Review, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
-import { authenticateTenant, cacheEntitlements, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, synchronize, tenantAccountRequest, type TenantMfaChallenge } from './sync'
+import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
 import './App.css'
 import './kitchen-drag.css'
@@ -119,9 +119,10 @@ async function purgeExpiredLocalHistory(now = Date.now()) {
   const changes: SyncQueueItem[] = []
   await db.transaction('rw', db.orders, db.payments, db.reviews, db.financialLedger, db.syncQueue, async () => {
     for (const order of expiredOrders) {
+      const existingLedger = await db.financialLedger.where('orderId').equals(order.id).first()
       const snapshot = createFinancialLedgerSnapshot(order)
       const payment = await db.payments.where('orderId').equals(order.id).first()
-      const ledger: FinancialLedger = {
+      const ledger: FinancialLedger = existingLedger ?? {
         id: crypto.randomUUID(),
         orderId: order.id,
         establishmentId: 'establishment',
@@ -135,11 +136,11 @@ async function purgeExpiredLocalHistory(now = Date.now()) {
         itemCount: snapshot.itemCount,
         archivedAt: createdAt,
       }
-      await db.financialLedger.put(ledger)
-      await db.orders.update(order.id, { attendantName: 'Cliente anonimizado', items: [] })
+      if (!existingLedger) await db.financialLedger.put(ledger)
+      await db.orders.update(order.id, { attendantName: 'Cliente anonimizado' })
       await db.reviews.where('orderId').equals(order.id).modify((review) => { review.attendantName = 'Atendente anonimizado'; review.comment = undefined })
-      changes.push({ id: crypto.randomUUID(), entityType: 'FinancialLedger', entityId: ledger.id, operation: 'CREATE', payload: JSON.stringify(ledger), attempts: 0, createdAt })
-      changes.push({ id: crypto.randomUUID(), entityType: 'Order', entityId: order.id, operation: 'UPDATE', payload: JSON.stringify({ ...order, attendantName: 'Cliente anonimizado', items: [] }), attempts: 0, createdAt })
+      if (!existingLedger) changes.push({ id: crypto.randomUUID(), entityType: 'FinancialLedger', entityId: ledger.id, operation: 'CREATE', payload: JSON.stringify(ledger), attempts: 0, createdAt })
+      changes.push({ id: crypto.randomUUID(), entityType: 'Order', entityId: order.id, operation: 'UPDATE', payload: JSON.stringify({ ...order, attendantName: 'Cliente anonimizado' }), attempts: 0, createdAt })
     }
     await db.syncQueue.bulkAdd(changes)
   })
@@ -177,6 +178,7 @@ function App() {
   const [upgradeFeatureModal, setUpgradeFeatureModal] = useState<{ feature: string; name: string }>()
   const [profileBusy, setProfileBusy] = useState(false)
   const [tenantMfaChallenge, setTenantMfaChallenge] = useState<TenantMfaChallenge>()
+  const [passwordChangeChallenge, setPasswordChangeChallenge] = useState<TenantPasswordChangeChallenge>()
   const supportMode = localStorage.getItem('brubar-support-mode') === 'true'
   const activeOrders = orders.filter((order) => isKitchenVisible(order, clock))
   const checkoutOrders = orders.filter(isOrderOpenForCheckout)
@@ -184,6 +186,12 @@ function App() {
   const totals = activeOrder ? calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: activeOrder.serviceChargeRate }) : undefined
 
   useEffect(() => { if (authenticatedUser) void db.users.put(authenticatedUser) }, [authenticatedUser])
+  useEffect(() => {
+    const entered = Boolean(establishment && authenticatedUser)
+    if (entered) localStorage.setItem('brubar-app-entered', 'true')
+    else localStorage.removeItem('brubar-app-entered')
+    window.dispatchEvent(new Event('brubar-tenant-session'))
+  }, [establishment, authenticatedUser])
   useEffect(() => {
     const appearance = establishment?.appearance
     if (!appearance) return
@@ -344,7 +352,7 @@ function App() {
     try {
       await tenantAccountRequest('/api/auth/subscription/change-request', { method: 'POST', body: JSON.stringify({ planName }) })
       await refreshAccountData()
-      showNotice(`Plano ${planName} aplicado automaticamente. Seus recursos foram desbloqueados.`)
+      showNotice(`Solicitação para o plano ${planName} enviada. Aguarde a aprovação da equipe Brubar.`)
     } catch (cause) {
       setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível solicitar o upgrade.')
     } finally {
@@ -393,13 +401,12 @@ function App() {
     const admin: AdminUser = { id: makeId('user'), establishmentId: record.id, name: adminName, email, passwordHash: await hashPassword(password), role: 'ADMIN', createdAt: new Date().toISOString() }
     await db.transaction('rw', db.settings, db.users, async () => { await db.settings.put(record); await db.users.put(admin) })
     await enqueueSync('Establishment', record.id, 'CREATE', record)
-    await enqueueSync('AdminUser', admin.id, 'CREATE', admin)
     showNotice('Estabelecimento criado. Cadastre seu primeiro produto e mesa.')
   }
 
   async function openTable(table: VenueTable) {
     const existing = checkoutOrders.find((item) => item.tableId === table.id)
-    if (!existing) { const order = stampOrder({ id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order); await db.orders.add(order); await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }); await enqueueSync('Order', order.id, 'CREATE', order); await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }) }
+    if (!existing) { const order = stampOrder({ id: makeId('order'), tableId: table.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order); await db.transaction('rw', db.orders, db.venueTables, db.syncQueue, async () => { await db.orders.add(order); await db.venueTables.update(table.id, { status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }); await enqueueSync('Order', order.id, 'CREATE', order); await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'OCCUPIED', attendantName: 'Administrador', openedAt: order.openedAt }) }) }
     setSelectedTableId(table.id); setCheckoutOpen(false)
   }
 
@@ -453,9 +460,9 @@ function App() {
       setSyncState('offline')
     }
   }
-  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number }) {
+  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number; serviceChargeRate?: number }) {
     if (!activeOrder) return
-    const amountCents = totals?.totalCents ?? 0
+    const rate = paymentInput.serviceChargeRate ?? activeOrder.serviceChargeRate; const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: rate }).totalCents
     const payment: Payment = {
       id: makeId('payment'),
       orderId: activeOrder.id,
@@ -465,16 +472,23 @@ function App() {
       changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents,
       createdAt: new Date().toISOString(),
     }
-    const paidOrder = stampOrder({ ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, paymentMethod: payment.method })
+    const paidOrder = stampOrder({ ...activeOrder, status: 'PAID' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
     const table = tables.find((item) => item.id === activeOrder.tableId)
-    await db.transaction('rw', db.orders, db.payments, db.venueTables, async () => {
+    const saved = await db.transaction('rw', [db.orders, db.payments, db.venueTables, db.syncQueue], async () => {
+      const current = await db.orders.get(activeOrder.id)
+      if (current?.status !== 'OPEN' || current.updatedAt !== activeOrder.updatedAt) return false
       await db.payments.add(payment)
       await db.orders.put(paidOrder)
       await db.venueTables.update(activeOrder.tableId, { status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined })
+      await enqueueSync('Payment', payment.id, 'CREATE', payment, payment.id)
+      await enqueueSync('Order', activeOrder.id, 'UPDATE', paidOrder, payment.id)
+      if (table) await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined }, payment.id)
+      return true
     })
-    await enqueueSync('Payment', payment.id, 'CREATE', payment)
-    await enqueueSync('Order', activeOrder.id, 'UPDATE', paidOrder)
-    if (table) await enqueueSync('VenueTable', table.id, 'UPDATE', { ...table, status: 'CLOSED', totalCents: 0, attendantName: undefined, openedAt: undefined })
+    if (!saved) {
+      showNotice('Comanda alterada. Confira o pagamento antes de fechar.')
+      return
+    }
     if (hasSyncSession && navigator.onLine) {
       setSyncState('syncing')
       try {
@@ -494,6 +508,10 @@ function App() {
       if (!navigator.onLine) return 'Você está offline. Reconecte-se para acessar sua conta.'
       try {
         const result = await authenticateTenant(email, password)
+        if ('passwordChangeRequired' in result) {
+          setPasswordChangeChallenge(result)
+          return 'PASSWORD_CHANGE_REQUIRED'
+        }
         if ('mfaRequired' in result) {
           setTenantMfaChallenge(result)
           return 'MFA_REQUIRED'
@@ -575,13 +593,47 @@ function App() {
   }
   async function resetLocalData() { if (!window.confirm('Isso apagará mesas, produtos, pedidos, pagamentos e configurações deste dispositivo. Continuar?')) return; await db.delete(); localStorage.clear(); if ('serviceWorker' in navigator) { const registrations = await navigator.serviceWorker.getRegistrations(); await Promise.all(registrations.map((registration) => registration.unregister())) } window.location.reload() }
 
+  async function confirmPasswordChange(password: string) {
+    if (!passwordChangeChallenge) return 'Sessão de troca de senha inválida. Entre novamente com a senha temporária.'
+    try {
+      await changeTemporaryPassword(passwordChangeChallenge.passwordChangeToken, password)
+      setPasswordChangeChallenge(undefined)
+      return true
+    } catch (cause) {
+      return cause instanceof Error ? cause.message : 'Falha ao redefinir a senha.'
+    }
+  }
+
+  async function confirmMfa(code: string) {
+    if (!tenantMfaChallenge) return 'Desafio MFA inválido.'
+    try {
+      const result = await confirmTenantMfa(tenantMfaChallenge.mfaToken, code, tenantMfaChallenge.mfaSetupRequired, tenantMfaChallenge.mfaSecret)
+      const existing = await db.users.get(result.user.id)
+      const user: AdminUser = existing ? { ...existing, name: result.user.name, email: result.user.email } : { ...result.user, passwordHash: '' }
+      await db.users.put(user)
+      localStorage.setItem(authUserKey, JSON.stringify({ id: user.id, establishmentId: user.establishmentId, name: user.name, email: user.email, role: user.role, createdAt: user.createdAt }))
+      if (result.databaseSwitched) {
+        window.location.reload()
+        return true
+      }
+      setAuthenticatedUser(user)
+      setTenantMfaChallenge(undefined)
+      setHasSyncSession(true)
+      if (!result.subscriptionActive) { setSubscriptionRestricted(true); setView('profile') }
+      await synchronize()
+      return true
+    } catch (cause) {
+      return cause instanceof Error ? cause.message : 'Falha ao validar MFA.'
+    }
+  }
+
   const profileAvailable = !supportMode
   const unreadNotifications = notifications.filter((notification) => !notification.readAt).length
   if (!establishment) {
     if (!isSyncConfigured()) return <SetupScreen onSubmit={finishSetup} />
-    return <LoginScreen onLogin={login} allowWorkspaceReset={false} onConfirmMfa={async () => true} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
+    return <LoginScreen onLogin={login} allowWorkspaceReset={false} mfaChallenge={tenantMfaChallenge} onConfirmMfa={confirmMfa} passwordChangeChallenge={passwordChangeChallenge} onConfirmPasswordChange={confirmPasswordChange} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); window.location.reload() }} />
   }
-  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} mfaChallenge={tenantMfaChallenge} onConfirmMfa={async (code) => { if (!tenantMfaChallenge) return 'Desafio MFA inválido.'; try { const result = await confirmTenantMfa(tenantMfaChallenge.mfaToken, code, tenantMfaChallenge.mfaSetupRequired, tenantMfaChallenge.mfaSecret); const existing = await db.users.get(result.user.id); const user: AdminUser = existing ? { ...existing, name: result.user.name, email: result.user.email } : { ...result.user, passwordHash: '' }; await db.users.put(user); setAuthenticatedUser(user); setTenantMfaChallenge(undefined); setHasSyncSession(true); if (!result.subscriptionActive) { setSubscriptionRestricted(true); setView('profile') } await synchronize(); return true } catch (cause) { return cause instanceof Error ? cause.message : 'Falha ao validar MFA.' } }} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
+  if (!authenticatedUser) return <LoginScreen onLogin={login} allowWorkspaceReset={!isSyncConfigured()} mfaChallenge={tenantMfaChallenge} onConfirmMfa={confirmMfa} passwordChangeChallenge={passwordChangeChallenge} onConfirmPasswordChange={confirmPasswordChange} onResetWorkspace={async () => { await db.delete(); localStorage.clear(); const cacheKeys = await caches.keys(); await Promise.all(cacheKeys.map((key) => caches.delete(key))); window.location.reload() }} />
   const activeProducts = products.filter((product) => product.active)
   const cachedEntitlements = getCachedEntitlements()
   const kitchenAvailable = accountProfile?.tenant.plan
@@ -593,7 +645,7 @@ function App() {
     || accountProfile?.tenant.planName === 'Pro'
     || accountProfile?.tenant.planName === 'Premium'
   return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${(establishment.appearance?.brightness ?? 100) / 100}` } as CSSProperties}>
-    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode && !subscriptionRestricted} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
+    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
     <main className="main-content">
       <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}{blockedSyncCount > 0 && <strong className="sync-pending-count sync-blocked">{blockedSyncCount} bloqueada(s)</strong>}{conflictCount > 0 && <button type="button" className="sync-pending-count sync-conflict sync-recovery-button" onClick={() => void resolveLocalConflicts()}>{conflictCount} conflito(s) · manter local</button>}</div>
         {profileAvailable && <div className="notification-control">
@@ -657,9 +709,9 @@ function Sidebar({ view, setView, establishment, user, activeOrders, supportAvai
         {historyAvailable
           ? item('history', 'Histórico', <History size={19} />)
           : <button className="nav-item nav-item-premium" type="button" onClick={() => onLockedFeature('sales_reports')}><History size={19} /> Histórico <span className="premium-lock">Plano</span></button>}
-        {supportAvailable && item('support', 'Suporte', <MessageCircle size={19} />)}
       </>}
       {restricted && historyAvailable && item('history', 'Histórico', <History size={19} />)}
+      {supportAvailable && item('support', 'Suporte', <MessageCircle size={19} />)}
     </nav>
     <div className="sidebar-footer">
       {profileAvailable && item('profile', 'Minha assinatura', <UserRound size={19} />)}
@@ -772,7 +824,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   }
   return <section className="module-page history-page">
     <div className="module-toolbar history-controls">
-      <div><p className="eyebrow">CONTROLE DO ESTABELECIMENTO</p><h2>Histórico de pedidos</h2><p>Consulte vendas, cancelamentos e o movimento por período. Dados financeiros são preservados; dados pessoais antigos são anonimizados conforme a retenção configurada.</p></div>
+      <div><p className="eyebrow">CONTROLE DO ESTABELECIMENTO</p><h2>Histórico de pedidos</h2><p>Consulte vendas, cancelamentos e o movimento por período. Registros financeiros são preservados; a retenção reduz informações em pedidos antigos.</p></div>
       <div className="history-actions">
         <label>De<input aria-label="Data inicial" type="date" min={minimumDate} max={today} value={fromDate} onChange={(event) => { setFromDate(event.target.value); setPage(1) }} /></label>
         <label>Até<input aria-label="Data final" type="date" min={minimumDate} max={today} value={toDate} onChange={(event) => { setToDate(event.target.value); setPage(1) }} /></label>
@@ -826,7 +878,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
           </table>
         </div>}
       <div className="history-pagination"><button type="button" disabled={paginated.page <= 1} onClick={() => setPage(paginated.page - 1)}>Anterior</button><span>Página {paginated.page} de {paginated.totalPages} · {paginated.total} registro(s)</span><button type="button" disabled={paginated.page >= paginated.totalPages} onClick={() => setPage(paginated.page + 1)}>Próxima</button></div>
-      <p className="history-retention-note">Dados operacionais antigos são anonimizados após {retentionPolicy.operationalDays} dias. Totais, pagamentos e ledger financeiro são preservados por até {retentionPolicy.financialDays} dias para relatórios e obrigação contábil.</p>
+      <p className="history-retention-note">Após {retentionPolicy.operationalDays} dias, a rotina substitui nomes e remove comentários de avaliações em pedidos elegíveis. Itens e registros financeiros permanecem preservados; outras cópias podem conter dados pessoais.</p>
     </div>
   </section>
 }
@@ -894,9 +946,13 @@ function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[];
 }
 
 function SetupScreen({ onSubmit }: { onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <main className="setup-page"><div className="setup-card"><div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div><p className="eyebrow">PRIMEIRO ACESSO</p><h1>Configure seu salão</h1><p className="setup-lead">Cadastre os dados do estabelecimento e crie o administrador. Seus números e seu cardápio começam vazios.</p><form onSubmit={onSubmit} className="setup-form"><label>Nome do estabelecimento<input name="name" placeholder="Ex.: Bar do João" required /></label><label>Telefone<input name="phone" placeholder="(00) 00000-0000" required /></label><label>Endereço <span>(opcional)</span><input name="address" placeholder="Rua, número e bairro" /></label><label>Taxa de serviço padrão<input name="serviceChargeRate" type="number" min="0" max="100" defaultValue="10" /></label><div className="form-divider"><span>Administrador</span></div><label>Nome<input name="adminName" placeholder="Seu nome" required /></label><label>E-mail<input name="email" type="email" placeholder="voce@empresa.com" required /></label><label>Senha <span>(mínimo 6 caracteres)</span><input name="password" type="password" minLength={6} required /></label><button className="confirm-button" type="submit">Criar estabelecimento <Check size={18} /></button></form></div></main> }
-function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChallenge, onConfirmMfa }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean; mfaChallenge?: TenantMfaChallenge; onConfirmMfa?: (code: string) => Promise<boolean | string> }) {
+function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChallenge, onConfirmMfa, passwordChangeChallenge, onConfirmPasswordChange }: { onLogin: (email: string, password: string) => Promise<boolean | string>; onResetWorkspace: () => Promise<void>; allowWorkspaceReset: boolean; mfaChallenge?: TenantMfaChallenge; onConfirmMfa?: (code: string) => Promise<boolean | string>; passwordChangeChallenge?: TenantPasswordChangeChallenge; onConfirmPasswordChange?: (password: string) => Promise<boolean | string> }) {
   const [mode, setMode] = useState<'login' | 'reset'>('login')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [resetEmail, setResetEmail] = useState('')
+  const [resetStep, setResetStep] = useState<'email' | 'confirm' | 'sent'>('email')
+  const [resetBusy, setResetBusy] = useState(false)
   const [mfaCode, setMfaCode] = useState('')
   const [introComplete, setIntroComplete] = useState(false)
 
@@ -907,7 +963,8 @@ function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChalle
     const data = new FormData(event.currentTarget)
     const result = await onLogin(String(data.get('email') ?? '').trim(), String(data.get('password') ?? ''))
     if (result === false) setError('E-mail ou senha inválidos.')
-    else if (typeof result === 'string') setError(result)
+    else if (typeof result === 'string' && result !== 'MFA_REQUIRED' && result !== 'PASSWORD_CHANGE_REQUIRED') setError(result)
+    else setError('')
   }
 
   async function confirmMfa(event: SubmitEvent<HTMLFormElement>) {
@@ -918,6 +975,38 @@ function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChalle
     else if (typeof result === 'string') setError(result)
   }
 
+  async function confirmPasswordChange(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!onConfirmPasswordChange) return
+    const data = new FormData(event.currentTarget)
+    const password = String(data.get('newPassword') ?? '')
+    const confirmation = String(data.get('confirmPassword') ?? '')
+    if (password !== confirmation) { setError('As senhas não conferem.'); return }
+    const result = await onConfirmPasswordChange(password)
+    if (result === true) { setError(''); setNotice('Senha redefinida. Entre com a nova senha.'); setMode('login') }
+    else setError(typeof result === 'string' ? result : 'Falha ao redefinir a senha.')
+  }
+
+  function askResetConfirmation(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    setResetEmail(String(data.get('email') ?? '').trim())
+    setError('')
+    setResetStep('confirm')
+  }
+
+  async function sendResetRequest() {
+    setResetBusy(true); setError('')
+    try {
+      await requestPasswordReset(resetEmail)
+      setResetStep('sent')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível enviar a solicitação agora.')
+    } finally {
+      setResetBusy(false)
+    }
+  }
+
   async function resetWorkspace() {
     if (!window.confirm('Isso apagará os dados locais deste dispositivo e abrirá o cadastro inicial novamente. Continuar?')) return
     await onResetWorkspace()
@@ -925,33 +1014,58 @@ function LoginScreen({ onLogin, onResetWorkspace, allowWorkspaceReset, mfaChalle
 
   return <main className="setup-page brubar-login-page"><div className="setup-card login-card brubar-login-card">
     <div className="setup-brand"><span className="brand-mark">B</span><strong>BRU<span>BAR!</span></strong></div>
-    <p className="eyebrow">{mode === 'login' ? 'ACESSO AO SISTEMA' : allowWorkspaceReset ? 'NOVO CADASTRO' : 'RECUPERAR ACESSO'}</p>
-    <h1>{mode === 'login' ? 'Entrar no seu Brubar' : allowWorkspaceReset ? 'Refazer cadastro local' : 'Redefinir senha'}</h1>
-    <p className="setup-lead">{mode === 'login'
-      ? 'Use o e-mail e a senha do administrador para iniciar o turno.'
-      : allowWorkspaceReset
-        ? 'Esse processo apaga os dados locais deste dispositivo e permite cadastrar o estabelecimento novamente.'
-        : 'Solicite ao administrador do Brubar um link seguro para definir uma nova senha.'}</p>
-    {mfaChallenge && <form onSubmit={(event) => void confirmMfa(event)} className="setup-form login-form tenant-mfa-form"><p className="eyebrow">MFA</p>{mfaChallenge.mfaSetupRequired && mfaChallenge.mfaSecret && <><p className="tenant-mfa-secret">Adicione esta chave ao autenticador: <strong>{mfaChallenge.mfaSecret}</strong></p></>}<label>Código TOTP ou recuperação<input name="mfaCode" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.toUpperCase().replace(/[^0-9A-F]/g, '').slice(0, 10))} required /></label>{error && <p className="login-error">{error}</p>}<button className="confirm-button" type="submit">Confirmar MFA <Check size={18} /></button></form>}
-    {!mfaChallenge && mode === 'login' && <form onSubmit={(event) => void submit(event)} className="setup-form login-form">
+    <p className="eyebrow">{passwordChangeChallenge ? 'SENHA TEMPORÁRIA' : mode === 'login' ? 'ACESSO AO SISTEMA' : allowWorkspaceReset ? 'NOVO CADASTRO' : 'RECUPERAR ACESSO'}</p>
+    <h1>{passwordChangeChallenge ? 'Defina sua nova senha' : mode === 'login' ? 'Entrar no seu Brubar' : allowWorkspaceReset ? 'Refazer cadastro local' : 'Redefinir senha'}</h1>
+    <p className="setup-lead">{passwordChangeChallenge
+      ? 'Você entrou com a senha temporária. Defina agora a sua própria senha para continuar.'
+      : mode === 'login'
+        ? 'Use o e-mail e a senha do administrador para iniciar o turno.'
+        : allowWorkspaceReset
+          ? 'Esse processo apaga os dados locais deste dispositivo e permite cadastrar o estabelecimento novamente.'
+          : 'Informe o e-mail de acesso e confirme a solicitação. O administrador do Brubar será notificado no CRM para resetar a sua senha.'}</p>
+    {notice && !passwordChangeChallenge && <p className="login-notice">{notice}</p>}
+    {passwordChangeChallenge && <form onSubmit={(event) => void confirmPasswordChange(event)} className="setup-form login-form">
+      <label className="full-field">Nova senha<input name="newPassword" type="password" autoComplete="new-password" placeholder="Mínimo 8 caracteres, maiúscula, número e símbolo" required /></label>
+      <label className="full-field">Confirme a nova senha<input name="confirmPassword" type="password" autoComplete="new-password" placeholder="Repita a nova senha" required /></label>
+      {error && <p className="login-error">{error}</p>}
+      <button className="confirm-button" type="submit">Redefinir minha senha <Check size={18} /></button>
+    </form>}
+    {!passwordChangeChallenge && mfaChallenge && <form onSubmit={(event) => void confirmMfa(event)} className="setup-form login-form tenant-mfa-form"><p className="eyebrow">MFA</p>{mfaChallenge.mfaSetupRequired && mfaChallenge.mfaSecret && <><p className="tenant-mfa-secret">Adicione esta chave ao autenticador: <strong>{mfaChallenge.mfaSecret}</strong></p></>}<label>Código TOTP ou recuperação<input name="mfaCode" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.toUpperCase().replace(/[^0-9A-F]/g, '').slice(0, 10))} required /></label>{error && <p className="login-error">{error}</p>}<button className="confirm-button" type="submit">Confirmar MFA <Check size={18} /></button></form>}
+    {!passwordChangeChallenge && !mfaChallenge && mode === 'login' && <form onSubmit={(event) => void submit(event)} className="setup-form login-form">
       <label>E-mail<input name="email" type="email" autoComplete="username" placeholder="voce@empresa.com" required /></label>
       <label className="full-field">Senha<input name="password" type="password" autoComplete="current-password" placeholder="Sua senha" required /></label>
       {error && <p className="login-error">{error}</p>}
       <button className="confirm-button" type="submit">Entrar no Brubar! <Check size={18} /></button>
     </form>}
-    {mode === 'reset' && allowWorkspaceReset && <button className="danger-action reset-start" onClick={() => void resetWorkspace()}>Apagar dados locais e refazer cadastro</button>}
-    <button className="forgot-password" onClick={() => { setMode(mode === 'login' ? 'reset' : 'login'); setError('') }}>{mode === 'login' ? 'Esqueci minha senha' : 'Voltar para o login'}</button>
+    {!passwordChangeChallenge && mode === 'reset' && allowWorkspaceReset && <button className="danger-action reset-start" onClick={() => void resetWorkspace()}>Apagar dados locais e refazer cadastro</button>}
+    {!passwordChangeChallenge && mode === 'reset' && !allowWorkspaceReset && resetStep === 'email' && <form onSubmit={askResetConfirmation} className="setup-form login-form">
+      <label>E-mail de acesso<input name="email" type="email" autoComplete="username" placeholder="voce@empresa.com" required /></label>
+      {error && <p className="login-error">{error}</p>}
+      <button className="confirm-button" type="submit">Solicitar redefinição <Check size={18} /></button>
+    </form>}
+    {!passwordChangeChallenge && mode === 'reset' && !allowWorkspaceReset && resetStep === 'confirm' && <div className="setup-form login-form">
+      <p className="setup-lead">Confirma a solicitação de redefinição de senha para <strong>{resetEmail}</strong>? O administrador do Brubar será notificado no CRM.</p>
+      {error && <p className="login-error">{error}</p>}
+      <button className="confirm-button" disabled={resetBusy} onClick={() => void sendResetRequest()}>{resetBusy ? 'Enviando...' : 'Confirmar solicitação'} <Check size={18} /></button>
+      <button className="forgot-password" disabled={resetBusy} onClick={() => { setResetStep('email'); setError('') }}>Corrigir e-mail</button>
+    </div>}
+    {!passwordChangeChallenge && mode === 'reset' && !allowWorkspaceReset && resetStep === 'sent' && <div className="setup-form login-form">
+      <p className="setup-lead">Solicitação enviada. Se o e-mail estiver cadastrado, o administrador do Brubar foi notificado no CRM e vai resetar a sua senha. Depois disso, entre com a senha temporária que ele informar e defina a sua nova senha.</p>
+    </div>}
+    {!passwordChangeChallenge && <button className="forgot-password" onClick={() => { setMode(mode === 'login' ? 'reset' : 'login'); setError(''); setNotice(''); setResetStep('email') }}>{mode === 'login' ? 'Esqueci minha senha' : 'Voltar para o login'}</button>}
   </div></main>
 }
 
 function BrandIntro({ onComplete }: { onComplete: () => void }) {
   const audioRef = useRef<HTMLAudioElement>(null)
   const completionTimerRef = useRef<number | null>(null)
+  const finishedRef = useRef(false)
   const [audioState, setAudioState] = useState<'starting' | 'playing' | 'blocked' | 'failed' | 'ending'>('starting')
   const [isEnding, setIsEnding] = useState(false)
 
   const finishIntro = useCallback(() => {
-    if (completionTimerRef.current !== null) return
+    if (finishedRef.current) return
+    finishedRef.current = true
     setAudioState('ending')
     setIsEnding(true)
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 180 : 1450
@@ -967,20 +1081,22 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
       return
     }
     audio.muted = false
+    let safetyTimer: number | undefined
+    const startSafety = () => {
+      const durationMs = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration * 1000 + 2000 : 15000
+      safetyTimer = window.setTimeout(finishIntro, durationMs)
+    }
     void audio.play()
-      .then(() => { if (active) setAudioState('playing') })
-      .catch(() => {
-        if (!active) return
-        setAudioState('blocked')
-        completionTimerRef.current = window.setTimeout(finishIntro, 1200)
-      })
+      .then(() => { if (active) { setAudioState('playing'); startSafety() } })
+      .catch(() => { if (active) setAudioState('blocked') })
     const playOnUserGesture = () => {
-      if (audio.paused) void audio.play().then(() => setAudioState('playing')).catch(() => setAudioState('blocked'))
+      if (audio.paused) void audio.play().then(() => { setAudioState('playing'); startSafety() }).catch(() => setAudioState('blocked'))
     }
     window.addEventListener('pointerdown', playOnUserGesture, { once: true })
     window.addEventListener('keydown', playOnUserGesture, { once: true })
     return () => {
       active = false
+      window.clearTimeout(safetyTimer)
       audio.pause()
       window.removeEventListener('pointerdown', playOnUserGesture)
       window.removeEventListener('keydown', playOnUserGesture)
@@ -992,7 +1108,8 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
     <section className={`brubar-intro-card${isEnding ? ' is-ending' : ''}`} aria-label="Abertura do Brubar">
       <img className="brubar-intro-logo" src={`${import.meta.env.BASE_URL}brubar.svg`} alt="Logo Brubar" />
       <div className={`brubar-sound-wave ${audioState === 'playing' ? 'is-playing' : ''}`} aria-hidden="true"><i /><i /><i /><i /><i /></div>
-      <audio ref={audioRef} src={`${import.meta.env.BASE_URL}brubaar.mp3`} preload="auto" onEnded={finishIntro} onError={() => setAudioState('failed')} />
+      {audioState === 'blocked' && <button type="button" className="brubar-audio-start">▶ Toque para entrar com som</button>}
+      <audio ref={audioRef} src={`${import.meta.env.BASE_URL}brubaar.mp3`} preload="auto" onEnded={finishIntro} onError={finishIntro} />
     </section>
   </main>
 }
@@ -1172,7 +1289,7 @@ function EmptyState({ icon, title, text }: { icon: ReactNode; title: string; tex
 function TableModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal"><div className="modal-header"><div><p className="eyebrow">CADASTRO</p><h2>Nova mesa</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Nome da mesa<input name="name" placeholder="Ex.: Mesa 01" autoFocus required /></label><label>Setor <span>(opcional)</span><input name="sector" placeholder="Salão, Varanda ou Balcão" /></label><button className="confirm-button" type="submit">Salvar mesa <Check size={18} /></button></form></div></div> }
 function ProductModal({ product, onClose, onSubmit }: { product?: Product; onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal product-modal"><div className="modal-header"><div><p className="eyebrow">CARDÁPIO</p><h2>{product ? 'Editar produto' : 'Novo produto'}</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Tipo<select name="section" defaultValue={product?.section ?? 'FOOD'}><option value="FOOD">Comida</option><option value="DRINK">Bebida</option></select></label><label>Categoria<input name="category" defaultValue={product?.category} placeholder="Ex.: Hambúrgueres, Refrigerantes" required /></label><label>Nome do produto<input name="name" defaultValue={product?.name} placeholder="Ex.: X-Bacon" autoFocus required /></label><label>Descrição <span>(opcional)</span><input name="description" defaultValue={product?.description} placeholder="Ingredientes ou detalhes" /></label><label>Preço (R$)<input name="price" defaultValue={product ? (product.priceCents / 100).toFixed(2).replace('.', ',') : ''} placeholder="0,00" inputMode="decimal" required /></label><button className="confirm-button" type="submit">Salvar produto <Check size={18} /></button></form></div></div> }
 function OrderDrawer({ tables, activeOrder, products, totalCents, query, onQuery, onAdd, onQuantity, onClose, onCheckout }: { tables: VenueTable[]; activeOrder: Order; products: Product[]; totalCents: number; query: string; onQuery: (value: string) => void; onAdd: (product: Product) => void; onQuantity: (productId: string, delta: number) => void; onClose: () => void; onCheckout: () => void }) { return <section className="order-drawer"><div className="drawer-header"><div><p className="eyebrow">PEDIDO EM ABERTO</p><h2>{tables.find((table) => table.id === activeOrder.tableId)?.name}</h2><span className="drawer-subtitle">Atendido por {activeOrder.attendantName}</span></div><button className="icon-button" onClick={onClose} title="Fechar pedido"><X size={19} /></button></div><div className="drawer-search"><Search size={17} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Buscar no cardápio" /></div><div className="product-list">{products.length ? products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase())).map((product) => <button className="product-row" key={product.id} onClick={() => onAdd(product)}><div className="product-thumb">{product.name.slice(0, 1)}</div><div className="product-info"><strong>{product.name}</strong><span>{product.description}</span></div><b>{formatCurrency(product.priceCents)}</b><Plus size={17} /></button>) : <EmptyState icon={<PackagePlus size={25} />} title="Cardápio vazio" text="Cadastre produtos no Cardápio." />}</div><div className="order-summary"><div className="order-summary-head"><span>Itens do pedido</span><span>{activeOrder.items.reduce((sum, item) => sum + item.quantity, 0)} itens</span></div>{activeOrder.items.length === 0 ? <div className="empty-order"><ReceiptText size={27} /><span>Seu pedido está vazio</span><small>Toque em um produto para adicionar</small></div> : activeOrder.items.map((item) => <div className="order-line" key={item.id}><div><strong>{item.quantity}x {item.name}</strong><span>{formatCurrency(item.priceCents * item.quantity)}</span></div><div className="quantity-control"><button onClick={() => onQuantity(item.id, -1)}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.id, 1)}>+</button></div></div>)}<div className="total-line"><span>Total</span><strong>{formatCurrency(totalCents)}</strong></div><button className="checkout-button" disabled={!activeOrder.items.length} onClick={onCheckout}><CreditCard size={18} /> Fechar conta</button></div></section> }
-function CheckoutModal({ order, totalCents, onClose, onConfirm }: { order: Order; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: order.serviceChargeRate }); const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - totalCents; const canConfirm = method !== 'CASH' || receivedCents >= totalCents; return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço ({Math.round(order.serviceChargeRate * 100)}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(totalCents)}</b></div></div><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado localmente. Dados de cartão não são armazenados.</p></div></div> }
+function CheckoutModal({ order, onClose, onConfirm }: { order: Order; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço ({Math.round(order.serviceChargeRate * 100)}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado localmente. Dados de cartão não são armazenados.</p></div></div> }
 
 function ReviewModal({ order, onSkip, onSubmit }: { order: Order; onSkip: () => void; onSubmit: (rating: number, comment: string) => void }) { const [rating, setRating] = useState(0); const [comment, setComment] = useState(''); return <div className="modal-backdrop"><div className="review-modal"><div className="review-icon">★</div><p className="eyebrow">ATENDIMENTO ENCERRADO</p><h2>Como foi seu atendimento?</h2><p className="review-lead">Sua avaliação ajuda {order.attendantName} e o estabelecimento a melhorar.</p><div className="stars" aria-label="Avaliação em estrelas">{[1, 2, 3, 4, 5].map((star) => <button key={star} className={star <= rating ? 'filled' : ''} onClick={() => setRating(star)} aria-label={`${star} estrelas`}>★</button>)}</div><label className="review-comment">Quer deixar um comentário?<textarea value={comment} onChange={(event) => setComment(event.target.value)} placeholder="O que você achou do lugar? O que podemos melhorar?" rows={4} /></label><button className="confirm-button" disabled={!rating} onClick={() => onSubmit(rating, comment)}>Enviar avaliação <Check size={18} /></button><button className="skip-review" onClick={onSkip}>Agora não</button></div></div> }
 

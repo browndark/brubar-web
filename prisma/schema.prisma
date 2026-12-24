@@ -7,6 +7,11 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+model DatabaseBinding {
+  id      Int    @id @default(1)
+  subject String
+}
+
 model SyncChange {
   id              String   @id @default(uuid())
   establishmentId String
