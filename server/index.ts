@@ -73,7 +73,7 @@ const establishmentSchema = z.object({
   address: z.string().optional(),
   serviceChargeRate: z.number(),
   currency: z.literal('BRL'),
-  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number() }).optional(),
+  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional() }).optional(),
   createdAt: z.iso.datetime(),
 })
 const tableSchema = z.object({
