@@ -188,6 +188,9 @@ function App() {
   const [notificationPanelOpen, setNotificationPanelOpen] = useState(false)
   const [notificationError, setNotificationError] = useState('')
   const [upgradeFeatureModal, setUpgradeFeatureModal] = useState<{ feature: string; name: string }>()
+  const [pixPasswordPrompt, setPixPasswordPrompt] = useState<Array<[string, string]> | null>(null)
+  const [pixPasswordError, setPixPasswordError] = useState('')
+  const [pixPasswordBusy, setPixPasswordBusy] = useState(false)
   const [profileBusy, setProfileBusy] = useState(false)
   const [tenantMfaChallenge, setTenantMfaChallenge] = useState<TenantMfaChallenge>()
   const [passwordChangeChallenge, setPasswordChangeChallenge] = useState<TenantPasswordChangeChallenge>()
@@ -623,12 +626,20 @@ function App() {
   }
   async function saveSettings(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
+    const entries = Array.from(new FormData(event.currentTarget).entries()).map(([key, value]) => [key, String(value)] as [string, string])
+    await attemptSaveSettings(entries, false)
+  }
+  async function attemptSaveSettings(entries: Array<[string, string]>, pixPasswordConfirmed: boolean) {
     if (!establishment) return
-    const data = new FormData(event.currentTarget)
+    const data = new FormData()
+    for (const [key, value] of entries) data.append(key, value)
     const pixKeyRaw = String(data.get('pixKey') ?? '').trim()
     const pixKey = pixKeyRaw ? normalizePixKey(pixKeyRaw) : undefined
     if (pixKeyRaw && !pixKey) { showNotice('Chave Pix inválida. Use CPF, CNPJ, e-mail, telefone com DDD ou chave aleatória.'); return }
     const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined }
+    const currentPix = establishment.appearance
+    const pixChanged = (appearance.pixKey ?? '') !== (currentPix?.pixKey ?? '') || (appearance.pixReceiverName ?? '') !== (currentPix?.pixReceiverName ?? '') || (appearance.pixCity ?? '') !== (currentPix?.pixCity ?? '')
+    if (pixChanged && !pixPasswordConfirmed) { setPixPasswordError(''); setPixPasswordPrompt(entries); return }
     const startupSoundEnabled = data.get('startupSound') === 'on'
     localStorage.setItem('brubar-startup-sound', startupSoundEnabled ? 'on' : 'off')
     document.documentElement.dataset.brubarTheme = appearance.theme
@@ -657,6 +668,31 @@ function App() {
     await db.retentionPolicies.put(policy)
     await enqueueSync('RetentionPolicy', policy.establishmentId, 'UPDATE', policy)
     showNotice(openComandas.length ? `Configurações salvas. Taxa de ${ratePercent.toLocaleString('pt-BR')}% aplicada a ${openComandas.length} comanda(s) aberta(s).` : 'Configurações e retenção salvas')
+  }
+  async function confirmPixPassword(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!pixPasswordPrompt || pixPasswordBusy) return
+    const password = String(new FormData(event.currentTarget).get('accountPassword') ?? '')
+    if (!password) { setPixPasswordError('Digite a senha da conta para continuar.'); return }
+    if (supportMode) { setPixPasswordError('Os dados Pix não podem ser alterados em sessão de suporte.'); return }
+    setPixPasswordBusy(true); setPixPasswordError('')
+    try {
+      const pending = new Map(pixPasswordPrompt)
+      const pixKeyRaw = String(pending.get('pixKey') ?? '').trim()
+      if (isSyncConfigured() && hasSyncSession) {
+        const result = await tenantAccountRequest<{ pixChangeToken: string }>('/api/auth/verify-password', { method: 'POST', body: JSON.stringify({ password, pixKey: pixKeyRaw ? normalizePixKey(pixKeyRaw) ?? undefined : undefined, pixReceiverName: String(pending.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(pending.get('pixCity') ?? '').trim() || undefined }) })
+        sessionStorage.setItem('brubar-pix-change-token', result.pixChangeToken)
+      } else {
+        const localUser = authenticatedUser ? await db.users.get(authenticatedUser.id) : undefined
+        if (!localUser?.passwordHash || localUser.passwordHash !== await hashPassword(password)) throw new Error('Senha incorreta. A chave Pix não foi alterada.')
+      }
+      const entries = pixPasswordPrompt
+      setPixPasswordPrompt(null)
+      await attemptSaveSettings(entries, true)
+      if (isSyncConfigured() && hasSyncSession) void synchronize().catch(() => undefined)
+    } catch (cause) {
+      setPixPasswordError(cause instanceof Error ? cause.message : 'Não foi possível confirmar a senha.')
+    } finally { setPixPasswordBusy(false) }
   }
   async function resolveLocalConflicts() {
     const conflicts = await db.syncConflicts.filter((item) => !item.resolvedAt).toArray()
@@ -771,6 +807,18 @@ function App() {
         <h2 id="feature-entitlement-title">{upgradeFeatureModal.name}</h2>
         <p>Este recurso não está disponível no plano contratado. Solicite um upgrade para continuar. O acesso só será liberado após aprovação do Brubar.</p>
         <div className="feature-modal-actions"><button type="button" className="secondary-action" onClick={() => setUpgradeFeatureModal(undefined)}>Agora não</button><button type="button" className="confirm-button" onClick={() => { setUpgradeFeatureModal(undefined); setView('profile') }}>Ver planos e solicitar upgrade</button></div>
+      </section>
+    </div>}
+    {pixPasswordPrompt && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !pixPasswordBusy) setPixPasswordPrompt(null) }}>
+      <section className="small-modal pix-password-modal" role="dialog" aria-modal="true" aria-labelledby="pix-password-title">
+        <div className="modal-header"><div><p className="eyebrow">SEGURANÇA DO RECEBIMENTO</p><h2 id="pix-password-title">Confirmar alteração do Pix</h2></div><button className="icon-button" type="button" onClick={() => setPixPasswordPrompt(null)} disabled={pixPasswordBusy} aria-label="Cancelar"><X size={19} /></button></div>
+        <form className="table-form" onSubmit={(event) => void confirmPixPassword(event)}>
+          <p className="pix-password-text">Você alterou os dados de recebimento por Pix. Digite a senha de login da conta para salvar. Sem a senha, a chave atual continua valendo.</p>
+          <label>Senha da conta<input name="accountPassword" type="password" autoComplete="current-password" autoFocus required /></label>
+          {pixPasswordError && <p className="login-error" role="alert">{pixPasswordError}</p>}
+          <button className="confirm-button" type="submit" disabled={pixPasswordBusy}>{pixPasswordBusy ? 'Conferindo senha...' : 'Confirmar e salvar alterações'}</button>
+          <button className="secondary-action" type="button" onClick={() => setPixPasswordPrompt(null)} disabled={pixPasswordBusy}>Cancelar</button>
+        </form>
       </section>
     </div>}
     {notice && <div className="toast"><Check size={17} /> {notice}</div>}
@@ -1239,7 +1287,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
           <label className="full-field">Chave Pix<input name="pixKey" defaultValue={appearance.pixKey} placeholder="CPF, CNPJ, e-mail, telefone com DDD ou chave aleatória" autoComplete="off" /></label>
           <label>Nome do recebedor<input name="pixReceiverName" defaultValue={appearance.pixReceiverName} placeholder={establishment.name} /></label>
           <label>Cidade<input name="pixCity" defaultValue={appearance.pixCity} placeholder="Ex.: Aparecida de Goiânia" /></label>
-          <p className="settings-info full-field">Confira no aplicativo do banco se o pagamento caiu antes de confirmar no Brubar: o QR é gerado no aparelho e o sistema não lê sua conta. O comprovante da comanda não tem valor fiscal; a nota ao consumidor (NFC-e, conforme o estado e o regime do CNPJ) continua sendo emitida pelo emissor fiscal do estabelecimento.</p>
+          <p className="settings-info full-field">Por segurança, alterar a chave Pix, o recebedor ou a cidade pede a senha de login da conta ao salvar. Confira no aplicativo do banco se o pagamento caiu antes de confirmar no Brubar: o QR é gerado no aparelho e o sistema não lê sua conta. O comprovante da comanda não tem valor fiscal; a nota ao consumidor (NFC-e, conforme o estado e o regime do CNPJ) continua sendo emitida pelo emissor fiscal do estabelecimento.</p>
         </div>
       </section>
       <section className="settings-section">
@@ -1260,7 +1308,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
           <p className="settings-info full-field">Padrão seguro: 90 dias de operação detalhada e 2555 dias de registros financeiros. Ajustes não apagam histórico automaticamente nem migram dados existentes.</p>
         </div>
       </section>
-      <button className="confirm-button settings-save" type="submit">Salvar configurações <Check size={18} /></button>
+      <div className="settings-save-bar"><span>Confira os dados antes de salvar.</span><button className="confirm-button settings-save" type="submit">Salvar alterações</button></div>
     </form>
     <section className="settings-section data-actions">
       <div><h3>Dados deste dispositivo</h3><p>O Brubar salva a operação localmente para funcionar sem internet.</p></div>

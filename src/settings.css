@@ -23,3 +23,35 @@ html[data-brubar-contrast="high"] .settings-section,html[data-brubar-contrast="h
 .main-content{filter:brightness(var(--ui-brightness, 1))}
 .theme-dark .main-content{background:#111719}.theme-dark .summary-row,.theme-dark .table-card,.theme-dark .catalog-card,.theme-dark .order-card,.theme-dark .settings-section{background:#1b2426;border-color:#354144;box-shadow:0 8px 24px #00000020}.theme-dark .table-card:hover{box-shadow:0 10px 26px #00000035}.theme-dark .table-sector,.theme-dark .table-meta,.theme-dark .content-heading p,.theme-dark .summary-row span,.theme-dark .summary-numbers span{color:#a8b2b1}.theme-dark .table-icon{color:#829091}.theme-dark .table-total{color:#ff9a52}.theme-dark .free .table-total{color:#67d58c}.theme-dark .icon-button,.theme-dark .drawer-search,.theme-dark .menu-search,.theme-dark .product-row,.theme-dark .section-tabs button,.theme-dark .payment-option,.theme-dark .settings-grid input,.theme-dark .settings-grid select,.theme-dark .small-modal,.theme-dark .checkout-modal,.theme-dark .review-modal{background:#202b2d;color:#e8edeb;border-color:#3b4a4d}.theme-dark .product-row{border-bottom-color:#2c393b}.theme-dark .product-row:hover{background:#263234}.theme-dark .order-drawer{background:#182123;border-color:#354144}.theme-dark .order-summary{background:#141d1f;border-color:#354144}.theme-dark .order-line{border-color:#2c393b}.theme-dark .empty-order,.theme-dark .empty-module{color:#9ca9a8}.theme-dark .empty-module{border-color:#465456}.theme-dark .kitchen-column{background:#1b2426}.theme-dark .kitchen-card{background:#202b2d;border-color:#3b4a4d}.theme-dark .kitchen-item{border-color:#354144}.theme-dark .receipt-preview,.theme-dark .payment-label,.theme-dark .review-comment{color:#c1cbca}.theme-dark .cash-fields{background:#30271f;border-color:#805330}.theme-dark .cash-fields input,.theme-dark .review-comment textarea{background:#202b2d;color:#e8edeb;border-color:#3b4a4d}.theme-dark .setup-page{background:#111719}.theme-dark .setup-card{background:#1b2426;border-color:#354144;color:#e8edeb}.theme-dark .setup-lead,.theme-dark .settings-section p{color:#a8b2b1}.theme-dark .setup-form input,.theme-dark .table-form input,.theme-dark .product-modal select{background:#202b2d;color:#e8edeb;border-color:#3b4a4d}.theme-dark .module-toolbar p:not(.eyebrow){color:#a8b2b1}.theme-dark .secure-note{color:#9ca9a8}.theme-dark .toast{background:#e8edeb;color:#111719}.theme-dark .toast svg{color:#16824a}
 .contrast-high.theme-dark{--line:#637276;--muted:#c3cecc}.contrast-high.theme-dark .summary-row,.contrast-high.theme-dark .table-card,.contrast-high.theme-dark .catalog-card,.contrast-high.theme-dark .order-card,.contrast-high.theme-dark .settings-section{border-color:#718083}.contrast-high.theme-dark .table-card strong,.contrast-high.theme-dark .order-card strong,.contrast-high.theme-dark .catalog-copy strong{color:#fff}.contrast-high.theme-dark .content-heading p,.contrast-high.theme-dark .summary-row span{color:#d2dbda}
+
+/* Usabilidade: sidebar sempre escura e legível, inclusive no tema escuro
+   (antes o fundo usava --ink, que clareia no dark e apagava as letras). */
+.sidebar{background:#161a1d;color:#fff}
+.sidebar .brand{color:#fff}
+.sidebar .shift-status{color:#c3cbce}
+.sidebar .shift-status strong{color:#fff}
+.sidebar .nav-item{color:#c3cbce}
+.sidebar .nav-item:hover,.sidebar .nav-item.active{color:#fff;background:#ffffff1f}
+.sidebar .profile strong{color:#fff}
+.sidebar .profile span{color:#aeb8ba}
+.sidebar .logout-button{color:#c3cbce}
+html[data-brubar-theme="dark"] .sidebar,.theme-dark .sidebar{background:#0d1113;color:#fff;border-right:1px solid #2b3538}
+html[data-brubar-theme="dark"] .sidebar .nav-item,.theme-dark .sidebar .nav-item{color:#d7dee0}
+html[data-brubar-theme="dark"] .sidebar .nav-item:hover,html[data-brubar-theme="dark"] .sidebar .nav-item.active,.theme-dark .sidebar .nav-item:hover,.theme-dark .sidebar .nav-item.active{color:#fff;background:#ffffff26}
+html[data-brubar-theme="dark"] .sidebar .shift-status,.theme-dark .sidebar .shift-status{color:#c3cbce}
+html[data-brubar-theme="dark"] .sidebar .profile span,.theme-dark .sidebar .profile span{color:#b7c1c3}
+
+/* Botão de salvar: barra fixa no fim das Configurações, alinhada à direita. */
+.settings-save-bar{position:sticky;bottom:14px;z-index:4;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;border:1px solid var(--line);border-radius:13px;background:#fff;box-shadow:0 10px 28px #161a1d1f}
+.settings-save-bar span{color:var(--muted);font-size:11px}
+.settings-save{width:auto;min-width:210px;padding:13px 22px}
+html[data-brubar-theme="dark"] .settings-save-bar,.theme-dark .settings-save-bar{background:#1b2426;border-color:#354144;box-shadow:0 10px 28px #00000055}
+@media(max-width:700px){.settings-save-bar{flex-direction:column;align-items:stretch}.settings-save{width:100%}}
+
+/* Confirmação de senha ao alterar o Pix. */
+.pix-password-text{margin:0;color:var(--muted);font-size:12px;line-height:1.55}
+.pix-password-modal .table-form label{display:grid;gap:7px;color:#566369;font-size:11px;font-weight:700}
+.pix-password-modal .table-form input{width:100%;padding:11px;border:1px solid #dfe4e2;border-radius:8px;outline:0;background:#fff;color:var(--ink);font-size:13px}
+html[data-brubar-theme="dark"] .pix-password-modal,.theme-dark .pix-password-modal{background:#1b2426;color:#e8edeb}
+html[data-brubar-theme="dark"] .pix-password-modal .table-form label,.theme-dark .pix-password-modal .table-form label{color:#c3cbce}
+html[data-brubar-theme="dark"] .pix-password-modal .table-form input,.theme-dark .pix-password-modal .table-form input{background:#202b2d;color:#e8edeb;border-color:#445054}

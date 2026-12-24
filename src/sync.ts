@@ -204,6 +204,8 @@ async function pushPending() {
   if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
   const fallbackToken = sessionStorage.getItem(accessTokenKey)
   if (fallbackToken) headers.set('authorization', `Bearer ${fallbackToken}`)
+  const pixChangeToken = sessionStorage.getItem('brubar-pix-change-token')
+  if (pixChangeToken) headers.set('x-pix-change-token', pixChangeToken)
   let response: Response
   try {
     response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers, credentials: 'include', body: JSON.stringify({ changes: orderedPending }) })

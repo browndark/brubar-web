@@ -170,7 +170,7 @@ const planInputSchema = z.object({
 
 type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT'
 type CrmIdentity = { crmEmail: string; crmRole: CrmRole; crmProfileId?: string }
-type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; exp: number }
+type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; pixDigest?: string; exp: number }
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
@@ -216,6 +216,16 @@ function verifyToken(token: string): TokenClaims | undefined {
   } catch {
     return undefined
   }
+}
+
+const PIX_CHANGE_TOKEN_KIND = 'pix-change'
+function pixSettingsDigest(appearance: { pixKey?: string; pixReceiverName?: string; pixCity?: string } | null | undefined) {
+  return createHmac('sha256', tokenSecret).update(JSON.stringify([appearance?.pixKey ?? '', appearance?.pixReceiverName ?? '', appearance?.pixCity ?? ''])).digest('hex')
+}
+function createPixChangeToken(tenantId: string, pixDigest: string) {
+  const payload = Buffer.from(JSON.stringify({ kind: PIX_CHANGE_TOKEN_KIND, sid: randomUUID(), tenantId, pixDigest, exp: Date.now() + 12 * 60 * 60 * 1000 })).toString('base64url')
+  const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
+  return `${payload}.${signature}`
 }
 
 function sessionHash(claims: TokenClaims) {
@@ -677,7 +687,7 @@ async function hasRecentDeleteTombstone(client: Prisma.TransactionClient, entity
   return Boolean(tombstone)
 }
 
-async function applyChange(tx: Prisma.TransactionClient, tenantId: string, change: z.infer<typeof changeSchema>, kitchen: boolean, settlements: Set<string>) {
+async function applyChange(tx: Prisma.TransactionClient, tenantId: string, change: z.infer<typeof changeSchema>, kitchen: boolean, settlements: Set<string>, pixChangeToken?: string) {
   if (change.entityType === 'AdminUser') syncConflict('Use account management for users.')
   const payloadValue = typeof change.payload === 'string' ? JSON.parse(change.payload) as unknown : change.payload
   const payload = toPrismaJsonValue(z.record(z.string(), z.unknown()).parse(payloadValue))
@@ -724,6 +734,14 @@ async function applyChange(tx: Prisma.TransactionClient, tenantId: string, chang
   }
   if (change.entityType === 'Establishment') {
     const value = establishmentSchema.parse(payload)
+    const current = await tx.establishment.findUnique({ where: { id: 'establishment' }, select: { appearance: true } })
+    const currentAppearance = (current?.appearance ?? {}) as { pixKey?: string; pixReceiverName?: string; pixCity?: string }
+    if (pixSettingsDigest(currentAppearance) !== pixSettingsDigest(value.appearance)) {
+      const claims = pixChangeToken ? verifyToken(pixChangeToken) : undefined
+      if (!claims || claims.kind !== PIX_CHANGE_TOKEN_KIND || claims.tenantId !== tenantId || claims.pixDigest !== pixSettingsDigest(value.appearance)) {
+        throw Object.assign(new Error('Confirme a senha da conta para alterar os dados Pix.'), { statusCode: 403 })
+      }
+    }
     await tx.establishment.upsert({
       where: { id: 'establishment' },
       create: { id: 'establishment', name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance, createdAt: new Date(value.createdAt) },
@@ -2121,6 +2139,26 @@ app.get('/api/auth/session', async (request, reply) => {
   }
 })
 
+app.post('/api/auth/verify-password', async (request, reply) => {
+  const claims = bearerClaims(request)
+  if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
+    return reply.code(401).send({ error: 'Authentication required.' })
+  }
+  if (await isSessionRevoked(claims)) return reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
+  const input = z.object({
+    password: z.string().min(1).max(200),
+    pixKey: z.string().max(77).optional(),
+    pixReceiverName: z.string().max(60).optional(),
+    pixCity: z.string().max(40).optional(),
+  }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `pix-password:${claims.tenantId}:${request.ip}`, 5, 15 * 60 * 1000)) return
+  const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
+  if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion || !await verifyPassword(input.password, tenant.passwordHash)) {
+    return reply.code(401).send({ error: 'Senha incorreta. A chave Pix não foi alterada.' })
+  }
+  return { ok: true, pixChangeToken: createPixChangeToken(tenant.id, pixSettingsDigest(input)) }
+})
+
 app.post('/api/auth/logout', async (request, reply) => {
   const claims = bearerClaims(request)
   if (!claims || (claims.kind !== TENANT_TOKEN_KIND && claims.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId) {
@@ -3351,7 +3389,7 @@ app.post('/api/sync/push', async (request, reply) => {
       await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${context.tenant.id}))`
       const settlements = new Set<string>()
       for (const change of input.changes) {
-        await applyChange(tx, context.tenant.id, change, context.entitlements.features.kitchen === 'AVAILABLE', settlements)
+        await applyChange(tx, context.tenant.id, change, context.entitlements.features.kitchen === 'AVAILABLE', settlements, typeof request.headers['x-pix-change-token'] === 'string' ? request.headers['x-pix-change-token'] : undefined)
       }
       for (const orderId of settlements) {
         const order = await tx.order.findUnique({ where: { id: orderId } })
