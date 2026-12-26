@@ -57,8 +57,8 @@ describe('hasForeignTenantData', () => {
 
 describe('public QR routes', () => {
   it('only lets the QR customer confirm receipt of a READY order', () => {
-    // O consumidor confirma o recebimento ("Recebi meu pedido"), mas a rota
-    // pública só conclui pedido que a cozinha já marcou como READY.
+    // Guarda de regressão: conclusão de pedido é ação autenticada da casa.
+    // O consumidor do QR só consulta o status (GET).
     const server = readFileSync(new URL('./index.ts', import.meta.url), 'utf8')
     expect(server).toContain("app.post('/api/public/:slug/orders/:orderId/complete'")
     expect(server).toContain("order.productionStatus !== 'READY'")

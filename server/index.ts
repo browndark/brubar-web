@@ -59,6 +59,127 @@ function generateTemporaryPassword() {
   const suffix = [...bytes].map((byte) => alphabet[byte % alphabet.length]).join('')
   return `Brubar-${suffix}`
 }
+const CRM_SESSION_MS = 8 * 60 * 60 * 1000
+const TENANT_SESSION_MS = 30 * 24 * 60 * 60 * 1000
+const SUPPORT_SESSION_MS = 30 * 60 * 1000
+const MFA_SETUP_SESSION_MS = 5 * 60 * 1000
+const crmStatusSchema = z.enum(['TRIAL', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'])
+const changeSchema = z.object({
+  id: z.uuid(),
+  entityType: z.enum(['Establishment', 'VenueTable', 'Product', 'Order', 'Payment', 'Review', 'AdminUser', 'RetentionPolicy', 'FinancialLedger']),
+  entityId: z.string().min(1),
+  operation: z.enum(['CREATE', 'UPDATE', 'DELETE']),
+  payload: z.unknown(),
+  createdAt: z.iso.datetime(),
+})
+const pushSchema = z.object({ changes: z.array(changeSchema).max(500) })
+
+const establishmentSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  phone: z.string(),
+  address: z.string().optional(),
+  serviceChargeRate: z.number(),
+  currency: z.literal('BRL'),
+  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional(), employees: z.array(z.object({ id: z.string().max(80), name: z.string().trim().min(1).max(80), role: z.string().trim().max(60).optional(), active: z.boolean() })).max(100).optional(), menuCategories: z.array(z.string().trim().min(1).max(60)).max(60).optional(), logoUpdatedAt: z.string().max(40).optional() }).optional(),
+  createdAt: z.iso.datetime(),
+})
+const tableSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  sector: z.string(),
+  status: z.enum(['FREE', 'OCCUPIED', 'WAITING_PAYMENT', 'CLOSED']),
+  attendantName: z.string().optional(),
+  openedAt: z.iso.datetime().optional(),
+  totalCents: z.number(),
+})
+const productSchema = z.object({
+  id: z.string(),
+  section: z.enum(['FOOD', 'DRINK']),
+  category: z.string(),
+  name: z.string(),
+  description: z.string(),
+  priceCents: z.number(),
+  favorite: z.boolean(),
+  active: z.boolean(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+})
+const orderSchema = z.object({
+  id: z.string(),
+  publicRequestId: z.string().uuid().optional(),
+  tableId: z.string(),
+  attendantName: z.string(),
+  serverName: z.string().trim().max(80).optional(),
+  items: z.array(z.record(z.string(), z.unknown())),
+  openedAt: z.iso.datetime(),
+  discountCents: z.number(),
+  serviceChargeRate: z.number(),
+  status: z.enum(['OPEN', 'PAID', 'CANCELED']),
+  productionStatus: z.enum(['RECEIVED', 'PREPARING', 'READY', 'COMPLETED', 'CANCELED']),
+  totalCents: z.number().optional(),
+  closedAt: z.iso.datetime().optional(),
+  updatedAt: z.iso.datetime().optional(),
+  paymentMethod: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']).optional(),
+  kanbanHiddenAt: z.iso.datetime().optional(),
+})
+const paymentSchema = z.object({
+  id: z.string(),
+  orderId: z.string(),
+  method: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']),
+  amountCents: z.number().int().nonnegative(),
+  receivedCents: z.number().optional(),
+  changeCents: z.number().optional(),
+  createdAt: z.iso.datetime(),
+})
+const retentionPolicySchema = z.object({
+  establishmentId: z.literal('establishment'),
+  operationalDays: z.number().int().min(30).max(365),
+  archiveDays: z.number().int().min(30).max(2555),
+  financialDays: z.number().int().min(365).max(2555),
+  updatedAt: z.iso.datetime(),
+})
+const financialLedgerSchema = z.object({
+  id: z.string().min(1),
+  orderId: z.string().min(1),
+  establishmentId: z.literal('establishment'),
+  closedAt: z.iso.datetime(),
+  status: z.string().min(1),
+  paymentMethod: z.string().nullable(),
+  subtotalCents: z.number().int().min(0),
+  discountCents: z.number().int().min(0),
+  serviceChargeCents: z.number().int().min(0),
+  totalCents: z.number().int().min(0),
+  itemCount: z.number().int().min(0),
+  archivedAt: z.iso.datetime(),
+})
+const reviewSchema = z.object({
+  id: z.string(),
+  orderId: z.string(),
+  attendantName: z.string(),
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().optional(),
+  createdAt: z.iso.datetime(),
+})
+const planFeatureSchema = z.object({
+  key: z.string().trim().min(1).max(80),
+  name: z.string().trim().min(2).max(120),
+  status: z.enum(['AVAILABLE', 'FUTURE', 'DISABLED']),
+})
+const planInputSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  slug: z.string().trim().regex(/^[a-z0-9-]+$/).min(2).max(80),
+  description: z.string().trim().min(2).max(500),
+  monthlyAmountCents: z.number().int().min(0).max(100_000_000),
+  maxUsers: z.number().int().min(0).max(100_000),
+  features: z.array(planFeatureSchema).max(100),
+  active: z.boolean(),
+  sortOrder: z.number().int().min(0).max(1000),
+})
+
+type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT'
+type CrmIdentity = { crmEmail: string; crmRole: CrmRole; crmProfileId?: string }
+type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; pixDigest?: string; mfaSecretEncrypted?: string; exp: number }
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
