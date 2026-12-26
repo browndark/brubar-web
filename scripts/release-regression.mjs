@@ -30,11 +30,11 @@ const post = async (route, body, headers = {}) => {
   return { status: result.status, data: await result.json() }
 }
 async function session(email) {
+  // MFA é só do CRM; a loja entra só com senha (decisão do Bruno, 2026-12-23).
   const login = await post('auth/login', { email, password: 'BrubarLocal123!' })
   assert.equal(login.status, 200)
-  const mfa = await post('auth/mfa/verify', { mfaToken: login.data.mfaToken, code: totpCode('JBSWY3DPEHPK3PXP') })
-  assert.equal(mfa.status, 200)
-  return { authorization: 'Bearer ' + mfa.data.token }
+  assert.ok(login.data.token, 'login da loja deve devolver o token direto')
+  return { authorization: 'Bearer ' + login.data.token }
 }
 const change = (entityType, payload, operation = 'CREATE') => ({
   id: randomUUID(), entityType, entityId: payload.id, operation, payload: JSON.stringify(payload), createdAt: new Date().toISOString(),
