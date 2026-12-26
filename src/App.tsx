@@ -8,6 +8,7 @@ import { comandaLabel, effectiveTableId, isKitchenVisible, isOrderOpenForCheckou
 import { groupMenuProducts } from './domain/menu-grouping'
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
+import { buildAdvancedReport } from './domain/advanced-reports'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Employee, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
@@ -910,6 +911,9 @@ function App() {
     || cachedEntitlements?.features.sales_reports === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
     || accountProfile?.tenant.planName === 'Premium'
+  const advancedReportsAvailable = accountProfile?.entitlements.features.advanced_reports === 'AVAILABLE'
+    || cachedEntitlements?.features.advanced_reports === 'AVAILABLE'
+    || accountProfile?.tenant.planName === 'Premium'
   const teamAvailable = accountProfile?.entitlements.features.team_permissions === 'AVAILABLE'
     || cachedEntitlements?.features.team_permissions === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
@@ -938,7 +942,7 @@ function App() {
       {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
       {view === 'menu' && <MenuView products={products} categories={menuCategories} query={query} onQuery={setQuery} onNew={(category) => { setEditingProduct(undefined); setNewProductCategory(category); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} onAddCategory={(name) => void addMenuCategory(name)} onRenameCategory={(current, next) => void renameMenuCategory(current, next)} onDeleteCategory={(category) => void deleteMenuCategory(category)} onMoveCategory={(category, direction) => void moveMenuCategory(category, direction)} />}
       {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
-      {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
+      {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} advancedReportsAvailable={advancedReportsAvailable} onLockedFeature={() => setUpgradeFeatureModal({ feature: 'advanced_reports', name: featureLabels.advanced_reports ?? 'Relatórios avançados' })} />}
       {view === 'support' && <SupportTickets />}
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
       {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} teamAvailable={teamAvailable} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
@@ -1079,7 +1083,7 @@ function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tab
   </section>
 }
 
-function HistoryView({ establishment, orders, tables, payments }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[] }) {
+function HistoryView({ establishment, orders, tables, payments, advancedReportsAvailable, onLockedFeature }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[]; advancedReportsAvailable: boolean; onLockedFeature: () => void }) {
     const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
   const reviews = useLiveQuery(() => db.reviews.toArray(), []) ?? []
   const reviewByOrder = new Map(reviews.map((review) => [review.orderId, review]))
@@ -1113,6 +1117,9 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   })
   const paginated = paginateHistory(filteredOrders, page, 25)
   const comparison = buildMonthlyHistoryComparison(orders, comparisonYear)
+  const advancedReport = buildAdvancedReport(orders, reviews, new Date(`${fromDate}T00:00:00`), new Date(new Date(`${toDate}T00:00:00`).getTime() + 24 * 60 * 60 * 1000))
+  const weekdayNames = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado']
+  const paymentNames: Record<string, string> = { PIX: 'Pix', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
   function exportCsv() {
     const csv = buildHistoryCsv(filteredOrders, paymentByOrder, reviewByOrder, tables)
     const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' })
@@ -1155,6 +1162,25 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         <div className="history-month-grid">{comparison.months.map((month) => <article key={month.month}><span>{month.month.slice(5)}</span><strong>{formatCurrency(month.totalSalesCents)}</strong><small>{month.salesCount} venda(s)</small></article>)}</div>
         <p>{comparison.variationPercent === null ? 'Sem ano anterior para comparar.' : `${comparison.variationPercent >= 0 ? '+' : ''}${comparison.variationPercent.toFixed(2)}% contra ${comparisonYear - 1}.`}</p>
       </div>
+      {advancedReportsAvailable ? <div className="advanced-report">
+        <div className="advanced-report-heading"><strong>Relatórios avançados</strong><span>Premium · período selecionado, comparado ao período anterior de mesmo tamanho</span></div>
+        <div className="history-summary-grid">
+          <article><span>Faturamento do período</span><strong>{formatCurrency(advancedReport.revenueCents)}</strong><small>{advancedReport.revenueChangePercent === null ? 'Sem período anterior para comparar' : `${advancedReport.revenueChangePercent >= 0 ? '+' : ''}${advancedReport.revenueChangePercent.toLocaleString(getLocale())}% vs. período anterior (${formatCurrency(advancedReport.previousRevenueCents)})`}</small></article>
+          <article><span>Horário de pico</span><strong>{advancedReport.peakHour === null ? 'Sem vendas' : `${String(advancedReport.peakHour).padStart(2, '0')}h`}</strong><small>{advancedReport.bestWeekday === null ? '' : `Melhor dia: ${weekdayNames[advancedReport.bestWeekday]}`}</small></article>
+          <article><span>Avaliação média</span><strong>{advancedReport.averageRating === null ? 'Sem avaliações' : `${advancedReport.averageRating.toLocaleString(getLocale(), { minimumFractionDigits: 1 })}/5`}</strong><small>{advancedReport.ratingsCount} avaliação(ões) no período</small></article>
+        </div>
+        <div className="advanced-report-grid">
+          <article><h3>Produtos mais vendidos</h3>{advancedReport.topProducts.length ? <ol>{advancedReport.topProducts.map((product) => <li key={product.name}><span>{product.name}</span><strong>{product.quantity}x · {formatCurrency(product.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Faturamento por categoria</h3>{advancedReport.revenueByCategory.length ? <ol>{advancedReport.revenueByCategory.map((item) => <li key={item.category}><span>{item.category}</span><strong>{formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Vendas por horário</h3>{advancedReport.salesByHour.length ? <ol>{advancedReport.salesByHour.map((item) => <li key={item.hour}><span>{String(item.hour).padStart(2, '0')}h</span><strong>{item.salesCount} venda(s) · {formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Quem mais vende</h3>{advancedReport.revenueByServer.length ? <ol>{advancedReport.revenueByServer.map((item) => <li key={item.serverName}><span>{item.serverName}</span><strong>{item.salesCount} venda(s) · {formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Atribua funcionários às mesas para ver este ranking.</p>}</article>
+          <article><h3>Formas de pagamento</h3>{advancedReport.paymentMethods.length ? <ol>{advancedReport.paymentMethods.map((item) => <li key={item.method}><span>{paymentNames[item.method] ?? item.method}</span><strong>{item.sharePercent.toLocaleString(getLocale())}% · {formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Comentários recentes</h3>{advancedReport.recentComments.length ? <ol>{advancedReport.recentComments.map((item, index) => <li key={index}><span>{starsLabel(item.rating)} “{item.comment}”</span></li>)}</ol> : <p>Nenhum comentário no período.</p>}</article>
+        </div>
+      </div> : <div className="advanced-report advanced-report-locked">
+        <div><strong>Relatórios avançados</strong><p>Produtos campeões, horário de pico, quem mais vende e comparação de faturamento fazem parte do plano Premium.</p></div>
+        <button className="primary-button" type="button" onClick={onLockedFeature}>Ver o Premium</button>
+      </div>}
       {paginated.items.length === 0
         ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste período" text={`Escolha uma data dentro da janela operacional de ${retentionPolicy.operationalDays} dias.`} />
         : <div className="history-table-wrap">

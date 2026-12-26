@@ -48,7 +48,7 @@ export const SUBSCRIPTION_PLANS = [
       { key: 'loyalty', name: 'Programa de fidelidade', status: 'FUTURE' },
       { key: 'coupons', name: 'Cupons promocionais', status: 'FUTURE' },
       { key: 'inventory', name: 'Controle de estoque', status: 'FUTURE' },
-      { key: 'advanced_reports', name: 'Relatórios avançados', status: 'FUTURE' },
+      { key: 'advanced_reports', name: 'Relatórios avançados', status: 'AVAILABLE' },
       { key: 'priority_support', name: 'Suporte prioritário', status: 'AVAILABLE' },
     ],
   },
