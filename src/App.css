@@ -77,3 +77,8 @@
 .advanced-report-grid p { margin: 0; opacity: .7; font-size: .9rem; }
 .advanced-report-locked { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between; }
 .advanced-report-locked p { margin: 6px 0 0; opacity: .75; }
+
+.coupon-apply { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 12px 0; }
+.coupon-apply label { display: grid; gap: 6px; font-size: .9rem; }
+.coupon-error { color: #b42318; font-size: .9rem; }
+.coupon-ok { color: #067647; font-size: .9rem; }

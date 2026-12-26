@@ -46,7 +46,7 @@ export const SUBSCRIPTION_PLANS = [
       { key: 'sales_reports', name: 'Relatórios de vendas', status: 'AVAILABLE' },
       { key: 'whatsapp', name: 'Integração com WhatsApp', status: 'FUTURE' },
       { key: 'loyalty', name: 'Programa de fidelidade', status: 'FUTURE' },
-      { key: 'coupons', name: 'Cupons promocionais', status: 'FUTURE' },
+      { key: 'coupons', name: 'Cupons promocionais', status: 'AVAILABLE' },
       { key: 'inventory', name: 'Controle de estoque', status: 'FUTURE' },
       { key: 'advanced_reports', name: 'Relatórios avançados', status: 'AVAILABLE' },
       { key: 'priority_support', name: 'Suporte prioritário', status: 'AVAILABLE' },

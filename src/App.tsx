@@ -9,6 +9,7 @@ import { groupMenuProducts } from './domain/menu-grouping'
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { buildAdvancedReport } from './domain/advanced-reports'
+import { evaluateCoupon, normalizeCouponCode, registerCouponUse, type CustomerCoupon } from './domain/customer-coupons'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Employee, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
@@ -664,11 +665,12 @@ function App() {
       setSyncState('offline')
     }
   }
-  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number; serviceChargeRate?: number }) {
+  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number; serviceChargeRate?: number; couponId?: string; discountCents?: number }) {
     if (!activeOrder) return
     const tableId = effectiveTableId(activeOrder)
     const rate = paymentInput.serviceChargeRate ?? 0
-    const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: rate }).totalCents
+    const discountCents = paymentInput.discountCents ?? activeOrder.discountCents
+    const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents, serviceChargeRate: rate }).totalCents
     const payment: Payment = {
       id: makeId('payment'),
       orderId: activeOrder.id,
@@ -678,7 +680,7 @@ function App() {
       changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents,
       createdAt: new Date().toISOString(),
     }
-    const paidOrder = stampOrder({ ...activeOrder, tableId, status: 'PAID' as const, productionStatus: 'COMPLETED' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
+    const paidOrder = stampOrder({ ...activeOrder, tableId, discountCents, status: 'PAID' as const, productionStatus: 'COMPLETED' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
     const table = tables.find((item) => item.id === tableId)
     const remaining = tableComandas.filter((item) => item.id !== activeOrder.id)
     const remainingTotal = remaining.reduce((sum, item) => sum + orderSubtotalCents(item), 0)
@@ -700,6 +702,11 @@ function App() {
     if (!saved) {
       showNotice('Comanda alterada. Confira o pagamento antes de fechar.')
       return
+    }
+    if (paymentInput.couponId && establishment?.appearance?.customerCoupons) {
+      const updatedEstablishment = { ...establishment, appearance: { ...establishment.appearance, customerCoupons: registerCouponUse(establishment.appearance.customerCoupons, paymentInput.couponId) } }
+      await db.settings.put(updatedEstablishment)
+      await enqueueSync('Establishment', updatedEstablishment.id, 'UPDATE', updatedEstablishment)
     }
     if (hasSyncSession && navigator.onLine) {
       setSyncState('syncing')
@@ -781,7 +788,7 @@ function App() {
     const employeeNames = data.getAll('employeeName').map((value) => String(value).trim())
     const employeeRoles = data.getAll('employeeRole').map((value) => String(value).trim())
     const savedEmployees: Employee[] = employeeNames.flatMap((name, index) => name ? [{ id: establishment.appearance?.employees?.find((employee) => employee.name.toLowerCase() === name.toLowerCase())?.id ?? makeId('employee'), name, role: employeeRoles[index] || undefined, active: true }] : [])
-    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined, employees: data.has('employeeSection') ? savedEmployees : establishment.appearance?.employees, menuCategories: establishment.appearance?.menuCategories, logoUpdatedAt: establishment.appearance?.logoUpdatedAt }
+    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined, employees: data.has('employeeSection') ? savedEmployees : establishment.appearance?.employees, menuCategories: establishment.appearance?.menuCategories, logoUpdatedAt: establishment.appearance?.logoUpdatedAt, customerCoupons: establishment.appearance?.customerCoupons }
     const currentPix = establishment.appearance
     const pixChanged = (appearance.pixKey ?? '') !== (currentPix?.pixKey ?? '') || (appearance.pixReceiverName ?? '') !== (currentPix?.pixReceiverName ?? '') || (appearance.pixCity ?? '') !== (currentPix?.pixCity ?? '')
     if (pixChanged && !pixPasswordConfirmed) { setPixPasswordError(''); setPixPasswordPrompt(entries); return }
@@ -914,6 +921,9 @@ function App() {
   const advancedReportsAvailable = accountProfile?.entitlements.features.advanced_reports === 'AVAILABLE'
     || cachedEntitlements?.features.advanced_reports === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Premium'
+  const couponsAvailable = accountProfile?.entitlements.features.coupons === 'AVAILABLE'
+    || cachedEntitlements?.features.coupons === 'AVAILABLE'
+    || accountProfile?.tenant.planName === 'Premium'
   const teamAvailable = accountProfile?.entitlements.features.team_permissions === 'AVAILABLE'
     || cachedEntitlements?.features.team_permissions === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
@@ -950,7 +960,7 @@ function App() {
     {activeOrder && selectedTable && view === 'tables' && <OrderDrawer table={selectedTable} comandas={tableComandas} activeOrder={activeOrder} employees={employees} teamAvailable={teamAvailable} onAssignServer={(name) => void assignServer(name)} products={activeProducts} totalCents={totals?.totalCents ?? 0} clock={clock} onSelectOrder={setSelectedOrderId} onNewSalon={() => void newSalonComanda()} onQr={() => setQrTable(selectedTable)} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => { setSelectedTableId(undefined); setSelectedOrderId(undefined) }} onCheckout={() => setCheckoutOpen(true)} />}
     {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
     {productFormOpen && <ProductModal product={editingProduct} categories={menuCategories} defaultCategory={newProductCategory} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined); setNewProductCategory(undefined) }} onSubmit={saveProduct} />}
-    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} establishment={establishment} tableName={selectedTable?.name} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
+    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} establishment={establishment} couponsAvailable={couponsAvailable} tableName={selectedTable?.name} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
     {qrTable && <TableQrModal table={tables.find((item) => item.id === qrTable.id) ?? qrTable} comandas={checkoutOrders.filter((order) => effectiveTableId(order) === qrTable.id)} clock={clock} onClose={() => setQrTable(undefined)} />}
     {upgradeFeatureModal && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUpgradeFeatureModal(undefined) }}>
       <section className="feature-entitlement-modal" role="dialog" aria-modal="true" aria-labelledby="feature-entitlement-title">
@@ -1526,17 +1536,28 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
 
 function SettingsView({ establishment, teamAvailable, onSubmit, onClearCache, onResetData, onRetrySync }: { establishment: Establishment; teamAvailable: boolean; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void; onRetrySync: () => void }) {
   const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
-  const [settingsSection, setSettingsSection] = useState<'geral' | 'pix' | 'funcionarios' | 'aparencia' | 'retencao' | 'dados' | 'logs'>('geral')
+  const [settingsSection, setSettingsSection] = useState<'geral' | 'pix' | 'funcionarios' | 'cupons' | 'aparencia' | 'retencao' | 'dados' | 'logs'>('geral')
   const settingsCategories = [
     { id: 'geral' as const, label: 'Geral', icon: Building2 },
     { id: 'pix' as const, label: 'Recebimento por Pix', icon: Wallet },
     { id: 'funcionarios' as const, label: 'Funcionários', icon: Users },
+    { id: 'cupons' as const, label: 'Cupons do cliente', icon: ReceiptText },
     { id: 'aparencia' as const, label: 'Aparência', icon: Palette },
     { id: 'retencao' as const, label: 'Retenção', icon: ShieldCheck },
     { id: 'dados' as const, label: 'Dados do dispositivo', icon: Database },
     { id: 'logs' as const, label: 'Logs do sistema', icon: ScrollText },
   ]
   const [employeeRows, setEmployeeRows] = useState<Array<{ name: string; role: string }>>(() => (appearance.employees ?? []).map((employee) => ({ name: employee.name, role: employee.role ?? '' })))
+  const [couponRows, setCouponRows] = useState<CustomerCoupon[]>(() => appearance.customerCoupons ?? [])
+  const [couponMessage, setCouponMessage] = useState('')
+  async function saveCoupons(next: CustomerCoupon[]) {
+    const cleaned = next.filter((coupon) => normalizeCouponCode(coupon.code)).map((coupon) => ({ ...coupon, code: normalizeCouponCode(coupon.code) }))
+    setCouponRows(cleaned)
+    const updated = { ...establishment, appearance: { theme: 'light' as const, contrast: 'standard' as const, brightness: 100, ...establishment.appearance, customerCoupons: cleaned } }
+    await db.settings.put(updated)
+    await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+    setCouponMessage('Cupons salvos. O operador já pode aplicar no fechamento da comanda.')
+  }
   const [logoBusy, setLogoBusy] = useState(false)
   const [logoMessage, setLogoMessage] = useState('')
   async function saveLogoUpdatedAt(logoUpdatedAt: string | undefined) {
@@ -1623,6 +1644,24 @@ function SettingsView({ establishment, teamAvailable, onSubmit, onClearCache, on
           <button type="button" className="secondary-action" onClick={() => setEmployeeRows((rows) => [...rows, { name: '', role: '' }])}>Adicionar funcionário</button>
           <p className="settings-info full-field">Salve as alterações para o funcionário aparecer na escolha da mesa. Remover da lista não apaga o nome dos atendimentos já registrados no Histórico.</p>
         </div> : <p className="settings-info">Disponível a partir do plano Pro.</p>}
+      </section>
+      <section className="settings-section" hidden={settingsSection !== 'cupons'}>
+        <div><h3>Cupons do cliente</h3><p>Crie cupons de desconto para divulgar aos clientes. O operador aplica o código no fechamento da comanda e o desconto aparece separado no recibo. Recurso do plano Premium.</p></div>
+        <div className="settings-grid">
+          {couponRows.map((coupon, index) => <div className="employee-row full-field" key={coupon.id}>
+            <label>Código<input aria-label="Código do cupom" value={coupon.code} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, code: event.target.value } : item))} placeholder="Ex.: BEMVINDO10" /></label>
+            <label>Tipo<select aria-label="Tipo do cupom" value={coupon.kind} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, kind: event.target.value as CustomerCoupon['kind'] } : item))}><option value="PERCENT">Percentual (%)</option><option value="FIXED">Valor fixo (centavos)</option></select></label>
+            <label>Valor<input aria-label="Valor do cupom" type="number" min="0" value={coupon.value} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, value: Number(event.target.value) || 0 } : item))} /></label>
+            <label>Limite de usos<input aria-label="Limite de usos" type="number" min="0" value={coupon.maxUses ?? ''} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, maxUses: event.target.value ? Number(event.target.value) : undefined } : item))} placeholder="Sem limite" /></label>
+            <label>Validade<input aria-label="Validade do cupom" type="date" value={coupon.expiresAt?.slice(0, 10) ?? ''} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, expiresAt: event.target.value || undefined } : item))} /></label>
+            <label>Ativo<input aria-label="Cupom ativo" type="checkbox" checked={coupon.active} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, active: event.target.checked } : item))} /></label>
+            <span>{coupon.usedCount} uso(s)</span>
+            <button type="button" className="secondary-action" onClick={() => setCouponRows((rows) => rows.filter((_, itemIndex) => itemIndex !== index))}>Remover</button>
+          </div>)}
+          <button type="button" className="secondary-action" onClick={() => setCouponRows((rows) => [...rows, { id: makeId('coupon'), code: '', kind: 'PERCENT', value: 10, active: true, usedCount: 0 }])}>Adicionar cupom</button>
+          <button type="button" className="confirm-button" onClick={() => void saveCoupons(couponRows)}>Salvar cupons</button>
+          {couponMessage && <p className="settings-info full-field" role="status">{couponMessage}</p>}
+        </div>
       </section>
       <section className="settings-section" hidden={settingsSection !== 'aparencia'}>
         <div><h3>Aparência e acessibilidade</h3><p>Use alto contraste em telas com muita luz. O brilho afeta somente esta aplicação.</p></div>
@@ -1889,6 +1928,6 @@ function TableQrModal({ table, comandas, clock, onClose }: { table: VenueTable; 
   </div>
 }
 
-function CheckoutModal({ order, establishment, tableName, onClose, onConfirm }: { order: Order; establishment: Establishment; tableName?: string; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; const pixPayload = method === 'PIX' && establishment.appearance?.pixKey ? buildPixPayload({ key: establishment.appearance.pixKey, receiverName: establishment.appearance.pixReceiverName || establishment.name, city: establishment.appearance.pixCity || 'Brasil', amountCents: total, txid: `BRUBAR${order.id}` }) : null; const [pixCopied, setPixCopied] = useState(false); return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString(getLocale())}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'PIX' && (pixPayload ? <div className="pix-checkout"><QRCodeSVG value={pixPayload} size={190} includeMargin /><div><strong>Pix de {formatCurrency(total)}</strong><span>Cliente escaneia e paga o valor exato desta comanda. Confira o recebimento no banco antes de confirmar.</span><button type="button" className="small-action" onClick={() => { void navigator.clipboard?.writeText(pixPayload); setPixCopied(true) }}><Copy size={14} /> {pixCopied ? 'Código copiado' : 'Copiar código Pix (copia e cola)'}</button></div></div> : <p className="pix-missing">Nenhuma chave Pix cadastrada. Cadastre em Configurações &gt; Recebimento por Pix para gerar o QR Code com o valor da comanda.</p>)}{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado no Brubar. Este comprovante de comanda não tem valor fiscal; emita a NFC-e pelo emissor fiscal quando exigida. Dados de cartão não são armazenados.</p></div></div> }
+function CheckoutModal({ order, establishment, tableName, couponsAvailable, onClose, onConfirm }: { order: Order; establishment: Establishment; tableName?: string; totalCents: number; couponsAvailable: boolean; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number; couponId?: string; discountCents?: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const [couponCode, setCouponCode] = useState(''); const [appliedCoupon, setAppliedCoupon] = useState<{ id: string; code: string; discountCents: number } | undefined>(); const [couponError, setCouponError] = useState(''); const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const discountCents = appliedCoupon?.discountCents ?? order.discountCents; const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents, serviceChargeRate: rate }); function applyCoupon() { const result = evaluateCoupon(establishment.appearance?.customerCoupons ?? [], couponCode, subtotal.subtotalCents); if (!result.ok) { setCouponError(result.reason); setAppliedCoupon(undefined); return } setCouponError(''); setAppliedCoupon({ id: result.coupon.id, code: result.coupon.code, discountCents: result.discountCents }) } const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; const pixPayload = method === 'PIX' && establishment.appearance?.pixKey ? buildPixPayload({ key: establishment.appearance.pixKey, receiverName: establishment.appearance.pixReceiverName || establishment.name, city: establishment.appearance.pixCity || 'Brasil', amountCents: total, txid: `BRUBAR${order.id}` }) : null; const [pixCopied, setPixCopied] = useState(false); return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div>{discountCents > 0 && <div><span>Desconto{appliedCoupon ? ` (cupom ${appliedCoupon.code})` : ''}</span><b>-{formatCurrency(discountCents)}</b></div>}<div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString(getLocale())}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div>{couponsAvailable && <div className="coupon-apply"><label>Cupom do cliente<input aria-label="Código do cupom" value={couponCode} onChange={(event) => setCouponCode(event.target.value)} placeholder="Ex.: BEMVINDO10" /></label><button type="button" className="small-action" onClick={applyCoupon}>Aplicar cupom</button>{couponError && <span className="coupon-error" role="alert">{couponError}</span>}{appliedCoupon && <span className="coupon-ok">Cupom {appliedCoupon.code} aplicado: -{formatCurrency(appliedCoupon.discountCents)}</span>}</div>}<button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'PIX' && (pixPayload ? <div className="pix-checkout"><QRCodeSVG value={pixPayload} size={190} includeMargin /><div><strong>Pix de {formatCurrency(total)}</strong><span>Cliente escaneia e paga o valor exato desta comanda. Confira o recebimento no banco antes de confirmar.</span><button type="button" className="small-action" onClick={() => { void navigator.clipboard?.writeText(pixPayload); setPixCopied(true) }}><Copy size={14} /> {pixCopied ? 'Código copiado' : 'Copiar código Pix (copia e cola)'}</button></div></div> : <p className="pix-missing">Nenhuma chave Pix cadastrada. Cadastre em Configurações &gt; Recebimento por Pix para gerar o QR Code com o valor da comanda.</p>)}{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined, couponId: appliedCoupon?.id, discountCents })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado no Brubar. Este comprovante de comanda não tem valor fiscal; emita a NFC-e pelo emissor fiscal quando exigida. Dados de cartão não são armazenados.</p></div></div> }
 
 export default App
