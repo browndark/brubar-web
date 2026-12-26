@@ -3,7 +3,7 @@ import { activateTenantLocalDatabase, type AdminUser } from './db'
 import { setTenantSessionCsrf } from './sync'
 import './support-session.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 
 export default function SupportSession() {
   const [message, setMessage] = useState(() => {

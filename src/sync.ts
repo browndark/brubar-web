@@ -1,7 +1,7 @@
 import { activateTenantLocalDatabase, deactivateTenantLocalDatabase, db, type SyncQueueItem } from './db'
 import { getSyncRetryDelay, nextSyncBatch, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 const accessTokenKey = 'brubar-access-token'
 const tenantIdKey = 'brubar-tenant-id'
 const publicSlugKey = 'brubar-public-slug'

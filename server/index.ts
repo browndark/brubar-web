@@ -17,9 +17,10 @@ import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantData
 import { calculateCheckout } from '../src/domain/finance.ts'
 import { normalizeRetentionPolicy } from '../src/domain/order-history.ts'
 import { getPasswordPolicyFailures } from '../src/domain/password-policy.ts'
-import { SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
+import { syncPlanFeatures } from '../src/domain/subscription-plans.ts'
 import { InMemoryRateLimiter } from './rate-limit.ts'
 import { base32Encode, verifyTotp } from './totp.ts'
+import { MFA_SETUP_TOKEN_KIND, MFA_VERIFY_TOKEN_KIND, databaseFingerprint, hasForeignTenantData, isMfaEnrollmentOpen } from './p0-security.ts'
 
 const centralUrl = process.env.DATABASE_URL ?? ''
 const prisma = new PrismaClient({ datasourceUrl: isNeon(centralUrl) ? neonUrl(centralUrl, true) : centralUrl })
@@ -80,7 +81,7 @@ const establishmentSchema = z.object({
   address: z.string().optional(),
   serviceChargeRate: z.number(),
   currency: z.literal('BRL'),
-  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional(), employees: z.array(z.object({ id: z.string().max(80), name: z.string().trim().min(1).max(80), role: z.string().trim().max(60).optional(), active: z.boolean() })).max(100).optional(), menuCategories: z.array(z.string().trim().min(1).max(60)).max(60).optional(), logoUpdatedAt: z.string().max(40).optional() }).optional(),
+  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional(), employees: z.array(z.object({ id: z.string().max(80), name: z.string().trim().min(1).max(80), role: z.string().trim().max(60).optional(), active: z.boolean() })).max(100).optional(), menuCategories: z.array(z.string().trim().min(1).max(60)).max(60).optional(), logoUpdatedAt: z.string().max(40).optional(), customerCoupons: z.array(z.object({ id: z.string().max(80), code: z.string().trim().min(1).max(40), kind: z.enum(['PERCENT', 'FIXED']), value: z.number().min(0).max(10000000), active: z.boolean(), expiresAt: z.string().max(40).optional(), maxUses: z.number().int().min(0).max(1000000).optional(), usedCount: z.number().int().min(0).max(1000000), minSubtotalCents: z.number().int().min(0).max(10000000).optional() })).max(200).optional(), loyaltyAccounts: z.array(z.object({ phone: z.string().max(20), name: z.string().max(80).optional(), points: z.number().int().min(0).max(100000000), earnedOrderIds: z.array(z.string().max(80)).max(10000) })).max(5000).optional(), inventoryItems: z.array(z.object({ id: z.string().max(80), name: z.string().trim().min(1).max(80), unit: z.string().trim().min(1).max(20), quantity: z.number().min(-1000000).max(1000000), minQuantity: z.number().min(0).max(1000000), costCents: z.number().int().min(0).max(10000000).optional() })).max(1000).optional(), productRecipes: z.array(z.object({ productId: z.string().max(80), lines: z.array(z.object({ inventoryItemId: z.string().max(80), quantity: z.number().min(0).max(100000) })).max(50) })).max(1000).optional(), inventoryProcessedOrderIds: z.array(z.string().max(80)).max(10000).optional() }).optional(),
   createdAt: z.iso.datetime(),
 })
 const tableSchema = z.object({
@@ -176,9 +177,9 @@ const planInputSchema = z.object({
   sortOrder: z.number().int().min(0).max(1000),
 })
 
-type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT'
+type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT' | 'SALES'
 type CrmIdentity = { crmEmail: string; crmRole: CrmRole; crmProfileId?: string }
-type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; pixDigest?: string; exp: number }
+type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; pixDigest?: string; mfaSecretEncrypted?: string; exp: number }
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
@@ -197,11 +198,11 @@ function requireSecretConfiguration() {
   }
 }
 
-function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }) {
+function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }, extraClaims?: { mfaSecretEncrypted?: string }) {
   if (tokenSecret.length < 32) throw new Error('AUTH_TOKEN_SECRET must contain at least 32 characters.')
-  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND ? MFA_SETUP_SESSION_MS : kind === PASSWORD_CHANGE_TOKEN_KIND ? 15 * 60 * 1000 : TENANT_SESSION_MS
+  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND || kind === MFA_SETUP_TOKEN_KIND || kind === MFA_VERIFY_TOKEN_KIND ? MFA_SETUP_SESSION_MS : kind === PASSWORD_CHANGE_TOKEN_KIND ? 15 * 60 * 1000 : TENANT_SESSION_MS
   const sid = randomUUID()
-  const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), exp: Date.now() + lifetime })).toString('base64url')
+  const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), ...extraClaims, exp: Date.now() + lifetime })).toString('base64url')
   const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
   return `${payload}.${signature}`
 }
@@ -313,12 +314,12 @@ async function authenticateCrm(request: { headers: { authorization?: string } })
   if (claims?.kind !== CRM_TOKEN_KIND) return undefined
   if (await isSessionRevoked(claims)) return undefined
   if (claims.crmRole === 'MASTER' && claims.crmEmail === crmMasterEmail && !claims.crmProfileId) return claims
-  if ((claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT') || !claims.crmProfileId || !claims.crmEmail || claims.authVersion === undefined) return undefined
+  if ((claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES' && claims.crmRole !== 'SALES') || !claims.crmProfileId || !claims.crmEmail || claims.authVersion === undefined) return undefined
   const profile = await prisma.crmProfile.findUnique({
     where: { id: claims.crmProfileId },
     select: { email: true, authVersion: true, role: true, active: true },
   })
-  if (!profile || !profile.active || profile.email !== claims.crmEmail || profile.authVersion !== claims.authVersion || profile.role !== claims.crmRole || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT')) return undefined
+  if (!profile || !profile.active || profile.email !== claims.crmEmail || profile.authVersion !== claims.authVersion || profile.role !== claims.crmRole || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT' && profile.role !== 'SALES')) return undefined
   return claims
 }
 
@@ -469,18 +470,8 @@ async function resolveTenantEntitlements(tenant: { planId: string | null; planNa
     ? await prisma.subscriptionPlan.findUnique({ where: { id: tenant.planId } })
     : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
   const features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'> = {}
-  if (plan && Array.isArray(plan.features)) {
-    for (const value of plan.features as unknown[]) {
-      if (!value || typeof value !== 'object') continue
-      const feature = value as { key?: unknown; status?: unknown }
-      if (typeof feature.key === 'string' && (feature.status === 'AVAILABLE' || feature.status === 'FUTURE' || feature.status === 'DISABLED')) {
-        features[feature.key] = feature.status
-      }
-    }
-  }
-  if (!Object.keys(features).length) {
-    const fallback = SUBSCRIPTION_PLANS.find((item) => item.name === tenant.planName)
-    for (const feature of fallback?.features ?? []) features[feature.key] = feature.status
+  for (const feature of syncPlanFeatures(plan?.name ?? tenant.planName, plan?.features)) {
+    features[feature.key] = feature.status
   }
   return {
     maxUsers: plan?.maxUsers ?? fallbackPlanMaxUsers(tenant.planName),
@@ -615,7 +606,7 @@ function publicSubscriptionPlan(plan: {
     description: plan.description,
     monthlyAmountCents: plan.monthlyAmountCents,
     maxUsers: plan.maxUsers,
-    features: Array.isArray(plan.features) ? plan.features : [],
+    features: syncPlanFeatures(plan.name, plan.features),
     active: plan.active,
     sortOrder: plan.sortOrder,
   }
@@ -1364,7 +1355,8 @@ app.post('/api/public/:slug/orders/:orderId/complete', async (request, reply) =>
   try {
     const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
     if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
-    if (order.status === 'PAID') return { orderId: order.id, status: order.productionStatus, paymentStatus: order.status }
+    if (order.status === 'PAID' || order.productionStatus === 'COMPLETED') return { orderId: order.id, status: order.productionStatus, paymentStatus: order.status }
+    if (order.productionStatus !== 'READY') return reply.code(409).send({ error: 'O pedido ainda não está pronto para confirmação de recebimento.' })
     const now = new Date()
     const completed = await entry.client.order.update({ where: { id: order.id }, data: { productionStatus: 'COMPLETED' } })
     const payload = {
@@ -1457,55 +1449,82 @@ app.post('/api/crm/login', async (request, reply) => {
     const expectedDigest = createHmac('sha256', tokenSecret).update(expected).digest()
     if (!timingSafeEqual(emailDigest, expectedDigest)) return reply.code(401).send({ error: 'Invalid CRM credentials.' })
     const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
-    const mfaToken = createToken(MFA_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' })
     if (!enrollment?.enabled) {
       const secret = base32Encode(randomBytes(20))
-      return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: secret }
+      // O segredo gerado pelo servidor viaja criptografado dentro do token de setup;
+      // o setup-confirm nunca aceita um segredo arbitrário vindo do cliente.
+      const mfaSetupToken = createToken(MFA_SETUP_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' }, undefined, { mfaSecretEncrypted: encryptDatabaseUrl(secret) })
+      return { mfaSetupRequired: true, mfaSetupToken, mfaSecret: secret }
     }
-    return { mfaRequired: true, mfaToken }
+    return { mfaRequired: true, mfaToken: createToken(MFA_VERIFY_TOKEN_KIND, undefined, undefined, { crmEmail: crmMasterEmail, crmRole: 'MASTER' }) }
   }
   const profile = await prisma.crmProfile.findUnique({ where: { email } })
-  if (!profile || !profile.active || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT') || !await verifyPassword(input.password, profile.passwordHash)) {
+  if (!profile || !profile.active || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT' && profile.role !== 'SALES') || !await verifyPassword(input.password, profile.passwordHash)) {
     return reply.code(401).send({ error: 'Invalid CRM credentials.' })
   }
-  const mfaToken = createToken(MFA_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id })
-  if (!profile.mfaEnabled || !profile.mfaSecretEncrypted) {
-    const secret = base32Encode(randomBytes(20))
-    return { mfaSetupRequired: true, mfaSetupToken: mfaToken, mfaSecret: secret }
-  }
-  return { mfaRequired: true, mfaToken }
+  // Funcionário entra só com e-mail e senha. Autenticador (MFA) é exclusivo do perfil mestre.
+  const token = createToken(CRM_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id })
+  const sessionClaims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(CRM_COOKIE, token, CRM_SESSION_MS / 1000))
+  return { token, csrfToken: csrfForClaims(sessionClaims) }
 })
 
 app.post('/api/crm/mfa/setup-confirm', async (request, reply) => {
   const input = z.object({
     mfaSetupToken: z.string().min(20),
-    mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80),
+    // Aceito só por compatibilidade com o frontend atual e ignorado: o segredo
+    // válido é o que o servidor gerou e embutiu (criptografado) no token de setup.
+    mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80).optional(),
     code: z.string().regex(/^\d{6}$/),
   }).parse(request.body)
   const claims = verifyToken(input.mfaSetupToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND) {
+  // Token de verificação (conta que já tem MFA) não serve para setup, e vice-versa.
+  if (!claims || claims.kind !== MFA_SETUP_TOKEN_KIND || !claims.mfaSecretEncrypted) {
     return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   }
   if (claims.crmRole === 'MASTER' && claims.crmEmail !== crmMasterEmail) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
-  if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT')) {
+  if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES')) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
-  if (!verifyTotp(input.mfaSecret, input.code)) {
+  let mfaSecret: string
+  try {
+    mfaSecret = decryptDatabaseUrl(claims.mfaSecretEncrypted)
+  } catch {
+    return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  }
+  if (!verifyTotp(mfaSecret, input.code)) {
     return reply.code(401).send({ error: 'Código MFA inválido.' })
   }
+  // Setup só com MFA ainda inativo, com escrita condicional para não perder corrida.
+  // Trocar um MFA ativo não é possível por este fluxo.
   if (claims.crmRole === 'MASTER') {
-    await prisma.masterMfaEnrollment.upsert({
-      where: { id: 'master' },
-      create: { id: 'master', secretEncrypted: encryptDatabaseUrl(input.mfaSecret), enabled: true },
-      update: { secretEncrypted: encryptDatabaseUrl(input.mfaSecret), enabled: true },
-    })
+    const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
+    if (enrollment?.enabled) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+    if (enrollment) {
+      const enrolled = await prisma.masterMfaEnrollment.updateMany({
+        where: { id: 'master', enabled: false },
+        data: { secretEncrypted: claims.mfaSecretEncrypted, enabled: true },
+      })
+      if (enrolled.count !== 1) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+    } else {
+      try {
+        await prisma.masterMfaEnrollment.create({ data: { id: 'master', secretEncrypted: claims.mfaSecretEncrypted, enabled: true } })
+      } catch (error) {
+        if ((error as { code?: string }).code === 'P2002') return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+        throw error
+      }
+    }
   } else if (claims.crmProfileId) {
-    await prisma.crmProfile.update({
-      where: { id: claims.crmProfileId },
-      data: { mfaSecretEncrypted: encryptDatabaseUrl(input.mfaSecret), mfaEnabled: true },
+    const profile = await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId } })
+    if (!profile || !profile.active || profile.authVersion !== claims.authVersion) return reply.code(401).send({ error: 'Conta inválida.' })
+    if (!isMfaEnrollmentOpen(profile.mfaEnabled, profile.mfaSecretEncrypted)) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+    const enrolled = await prisma.crmProfile.updateMany({
+      where: { id: claims.crmProfileId, OR: [{ mfaEnabled: false }, { mfaSecretEncrypted: null }] },
+      data: { mfaSecretEncrypted: claims.mfaSecretEncrypted, mfaEnabled: true },
     })
+    if (enrolled.count !== 1) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
   }
   const recoveryCodes = Array.from({ length: 10 }, () => randomBytes(5).toString('hex').toUpperCase())
   if (claims.crmRole === 'MASTER') {
@@ -1538,13 +1557,13 @@ app.post('/api/crm/mfa/verify', async (request, reply) => {
   }).parse(request.body)
   if (!await persistentRateLimit(request, reply, `crm-mfa:${request.ip}`, 10, 15 * 60 * 1000)) return
   const claims = verifyToken(input.mfaToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND) {
+  if (!claims || claims.kind !== MFA_VERIFY_TOKEN_KIND) {
     return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   }
   if (claims.crmRole === 'MASTER' && claims.crmEmail !== crmMasterEmail) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
-  if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || (claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT'))) {
+  if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || (claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES' && claims.crmRole !== 'SALES'))) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
   let verified = false
@@ -1621,7 +1640,7 @@ app.post('/api/crm/profiles', async (request, reply) => {
   const input = z.object({
     name: z.string().trim().min(2).max(120),
     email: z.string().trim().pipe(z.email().max(254)),
-    role: z.enum(['OPERATIONS', 'SUPPORT']).default('OPERATIONS'),
+    role: z.enum(['OPERATIONS', 'SUPPORT', 'SALES']).default('OPERATIONS'),
   }).parse(request.body)
   const email = input.email.toLowerCase()
   if (email === crmMasterEmail || await prisma.crmProfile.findUnique({ where: { email }, select: { id: true } })) {
@@ -1679,7 +1698,7 @@ app.patch('/api/crm/profiles/:id', async (request, reply) => {
   if (!claims) return
   const params = z.object({ id: z.uuid() }).parse(request.params)
   const input = z.object({
-    role: z.enum(['OPERATIONS', 'SUPPORT']).optional(),
+    role: z.enum(['OPERATIONS', 'SUPPORT', 'SALES']).optional(),
     active: z.boolean().optional(),
   }).refine((value) => value.role !== undefined || value.active !== undefined).parse(request.body)
   const updated = await prisma.$transaction(async (client) => {
@@ -1845,6 +1864,35 @@ app.patch('/api/support/tickets/:id/access-approval', async (request, reply) => 
     await recordCrmAudit(tenant.id, input.approved ? 'support-ticket.access-approved' : 'support-ticket.access-revoked', { ticketId: ticket.id }, client, tenant.email)
   })
   return { ok: true }
+})
+
+
+app.get('/api/crm/doutor/search', async (request, reply) => {
+  if (!await requireCrmRole(request, reply, ['MASTER'])) return
+  const query = z.object({ q: z.string().min(2).max(200) }).parse(request.query)
+  try {
+    const response = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query.q)}`, { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) BrubarDoutor/1.0' } })
+    const html = await response.text()
+    const decode = (value: string) => value.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/<[^>]+>/g, '').trim()
+    const titles = [...html.matchAll(/class="result__a" href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)]
+    const snippets = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)]
+    const items = titles.slice(0, 6).map((match, index) => {
+      const rawLink = decode(match[1])
+      const uddg = rawLink.match(/uddg=([^&]+)/)?.[1]
+      return { title: decode(match[2]), link: uddg ? decodeURIComponent(uddg) : rawLink, description: decode(snippets[index]?.[1] ?? '') }
+    }).filter((item) => item.title)
+    if (items.length) return { query: query.q, results: items }
+    const fallback = await fetch(`https://www.bing.com/search?format=rss&q=${encodeURIComponent(query.q)}`, { headers: { 'user-agent': 'Mozilla/5.0 BrubarDoutor/1.0' } })
+    const xml = await fallback.text()
+    const fallbackItems = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 6).map((match) => {
+      const block = match[1]
+      const pick = (tag: string) => decode(block.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1] ?? '')
+      return { title: pick('title'), link: pick('link'), description: pick('description') }
+    }).filter((item) => item.title)
+    return { query: query.q, results: fallbackItems }
+  } catch {
+    return reply.code(502).send({ error: 'SEARCH_UNAVAILABLE' })
+  }
 })
 
 app.get('/api/crm/tickets', async (request, reply) => {
@@ -2114,18 +2162,183 @@ app.get('/api/crm/dashboard', async (request, reply) => {
   }
 })
 
+
+
+app.get('/api/crm/sales-overview', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const tenants = await prisma.tenant.findMany({
+    orderBy: { createdAt: 'desc' },
+    select: { id: true, businessName: true, createdAt: true, planName: true, monthlyAmountCents: true, subscriptionStatus: true, soldByProfileId: true, soldByName: true, archivedAt: true },
+  })
+  const sellers = await prisma.crmProfile.findMany({ where: { role: 'SALES' }, select: { id: true, name: true, email: true, active: true } })
+  const now = Date.now()
+  const inWindow = (date: Date, fromDays: number, toDays: number) => { const age = now - date.getTime(); return age >= toDays * 86400000 && age < fromDays * 86400000 }
+  const summarize = (list: typeof tenants) => {
+    const active = list.filter((t) => !t.archivedAt && (t.subscriptionStatus === 'ACTIVE' || t.subscriptionStatus === 'TRIAL'))
+    const last30 = list.filter((t) => inWindow(t.createdAt, 30, 0))
+    const prior30 = list.filter((t) => inWindow(t.createdAt, 60, 30))
+    const trendPercent = prior30.length ? Math.round(((last30.length - prior30.length) / prior30.length) * 100) : last30.length ? 100 : 0
+    return {
+      sold: list.length, active: active.length,
+      monthlyRevenueCents: active.reduce((sum, t) => sum + t.monthlyAmountCents, 0),
+      last30: last30.length, prior30: prior30.length, trendPercent,
+      trend: last30.length > prior30.length ? 'up' : last30.length < prior30.length ? 'down' : 'flat',
+    }
+  }
+  const months = Array.from({ length: 6 }, (_, i) => {
+    const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - (5 - i))
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    const inMonth = tenants.filter((t) => t.createdAt.toISOString().startsWith(key))
+    return { key, label: d.toLocaleDateString('pt-BR', { month: 'short' }), sold: inMonth.length, revenueCents: inMonth.reduce((sum, t) => sum + t.monthlyAmountCents, 0) }
+  })
+  return {
+    total: summarize(tenants),
+    months,
+    sellers: sellers.map((seller) => ({ ...seller, ...summarize(tenants.filter((t) => t.soldByProfileId === seller.id)), clients: tenants.filter((t) => t.soldByProfileId === seller.id).slice(0, 20) })),
+    unassigned: summarize(tenants.filter((t) => !t.soldByProfileId)),
+  }
+})
+
+
+const leadStages = ['NOVO', 'CONTATO', 'DEMO', 'PROPOSTA', 'FECHOU', 'PERDEU'] as const
+
+app.get('/api/crm/leads', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
+  if (!claims) return
+  const leads = await prisma.crmLead.findMany({
+    where: claims.crmRole === 'SALES' ? { ownerProfileId: claims.crmProfileId } : undefined,
+    orderBy: { updatedAt: 'desc' },
+    include: { tasks: { orderBy: [{ doneAt: 'asc' }, { dueAt: 'asc' }] } },
+    take: 500,
+  })
+  const openTasks = leads.flatMap((lead) => lead.tasks.filter((task) => !task.doneAt).map((task) => ({ ...task, businessName: lead.businessName })))
+    .sort((a, b) => a.dueAt.getTime() - b.dueAt.getTime())
+  const closed = leads.filter((lead) => lead.stage === 'FECHOU').length
+  const lost = leads.filter((lead) => lead.stage === 'PERDEU').length
+  return { leads, openTasks, metrics: { total: leads.length, open: leads.length - closed - lost, closed, lost, conversionPercent: closed + lost ? Math.round((closed / (closed + lost)) * 100) : 0, overdueTasks: openTasks.filter((task) => task.dueAt < new Date()).length } }
+})
+
+app.post('/api/crm/leads', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
+  if (!claims) return
+  const input = z.object({
+    businessName: z.string().trim().min(2).max(120),
+    contactName: z.string().trim().min(2).max(120),
+    phone: z.string().trim().min(8).max(40),
+    email: z.email().optional().or(z.literal('')),
+    city: z.string().trim().max(80).optional(),
+    segment: z.string().trim().max(80).optional(),
+    notes: z.string().trim().max(2000).optional(),
+  }).parse(request.body)
+  const owner = claims.crmProfileId ? await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId }, select: { name: true } }) : null
+  const lead = await prisma.crmLead.create({ data: { ...input, email: input.email || null, ownerProfileId: claims.crmProfileId ?? null, ownerName: owner?.name ?? 'Bruno (mestre)' }, include: { tasks: true } })
+  return reply.code(201).send({ lead })
+})
+
+app.patch('/api/crm/leads/:id', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
+  if (!claims) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const input = z.object({
+    stage: z.enum(leadStages).optional(),
+    notes: z.string().trim().max(2000).optional(),
+    lostReason: z.string().trim().max(300).optional(),
+  }).parse(request.body)
+  const existing = await prisma.crmLead.findUnique({ where: { id: params.id } })
+  if (!existing) return reply.code(404).send({ error: 'Lead não encontrado.' })
+  if (claims.crmRole === 'SALES' && existing.ownerProfileId !== claims.crmProfileId) return reply.code(403).send({ error: 'Lead de outro vendedor.' })
+  const lead = await prisma.crmLead.update({ where: { id: params.id }, data: input, include: { tasks: { orderBy: [{ doneAt: 'asc' }, { dueAt: 'asc' }] } } })
+  return { lead }
+})
+
+app.post('/api/crm/leads/:id/tasks', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
+  if (!claims) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const input = z.object({ title: z.string().trim().min(3).max(200), dueAt: z.iso.datetime() }).parse(request.body)
+  const lead = await prisma.crmLead.findUnique({ where: { id: params.id } })
+  if (!lead) return reply.code(404).send({ error: 'Lead não encontrado.' })
+  if (claims.crmRole === 'SALES' && lead.ownerProfileId !== claims.crmProfileId) return reply.code(403).send({ error: 'Lead de outro vendedor.' })
+  const task = await prisma.crmLeadTask.create({ data: { leadId: params.id, title: input.title, dueAt: new Date(input.dueAt), ownerProfileId: lead.ownerProfileId } })
+  return reply.code(201).send({ task })
+})
+
+app.patch('/api/crm/lead-tasks/:id', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
+  if (!claims) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const input = z.object({ done: z.boolean() }).parse(request.body)
+  const task = await prisma.crmLeadTask.findUnique({ where: { id: params.id }, include: { lead: true } })
+  if (!task) return reply.code(404).send({ error: 'Tarefa não encontrada.' })
+  if (claims.crmRole === 'SALES' && task.lead.ownerProfileId !== claims.crmProfileId) return reply.code(403).send({ error: 'Tarefa de outro vendedor.' })
+  const updated = await prisma.crmLeadTask.update({ where: { id: params.id }, data: { doneAt: input.done ? new Date() : null } })
+  return { task: updated }
+})
+
+app.get('/api/crm/my-sales', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['SALES', 'MASTER'])
+  if (!claims) return
+  const tenants = await prisma.tenant.findMany({
+    where: claims.crmRole === 'SALES' ? { soldByProfileId: claims.crmProfileId } : { soldByProfileId: { not: null } },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true, businessName: true, contactName: true, email: true, phone: true, createdAt: true, planName: true, monthlyAmountCents: true, subscriptionStatus: true, trialEndsAt: true, nextDueAt: true, soldByName: true, archivedAt: true },
+  })
+  const active = tenants.filter((t) => !t.archivedAt && (t.subscriptionStatus === 'ACTIVE' || t.subscriptionStatus === 'TRIAL'))
+  const months = Array.from({ length: 6 }, (_, i) => {
+    const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - (5 - i))
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    return { key, label: d.toLocaleDateString('pt-BR', { month: 'short' }), sold: tenants.filter((t) => t.createdAt.toISOString().startsWith(key)).length, revenueCents: tenants.filter((t) => t.createdAt.toISOString().startsWith(key)).reduce((sum, t) => sum + t.monthlyAmountCents, 0) }
+  })
+  return { tenants, metrics: { sold: tenants.length, active: active.length, trial: tenants.filter((t) => t.subscriptionStatus === 'TRIAL').length, monthlyRevenueCents: active.reduce((sum, t) => sum + t.monthlyAmountCents, 0) }, months }
+})
+
+app.get('/api/crm/staff-notifications', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['OPERATIONS', 'SUPPORT', 'SALES'])
+  if (!claims?.crmProfileId) return
+  const notifications = await prisma.crmStaffNotification.findMany({ where: { profileId: claims.crmProfileId }, orderBy: { createdAt: 'desc' }, take: 50 })
+  return { notifications, unread: notifications.filter((n) => !n.readAt).length }
+})
+
+app.post('/api/crm/staff-notifications/read', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['OPERATIONS', 'SUPPORT', 'SALES'])
+  if (!claims?.crmProfileId) return
+  await prisma.crmStaffNotification.updateMany({ where: { profileId: claims.crmProfileId, readAt: null }, data: { readAt: new Date() } })
+  return { ok: true }
+})
+
+// O Doutor é exclusivo do mestre, mas avisa a equipe quando detecta algo.
+app.post('/api/crm/doutor/notify', async (request, reply) => {
+  const claims = await requireCrmRole(request, reply, ['MASTER'])
+  if (!claims) return
+  const input = z.object({
+    title: z.string().trim().min(3).max(160),
+    message: z.string().trim().min(3).max(1000),
+    roles: z.array(z.enum(['OPERATIONS', 'SUPPORT', 'SALES'])).min(1).max(3),
+    dedupeKey: z.string().trim().min(3).max(200),
+  }).parse(request.body)
+  const profiles = await prisma.crmProfile.findMany({ where: { active: true, role: { in: input.roles } }, select: { id: true } })
+  let created = 0
+  for (const profile of profiles) {
+    const result = await prisma.crmStaffNotification.createMany({ data: [{ profileId: profile.id, title: input.title, message: input.message, dedupeKey: input.dedupeKey }], skipDuplicates: true })
+    created += result.count
+  }
+  return { ok: true, notified: created }
+})
+
 app.get('/api/crm/tenants', async (request, reply) => {
-  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS'])
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
   if (!claims) return
   if (claims.crmRole === 'MASTER') {
     const tenants = await prisma.tenant.findMany({ orderBy: { createdAt: 'desc' }, include: { payments: { orderBy: { paidAt: 'desc' }, take: 5 } } })
     return { tenants: tenants.map(publicTenant) }
   }
   const tenants = await prisma.tenant.findMany({
+    where: claims.crmRole === 'SALES' ? { soldByProfileId: claims.crmProfileId } : undefined,
     orderBy: { createdAt: 'desc' },
-    select: { id: true, businessName: true, contactName: true, email: true, phone: true, createdAt: true },
+    select: { id: true, businessName: true, contactName: true, email: true, phone: true, createdAt: true, planName: true, monthlyAmountCents: true, subscriptionStatus: true, trialEndsAt: true, nextDueAt: true, soldByName: true },
   })
-  return { tenants: tenants.map(operationalTenant) }
+  return { tenants }
 })
 
 app.get('/api/crm/tenants/:id/audit', async (request, reply) => {
@@ -2157,7 +2370,7 @@ app.get('/api/crm/tenants/:id/system-logs', async (request, reply) => {
 })
 
 app.post('/api/crm/tenants', async (request, reply) => {
-  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS'])
+  const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SALES'])
   if (!claims) return
   const input = z.object({
     businessName: z.string().trim().min(2).max(120),
@@ -2214,6 +2427,8 @@ app.post('/api/crm/tenants', async (request, reply) => {
         onboardingStatus: 'IN_PROGRESS',
         onboardingStep: 2,
         onboardingError: null,
+        soldByProfileId: claims.crmRole === 'SALES' ? claims.crmProfileId : undefined,
+        soldByName: claims.crmRole === 'SALES' ? (await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId! }, select: { name: true } }))?.name : undefined,
         notes,
       },
     })
@@ -2889,7 +3104,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
         where: { id: tenant.id },
         data: {
           databaseStatus: 'ACTIVE',
-          databaseResourceId: databaseResourceId(tenantCredentialUrl),
+          databaseResourceId: databaseFingerprint(tenantCredentialUrl, tokenSecret) ?? null,
           encryptedDatabaseUrl: encryptDatabaseUrl(tenantCredentialUrl),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
@@ -2940,6 +3155,23 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before linking a database.' })
   if (tenant.databaseStatus === 'LINKING') return reply.code(409).send({ error: 'A database link is already in progress for this client.' })
   if (tenant.databaseStatus === 'ACTIVE') return reply.code(409).send({ error: 'This client already has a linked database. Use the migration process before replacing it.' })
+  // Um banco, um cliente. O fingerprint (HMAC de host+porta+banco, sem credencial)
+  // fica no campo unique databaseResourceId. Clientes vinculados antes desta
+  // proteção têm o campo nulo, então as URLs já vinculadas também são comparadas.
+  const fingerprint = databaseFingerprint(url, tokenSecret)
+  if (!fingerprint) return reply.code(400).send({ error: 'Não foi possível identificar o banco informado.' })
+  const otherTenants = await prisma.tenant.findMany({
+    where: { id: { not: tenant.id }, OR: [{ databaseResourceId: fingerprint }, { encryptedDatabaseUrl: { not: null } }] },
+    select: { databaseResourceId: true, encryptedDatabaseUrl: true },
+  })
+  for (const other of otherTenants) {
+    if (other.databaseResourceId === fingerprint) return reply.code(409).send({ error: 'Este banco já está vinculado a outro cliente.' })
+    if (other.encryptedDatabaseUrl) {
+      let otherFingerprint: string | undefined
+      try { otherFingerprint = databaseFingerprint(decryptDatabaseUrl(other.encryptedDatabaseUrl), tokenSecret) } catch { otherFingerprint = undefined }
+      if (otherFingerprint === fingerprint) return reply.code(409).send({ error: 'Este banco já está vinculado a outro cliente.' })
+    }
+  }
   if (input.copyLegacyData) {
     if (tenant.legacyImportKey && tenant.legacyImportKey !== 'legacy-data') return reply.code(409).send({ error: 'Legacy data is already reserved for another client.' })
     if (!tenant.legacyImportKey) {
@@ -2953,18 +3185,26 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
       if (owner?.id !== tenant.id) return reply.code(409).send({ error: 'Legacy data is already reserved for another client.' })
     }
   }
-  const claim = await prisma.tenant.updateMany({
-    where: {
-      id: tenant.id,
-      databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
-    },
-    data: {
-      databaseStatus: 'LINKING',
-      onboardingStatus: 'PROVISIONING',
-      onboardingStep: 3,
-      onboardingError: null,
-    },
-  })
+  let claim: { count: number }
+  try {
+    claim = await prisma.tenant.updateMany({
+      where: {
+        id: tenant.id,
+        databaseStatus: { in: ['PENDING_DATABASE', 'FAILED'] },
+      },
+      data: {
+        databaseStatus: 'LINKING',
+        // Reserva o banco já no claim: o unique impede dois vínculos simultâneos.
+        databaseResourceId: fingerprint,
+        onboardingStatus: 'PROVISIONING',
+        onboardingStep: 3,
+        onboardingError: null,
+      },
+    })
+  } catch (error) {
+    if ((error as { code?: string }).code === 'P2002') return reply.code(409).send({ error: 'Este banco já está vinculado a outro cliente.' })
+    throw error
+  }
   if (claim.count !== 1) return reply.code(409).send({ error: 'This client is already being linked or has an active database.' })
   try {
     await prepareTenant(url, tenant.id, true)
@@ -2973,6 +3213,12 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
       await client.$connect()
       if (input.copyLegacyData) await copyLegacyData(client, tenant)
       else {
+        // Banco já populado por outro estabelecimento não é reaproveitado em silêncio.
+        const existingUsers = await client.adminUser.findMany({ select: { id: true } })
+        const syncMarkers = await client.syncChange.findMany({ distinct: ['establishmentId'], select: { establishmentId: true } })
+        if (hasForeignTenantData(tenant.id, existingUsers.map((user: { id: string }) => user.id), syncMarkers.map((marker: { establishmentId: string }) => marker.establishmentId))) {
+          throw new Error('DATABASE_ALREADY_POPULATED: banco com dados de outro estabelecimento')
+        }
         await client.establishment.upsert({
           where: { id: 'establishment' },
           create: { id: 'establishment', name: tenant.businessName, phone: tenant.phone, serviceChargeRate: 0.1 },
@@ -2995,7 +3241,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
         where: { id: tenant.id },
         data: {
           databaseStatus: 'ACTIVE',
-          databaseResourceId: resource,
+          databaseResourceId: fingerprint,
           encryptedDatabaseUrl: encryptDatabaseUrl(url),
           onboardingStatus: tenant.passwordSetupTokenHash ? 'INVITE_PENDING' : 'READY',
           onboardingStep: tenant.passwordSetupTokenHash ? 4 : 6,
@@ -3022,6 +3268,9 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
     })
     await recordCrmAudit(tenant.id, 'database.link-failed', undefined, prisma, claims.crmEmail)
     app.log.error({ tenantId: tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Tenant database linking failed')
+    if (error instanceof Error && error.message.startsWith('DATABASE_ALREADY_POPULATED')) {
+      return reply.code(409).send({ error: 'Este banco já contém dados de outro estabelecimento e não foi vinculado.' })
+    }
     return reply.code(502).send({ error: 'Falha ao vincular o banco. Confira identidade, migrations e permissões.' })
   }
 })
@@ -3075,13 +3324,26 @@ app.post('/api/auth/login', async (request, reply) => {
 })
 
 app.post('/api/auth/mfa/setup-confirm', async (request, reply) => {
-  const input = z.object({ mfaSetupToken: z.string().min(20), mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80), code: z.string().trim().regex(/^\d{6}$/) }).parse(request.body)
+  // mfaSecret é aceito só por compatibilidade e ignorado: vale o segredo que o
+  // servidor gerou e embutiu (criptografado) no token de setup.
+  const input = z.object({ mfaSetupToken: z.string().min(20), mfaSecret: z.string().regex(/^[A-Z2-7]+$/).min(16).max(80).optional(), code: z.string().trim().regex(/^\d{6}$/) }).parse(request.body)
   const claims = verifyToken(input.mfaSetupToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND || !claims.tenantId) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
-  if (!verifyTotp(input.mfaSecret, input.code)) return reply.code(401).send({ error: 'Código MFA inválido.' })
+  if (!claims || claims.kind !== MFA_SETUP_TOKEN_KIND || !claims.tenantId || !claims.mfaSecretEncrypted) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  let mfaSecret: string
+  try {
+    mfaSecret = decryptDatabaseUrl(claims.mfaSecretEncrypted)
+  } catch {
+    return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  }
+  if (!verifyTotp(mfaSecret, input.code)) return reply.code(401).send({ error: 'Código MFA inválido.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
   if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion) return reply.code(401).send({ error: 'Conta inválida.' })
-  await prisma.tenant.update({ where: { id: tenant.id }, data: { mfaSecretEncrypted: encryptDatabaseUrl(input.mfaSecret), mfaEnabled: true } })
+  if (!isMfaEnrollmentOpen(tenant.mfaEnabled, tenant.mfaSecretEncrypted)) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
+  const enrolled = await prisma.tenant.updateMany({
+    where: { id: tenant.id, OR: [{ mfaEnabled: false }, { mfaSecretEncrypted: null }] },
+    data: { mfaSecretEncrypted: claims.mfaSecretEncrypted, mfaEnabled: true },
+  })
+  if (enrolled.count !== 1) return reply.code(409).send({ error: 'O MFA já está ativo nesta conta.' })
   const recoveryCodes = Array.from({ length: 10 }, () => randomBytes(5).toString('hex').toUpperCase())
   await prisma.mfaRecoveryCode.deleteMany({ where: { scope: 'tenant', subjectId: tenant.id } })
   await prisma.mfaRecoveryCode.createMany({ data: recoveryCodes.map((code) => ({ scope: 'tenant', subjectId: tenant.id, codeHash: createHmac('sha256', tokenSecret).update(code).digest('hex') })) })
@@ -3103,7 +3365,7 @@ app.post('/api/auth/mfa/verify', async (request, reply) => {
   const input = z.object({ mfaToken: z.string().min(20), code: z.string().trim().regex(/^(?:\d{6}|[A-F0-9]{10})$/) }).parse(request.body)
   if (!await persistentRateLimit(request, reply, `tenant-mfa:${request.ip}`, 10, 15 * 60 * 1000)) return
   const claims = verifyToken(input.mfaToken)
-  if (!claims || claims.kind !== MFA_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
+  if (!claims || claims.kind !== MFA_VERIFY_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) return reply.code(401).send({ error: 'O desafio MFA expirou ou é inválido.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
   if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion || !tenant.mfaEnabled || !tenant.mfaSecretEncrypted) return reply.code(409).send({ error: 'Configure o MFA antes de entrar.' })
   let verified = false

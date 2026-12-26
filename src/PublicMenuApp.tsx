@@ -4,7 +4,7 @@ import { formatCurrency } from './domain/finance'
 import { groupMenuProducts } from './domain/menu-grouping'
 import './public-menu.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 type MenuProduct = { id: string; section: 'FOOD' | 'DRINK'; category: string; name: string; description: string; priceCents: number; imageUrl?: string | null }
 type PublicTable = { id: string; name: string; sector: string; status?: string; openedAt: string | null }
 type PublicMenu = { establishment: { name: string; phone: string; address?: string; serviceChargeRate: number; imageUrl?: string | null }; table: PublicTable | null; categories?: string[]; products: MenuProduct[] }

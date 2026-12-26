@@ -214,6 +214,8 @@ model Tenant {
   onboardingStep          Int                 @default(1)
   onboardingError         String?
   onboardingCompletedAt   DateTime?
+  soldByProfileId         String?
+  soldByName              String?
   planId                  String?
   mfaSecretEncrypted      String?
   mfaEnabled              Boolean             @default(false)
@@ -482,4 +484,54 @@ model SupportTicketMessage {
   ticket      SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
 
   @@index([ticketId, createdAt])
+}
+
+model CrmStaffNotification {
+  id         String    @id @default(uuid())
+  profileId  String
+  title      String
+  message    String
+  source     String    @default("DOUTOR")
+  dedupeKey  String
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([profileId, dedupeKey])
+  @@index([profileId, readAt, createdAt])
+}
+
+model CrmLead {
+  id           String        @id @default(uuid())
+  businessName String
+  contactName  String
+  phone        String
+  email        String?
+  city         String?
+  segment      String?
+  stage        String        @default("NOVO")
+  notes        String?
+  lostReason   String?
+  ownerProfileId String?
+  ownerName    String?
+  tenantId     String?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  tasks        CrmLeadTask[]
+
+  @@index([stage, updatedAt])
+  @@index([ownerProfileId, stage])
+}
+
+model CrmLeadTask {
+  id           String    @id @default(uuid())
+  leadId       String
+  title        String
+  dueAt        DateTime
+  doneAt       DateTime?
+  ownerProfileId String?
+  createdAt    DateTime  @default(now())
+  lead         CrmLead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@index([doneAt, dueAt])
+  @@index([leadId, doneAt])
 }

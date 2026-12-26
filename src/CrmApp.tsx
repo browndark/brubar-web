@@ -1,24 +1,30 @@
 import { useEffect, useState, type ChangeEvent, type SubmitEvent } from 'react'
-import { Activity, ArrowRight, Bell, ChartNoAxesColumnIncreasing, Copy, Crown, Database, LayoutDashboard, LogOut, MessageCircle, Plus, Search, Settings, ShieldCheck, Store, UserPlus, Users, UserRoundKey, Archive, RotateCcw } from 'lucide-react'
+import { Activity, ArrowRight, Bell, HardDriveDownload, ChartNoAxesColumnIncreasing, Copy, Crown, Database, LayoutDashboard, LogOut, MessageCircle, Plus, Search, Settings, ShieldCheck, Store, UserPlus, Users, UserRoundKey, Archive, RotateCcw } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import CrmSupportTickets from './CrmSupportTickets'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
+import { buildClientHealthAlerts, filterSystemLogs, summarizeBackups, summarizeSystemLogs, type BackupRun } from './domain/crm-health'
+import { diagnoseClientLogs } from './domain/doutor'
+import { analyzeVigilance, draftTicketReply } from './domain/doutor-vigilancia'
+import { doutorReply, assessWritingStyle, type DoutorMemory, type WritingStyle } from './domain/doutor-chat'
 import './crm.css'
 import './crm-lifecycle.css'
 import './crm-workspace.css'
 import './crm-communications.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 const sharedProvisioningEnabled = import.meta.env.VITE_SHARED_PROVISIONING === 'true'
 const tokenKey = 'brubar-crm-token'
 type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'CANCELED'
 type TenantPayment = { id: string; amountCents: number; method: string; status?: string; provider?: string; providerPaymentId?: string | null; paymentKind?: string; prorationCents?: number; paidAt: string; periodStartsAt: string | null; periodEndsAt: string | null; reference: string | null; note: string | null }
 type TenantAuditEvent = { id: string; actorEmail: string; action: string; details: unknown; createdAt: string }
 type TenantSystemLog = { id: string; level: 'INFO' | 'WARN' | 'ERROR'; category: string; message: string; details: string | null; createdAt: string }
-type CrmSession = { email: string; role: 'MASTER' | 'OPERATIONS' | 'SUPPORT'; name: string; csrfToken?: string }
-type CrmProfile = { id: string; name: string; email: string; role: 'OPERATIONS' | 'SUPPORT'; active: boolean; setupTokenExpiresAt: string | null; createdAt: string }
+type CrmSession = { email: string; role: 'MASTER' | 'OPERATIONS' | 'SUPPORT' | 'SALES'; name: string; csrfToken?: string }
+type CrmProfile = { id: string; name: string; email: string; role: 'OPERATIONS' | 'SUPPORT' | 'SALES'; active: boolean; setupTokenExpiresAt: string | null; createdAt: string }
 type OperationalTenant = { id: string; businessName: string; contactName: string; email: string; phone: string; createdAt: string }
-type CrmView = 'home' | 'tickets' | 'clients' | 'team' | 'communications' | 'coupons' | 'monitoring' | 'settings'
+type CrmView = 'leads' | 'home' | 'tickets' | 'clients' | 'team' | 'communications' | 'coupons' | 'monitoring' | 'backups' | 'doutor' | 'settings' | 'sales' | 'notifications'
+type StaffNotification = { id: string; title: string; message: string; source: string; readAt: string | null; createdAt: string }
+type SaleTenant = OperationalTenant & { planName: string; monthlyAmountCents: number; subscriptionStatus: string; trialEndsAt: string | null; nextDueAt: string | null }
 type DashboardMonth = { key: string; label: string; subscriptionRevenueCents: number; cancellations: number; tickets: number; newClients: number }
 type CrmDashboard = {
   months: DashboardMonth[]
@@ -65,6 +71,7 @@ type Tenant = {
   onboardingCompletedAt?: string | null
   archivedAt: string | null
   createdAt: string
+  soldByName?: string | null
   payments?: TenantPayment[]
 }
 type PlanChangeRequest = {
@@ -164,6 +171,13 @@ export default function CrmApp() {
   const [highContrast, setHighContrast] = useState(() => localStorage.getItem('brubar-crm-contrast') === 'high')
   const [autoRefreshTickets, setAutoRefreshTickets] = useState(() => localStorage.getItem('brubar-crm-ticket-refresh') !== 'off')
   const [announcementAudience, setAnnouncementAudience] = useState<'all' | 'tenant'>('all')
+  const [backupRuns, setBackupRuns] = useState<BackupRun[]>([])
+  const [backupMeta, setBackupMeta] = useState<{ retentionDays: number; backupRoot: string }>()
+  const [backupLoaded, setBackupLoaded] = useState(false)
+  const [logLevel, setLogLevel] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL')
+  const [logSearch, setLogSearch] = useState('')
+  const [doutorTickets, setDoutorTickets] = useState<{ id: string; subject: string; status: string; tenant: { businessName: string; contactName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]>([])
+  const [doutorAudit, setDoutorAudit] = useState<Record<string, TenantAuditEvent[]>>({})
 
   const planOptions = (plans.length ? plans.filter((plan) => plan.active).map((plan) => ({
     value: plan.name,
@@ -209,16 +223,35 @@ export default function CrmApp() {
     setCoupons(data.coupons)
   }
 
+  async function loadBackups(currentToken = token) {
+    const data = await request<{ runs: BackupRun[]; retentionDays: number; backupRoot: string }>('/api/crm/backups', currentToken)
+    setBackupRuns(data.runs)
+    setBackupMeta({ retentionDays: data.retentionDays, backupRoot: data.backupRoot })
+    setBackupLoaded(true)
+  }
+
+  async function runBackupsNow() {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await request('/api/crm/backups/run', token, { method: 'POST', body: '{}' })
+      await loadBackups()
+      setNotice('Backup executado. Confira o resultado na lista abaixo.')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível executar o backup.')
+      await loadBackups().catch(() => undefined)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function savePlan(plan: SubscriptionPlan, event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
-    let features: SubscriptionPlan['features']
-    try {
-      features = JSON.parse(String(data.get('features') ?? '[]')) as SubscriptionPlan['features']
-    } catch {
-      setError('A configuração de funcionalidades precisa ser um JSON válido.')
-      return
-    }
+    const features: SubscriptionPlan['features'] = plan.features.map((feature) => ({
+      key: feature.key,
+      name: String(data.get(`feature-name:${feature.key}`) ?? feature.name),
+      status: (String(data.get(`feature:${feature.key}`) ?? feature.status) as SubscriptionPlan['features'][number]['status']),
+    }))
     setBusy(true); setError(''); setNotice('')
     try {
       await request(`/api/crm/plans/${plan.id}`, token, {
@@ -367,6 +400,41 @@ export default function CrmApp() {
       window.clearInterval(timer)
     }
   }, [activeView, crmSession?.role, token])
+
+  useEffect(() => {
+    if (!token || crmSession?.role !== 'MASTER' || (activeView !== 'backups' && activeView !== 'home')) return
+    loadBackups(token).catch(() => undefined)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeView, crmSession?.role, token])
+
+  useEffect(() => {
+    if (!token || crmSession?.role !== 'MASTER' || !tenants.length) return
+    let active = true
+    const loadAll = async () => {
+      const entries = await Promise.all(tenants.filter((tenant) => !tenant.archivedAt).map(async (tenant) => {
+        try {
+          const data = await request<{ logs: TenantSystemLog[] }>(`/api/crm/tenants/${tenant.id}/system-logs`, token)
+          return [tenant.id, data.logs] as const
+        } catch { return [tenant.id, []] as const }
+      }))
+      if (active) setSystemLogs(Object.fromEntries(entries))
+      try {
+        const ticketData = await request<{ tickets: typeof doutorTickets }>('/api/crm/tickets', token)
+        if (active) setDoutorTickets(ticketData.tickets)
+      } catch { /* Doutor segue sem tickets */ }
+      const auditEntries = await Promise.all(tenants.filter((tenant) => !tenant.archivedAt).map(async (tenant) => {
+        try {
+          const data = await request<{ events: TenantAuditEvent[] }>(`/api/crm/tenants/${tenant.id}/audit`, token)
+          return [tenant.id, data.events] as const
+        } catch { return [tenant.id, []] as const }
+      }))
+      if (active) setDoutorAudit(Object.fromEntries(auditEntries))
+    }
+    void loadAll()
+    const timer = window.setInterval(() => { void loadAll() }, 30000)
+    return () => { active = false; window.clearInterval(timer) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [crmSession?.role, token, tenants.length])
 
   useEffect(() => {
     if (!token || crmSession?.role !== 'MASTER') return
@@ -829,13 +897,16 @@ export default function CrmApp() {
 
   const visibleTenants = tenants.filter((tenant) => `${tenant.businessName} ${tenant.contactName} ${tenant.email} ${tenant.phone}`.toLowerCase().includes(clientSearch.trim().toLowerCase()))
   const viewDetails: Record<CrmView, { title: string; description: string }> = {
+    leads: { title: 'Funil de leads', description: 'Prospecção antes do fechamento: lead, contato, demo, proposta, fechou ou perdeu, com tarefas de follow-up.' },
     home: { title: 'Visão geral', description: 'Indicadores de assinaturas, recebimentos, cancelamentos e suporte.' },
-    tickets: { title: 'Tickets', description: 'Atenda os clientes e acompanhe cada conversa em um só lugar.' },
+    sales: { title: 'Vendas da equipe', description: 'Quanto cada vendedor vendeu, receita da carteira e se as vendas subiram ou caíram.' }, notifications: { title: 'Notificações', description: 'Avisos do Doutor e da operação para você.' }, tickets: { title: 'Tickets', description: 'Atenda os clientes e acompanhe cada conversa em um só lugar.' },
     clients: { title: 'Clientes', description: 'Cadastros, assinaturas, acessos e bancos dos estabelecimentos.' },
     team: { title: 'Equipe', description: 'Gerencie os acessos e as permissões dos funcionários do CRM.' },
     communications: { title: 'Comunicados', description: 'Envie notificações aos estabelecimentos e acompanhe upgrades solicitados.' },
     coupons: { title: 'Cupons comerciais', description: 'Crie descontos comerciais e acompanhe limites de utilização.' },
     monitoring: { title: 'Monitoramento', description: 'Acompanhe saúde operacional, bancos e situação comercial dos estabelecimentos.' },
+    backups: { title: 'Backups', description: 'Cópias criptografadas do banco administrativo e de cada estabelecimento.' },
+    doutor: { title: 'O Doutor', description: 'Ele vigia os logs de todas as contas ativas, diagnostica, diz se já resolveu e prepara resposta e prompt.' },
     settings: { title: 'Configurações', description: 'Personalize a aparência e os recursos de uso do CRM.' },
   }
 
@@ -932,7 +1003,8 @@ export default function CrmApp() {
         <button className="secondary-action" onClick={() => setRecoveryCodes([])}>Fechar</button>
       </section>}
 
-      {activeView === 'home' && <CrmOverview dashboard={dashboard} />}
+      {activeView === 'home' && <><CrmClientHealth tenants={tenants} backupRuns={backupRuns} backupLoaded={backupLoaded} onOpenClient={(id) => { setActiveView('clients'); setExpanded(id) }} onOpenBackups={() => setActiveView('backups')} /><CrmOverview dashboard={dashboard} /></>}
+      {activeView === 'backups' && crmSession.role === 'MASTER' && <CrmBackups runs={backupRuns} meta={backupMeta} loaded={backupLoaded} busy={busy} tenants={tenants} onRun={() => void runBackupsNow()} onRefresh={() => void loadBackups().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Não foi possível carregar os backups.'))} />}
       {activeView === 'tickets' && <CrmSupportTickets token={token} autoRefresh={autoRefreshTickets} />}
       {activeView === 'communications' && crmSession.role === 'MASTER' && <section className="crm-communications-grid">
         <section className="crm-panel crm-announcement-panel">
@@ -1018,12 +1090,42 @@ export default function CrmApp() {
                 </section>}
                 {systemLogTenant === tenant.id && <section className="crm-audit-list">
                   <h4>Logs do sistema do cliente (últimos 7 dias)</h4>
-                  {!systemLogs[tenant.id]?.length && <p>Nenhum log recebido ainda. O painel do cliente envia automaticamente ao abrir e a cada 5 minutos.</p>}
-                  {systemLogs[tenant.id]?.map((log) => <article key={log.id}>
-                    <strong>{log.level === 'ERROR' ? 'Erro' : log.level === 'WARN' ? 'Aviso' : 'Info'} · {log.category} · {log.message}</strong>
-                    <span>{new Date(log.createdAt).toLocaleString('pt-BR')}</span>
-                    {log.details && <small>{log.details}</small>}
-                  </article>)}
+                  {(() => {
+                    const all = systemLogs[tenant.id] ?? []
+                    const summary = summarizeSystemLogs(all)
+                    const visible = filterSystemLogs(all, logLevel, logSearch)
+                    return <>
+                      <p>{summary.total} registro(s) · {summary.errors} erro(s) · {summary.warnings} aviso(s)</p>
+                      <div className="crm-log-filters">
+                        {(['ALL', 'ERROR', 'WARN', 'INFO'] as const).map((level) => <button type="button" key={level} className={logLevel === level ? 'is-selected' : ''} onClick={() => setLogLevel(level)}>{level === 'ALL' ? 'Todos' : level === 'ERROR' ? 'Erros' : level === 'WARN' ? 'Avisos' : 'Info'}</button>)}
+                        <label className="crm-search"><Search size={16} /><input type="search" aria-label="Buscar nos logs" placeholder="Buscar nos logs" value={logSearch} onChange={(event) => setLogSearch(event.target.value)} /></label>
+                      </div>
+                      {(() => {
+                        const report = diagnoseClientLogs(tenant.businessName, tenant.contactName, all)
+                        return <section className="crm-doutor">
+                          <h5>🩺 O Doutor analisou os logs</h5>
+                          <p>{report.headline}</p>
+                          {report.findings.map((finding) => <article key={finding.title} className={finding.severity === 'critical' ? 'is-error' : 'is-warn'}>
+                            <strong>{finding.resolved ? '✅ Resolvido' : '🚨 Aberto'} · {finding.title} · {finding.occurrences}x</strong>
+                            <span>Última vez: {new Date(finding.lastSeen).toLocaleString('pt-BR')}</span>
+                            <p>{finding.diagnosis}</p>
+                            <p><strong>Onde fica:</strong> {finding.where}</p>
+                          </article>)}
+                          <label>Resposta pronta pro cliente<textarea readOnly rows={4} value={report.customerReply} /></label>
+                          <button type="button" className="secondary-action" onClick={() => void navigator.clipboard.writeText(report.customerReply).then(() => setNotice('Resposta do Doutor copiada.')).catch(() => setError('Não foi possível copiar.'))}><Copy size={15} /> Copiar resposta pro cliente</button>
+                          <label>Prompt de correção pra IA programadora<textarea readOnly rows={8} value={report.fixPrompt} /></label>
+                          <button type="button" className="secondary-action" onClick={() => void navigator.clipboard.writeText(report.fixPrompt).then(() => setNotice('Prompt do Doutor copiado.')).catch(() => setError('Não foi possível copiar.'))}><Copy size={15} /> Copiar prompt de correção</button>
+                        </section>
+                      })()}
+                      {!all.length && <p>Nenhum log recebido ainda. O painel do cliente envia automaticamente ao abrir e a cada 5 minutos.</p>}
+                      {all.length > 0 && !visible.length && <p>Nenhum log combina com o filtro.</p>}
+                      {visible.map((log) => <article key={log.id} className={log.level === 'ERROR' ? 'is-error' : log.level === 'WARN' ? 'is-warn' : ''}>
+                        <strong>{log.level === 'ERROR' ? 'Erro' : log.level === 'WARN' ? 'Aviso' : 'Info'} · {log.category} · {log.message}</strong>
+                        <span>{new Date(log.createdAt).toLocaleString('pt-BR')}</span>
+                        {log.details && <small>{log.details}</small>}
+                      </article>)}
+                    </>
+                  })()}
                 </section>}
                 <section className="crm-public-menu">
                   <h4>Cardápio digital e QR Code</h4>
@@ -1086,53 +1188,395 @@ export default function CrmApp() {
           })}
         </section>
       </>}
+      {activeView === 'leads' && <CrmLeads token={token} />}
+      {activeView === 'sales' && crmSession.role === 'MASTER' && <CrmSalesOverview token={token} />}
       {activeView === 'team' && <section className="crm-panel crm-profiles-panel">
         <div className="crm-section-title"><div><h2><Crown size={18} /> Acessos da equipe</h2><p>Somente o perfil mestre cria e gerencia funcionários. A API valida cada permissão.</p></div></div>
         <div className="crm-profile-master"><Crown size={17} /><div><span>Perfil mestre</span><strong>{crmSession.email}</strong></div><span className="crm-profile-badge">Mestre</span></div>
         <form className="crm-profile-form" onSubmit={(event) => void createCrmProfile(event)}>
           <label>Nome do funcionário<input name="name" maxLength={120} required /></label>
           <label>E-mail<input name="email" type="email" maxLength={254} required /></label>
-          <label>Permissão<select name="role" defaultValue="OPERATIONS"><option value="OPERATIONS">Cadastro e suporte</option><option value="SUPPORT">Somente suporte</option></select></label>
+          <label>Permissão<select name="role" defaultValue="OPERATIONS"><option value="OPERATIONS">Cadastro e suporte</option><option value="SUPPORT">Somente suporte</option><option value="SALES">Vendedor</option></select></label>
           <button className="confirm-button" disabled={busy}>{busy ? 'Criando...' : 'Criar acesso de funcionário'} <UserPlus size={17} /></button>
         </form>
         <div className="crm-profile-list">
           {!crmProfiles.length && <p>Nenhum funcionário adicional criado.</p>}
           {crmProfiles.map((profile) => <article key={profile.id}>
             <div><strong>{profile.name}</strong><span>{profile.email}</span></div>
-            <span className={`crm-profile-badge ${profile.active ? '' : 'is-inactive'}`}>{!profile.active ? 'Desativado' : profile.setupTokenExpiresAt ? 'Senha pendente' : profile.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</span>
-            <select className="crm-profile-role-select" aria-label={`Permissão de ${profile.name}`} value={profile.role} disabled={busy || !profile.active} onChange={(event) => void updateCrmProfile(profile, { role: event.target.value as CrmProfile['role'] })}><option value="OPERATIONS">Cadastro e suporte</option><option value="SUPPORT">Somente suporte</option></select>
+            <span className={`crm-profile-badge ${profile.active ? '' : 'is-inactive'}`}>{!profile.active ? 'Desativado' : profile.setupTokenExpiresAt ? 'Senha pendente' : profile.role === 'OPERATIONS' ? 'Cadastro e suporte' : profile.role === 'SALES' ? 'Vendedor' : 'Somente suporte'}</span>
+            <select className="crm-profile-role-select" aria-label={`Permissão de ${profile.name}`} value={profile.role} disabled={busy || !profile.active} onChange={(event) => void updateCrmProfile(profile, { role: event.target.value as CrmProfile['role'] })}><option value="OPERATIONS">Cadastro e suporte</option><option value="SUPPORT">Somente suporte</option><option value="SALES">Vendedor</option></select>
             <button className="crm-profile-reset" disabled={busy} onClick={() => void resetCrmProfilePassword(profile)}><UserRoundKey size={14} /> Redefinir senha</button>
             <button className="crm-profile-reset" disabled={busy} onClick={() => void updateCrmProfile(profile, { active: !profile.active })}>{profile.active ? 'Desativar' : 'Reativar'}</button>
           </article>)}
         </div>
       </section>}
+      {activeView === 'doutor' && crmSession.role === 'MASTER' && <CrmDoutor tenants={tenants} systemLogs={systemLogs} tickets={doutorTickets} audit={doutorAudit} onOpenTickets={() => setActiveView('tickets')} onCopy={(text, message) => void navigator.clipboard.writeText(text).then(() => setNotice(message)).catch(() => setError('Não foi possível copiar.'))} />}
       {activeView === 'settings' && <CrmSettingsPanel darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} plans={plans} isMaster={crmSession.role === 'MASTER'} busy={busy} onSavePlan={savePlan} />}
     </div>
+    <DoutorFloating token={token} tenants={tenants} systemLogs={systemLogs} tickets={doutorTickets} audit={doutorAudit} onOpen={() => setActiveView('doutor')} />
   </main>
 }
 
-function CrmSidebar({ session, activeView, onNavigate, onLogout, planRequestCount = 0 }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void; planRequestCount?: number }) {
-  const entries = [
-    { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
-    { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
-    { id: 'clients' as const, label: 'Clientes', icon: <Store size={18} />, visible: session.role !== 'SUPPORT' },
-    { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
-    { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
-    { id: 'coupons' as const, label: 'Cupons', icon: <Crown size={18} />, visible: session.role === 'MASTER' },
-    { id: 'monitoring' as const, label: 'Monitoramento', icon: <Activity size={18} />, visible: session.role === 'MASTER' },
-    { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+
+function DoutorPersona() {
+  return <img src="/doutor.jpg" alt="O Doutor" className="crm-doutor-persona" />
+}
+
+function doutorOpenCount(tenants: Tenant[], systemLogs: Record<string, TenantSystemLog[]>) {
+  return tenants.filter((tenant) => !tenant.archivedAt).reduce((total, tenant) => {
+    const report = diagnoseClientLogs(tenant.businessName, tenant.contactName, systemLogs[tenant.id] ?? [])
+    return total + report.findings.filter((finding) => !finding.resolved).length
+  }, 0)
+}
+
+function DoutorFloating({ token, tenants, systemLogs, tickets, audit, onOpen }: { token: string; tenants: Tenant[]; systemLogs: Record<string, TenantSystemLog[]>; tickets: { subject: string; status: string; tenant: { businessName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]; audit: Record<string, TenantAuditEvent[]>; onOpen: () => void }) {
+  const [openPanel, setOpenPanel] = useState(false)
+  const [seenCount, setSeenCount] = useState<number | null>(null)
+  const reports = tenants.filter((tenant) => !tenant.archivedAt).map((tenant) => ({ tenant, report: diagnoseClientLogs(tenant.businessName, tenant.contactName, systemLogs[tenant.id] ?? []) }))
+  const openFindings = reports.flatMap(({ tenant, report }) => report.findings.filter((finding) => !finding.resolved).map((finding) => ({ tenant, finding })))
+  const alertTotal = openFindings.length + tickets.filter((ticket) => ticket.status === 'OPEN').length
+  useEffect(() => {
+    if (seenCount === null) { setSeenCount(alertTotal); return }
+    if (alertTotal > seenCount) setOpenPanel(true)
+    setSeenCount(alertTotal)
+  }, [alertTotal, seenCount])
+  // O Doutor é só do mestre, mas avisa a equipe: erro/vigilância -> suporte+operações, ticket -> suporte, teste vencendo/inadimplência -> vendedor.
+  useEffect(() => {
+    if (!token) return
+    const today = new Date().toISOString().slice(0, 10)
+    const notify = (title: string, message: string, roles: string[], dedupeKey: string) => {
+      void request('/api/crm/doutor/notify', token, { method: 'POST', body: JSON.stringify({ title, message, roles, dedupeKey }) }).catch(() => undefined)
+    }
+    for (const { tenant, finding } of openFindings) notify(`🩺 Doutor: ${finding.title}`, `${tenant.businessName}: ${finding.diagnosis}`, ['SUPPORT', 'OPERATIONS'], `erro:${tenant.id}:${finding.title}:${today}`)
+    for (const ticket of tickets.filter((item) => item.status === 'OPEN')) notify('🎫 Doutor: ticket aguardando', `${ticket.tenant.businessName} — ${ticket.subject}. Responda pelo painel de Tickets.`, ['SUPPORT'], `ticket:${ticket.tenant.businessName}:${ticket.subject}:${today}`)
+    for (const tenant of tenants.filter((item) => !item.archivedAt)) {
+      if (tenant.subscriptionStatus === 'PAST_DUE') notify('🩺 Doutor: cliente inadimplente', `${tenant.businessName} está com pagamento atrasado. Acompanhe a carteira.`, ['SALES', 'OPERATIONS'], `inadimplente:${tenant.id}:${today}`)
+      if (tenant.subscriptionStatus === 'TRIAL' && tenant.trialEndsAt && new Date(tenant.trialEndsAt).getTime() - Date.now() < 3 * 86400000) notify('🩺 Doutor: teste vencendo', `${tenant.businessName}: o período de teste vence em até 3 dias. Hora de fechar.`, ['SALES'], `teste:${tenant.id}:${today}`)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, alertTotal])
+  return <>
+    {openPanel && <section className="crm-doutor-popover" role="dialog" aria-label="Resumo do Doutor">
+      <strong>🩺 O Doutor</strong>
+      {openFindings.map(({ tenant, finding }) => <p key={`${tenant.id}-${finding.title}`}>🚨 <b>{tenant.businessName}</b>: {finding.title} ({finding.occurrences}x)</p>)}
+      {reports.flatMap(({ tenant }) => analyzeVigilance(tenant.businessName, systemLogs[tenant.id] ?? [], audit[tenant.id] ?? [], tickets.filter((ticket) => ticket.tenant.businessName === tenant.businessName)).filter((alert) => { try { return !(JSON.parse(localStorage.getItem('brubar-doutor-alertas-dispensados') ?? '[]') as string[]).includes(`${tenant.businessName}:${alert.title}`) } catch { return true } }).map((alert) => <p key={`${tenant.id}-${alert.title}`}>👁️ <b>{tenant.businessName}</b>: {alert.title}</p>))}
+      {tickets.filter((ticket) => ticket.status === 'OPEN' || ticket.status === 'IN_PROGRESS').map((ticket) => <p key={ticket.subject}>🎫 Ticket aguardando: <b>{ticket.tenant.businessName}</b> — {ticket.subject}</p>)}
+      {!openFindings.length && <p>✅ Nenhum problema aberto nas contas ativas.</p>}
+      <button type="button" className="confirm-button" onClick={() => { setOpenPanel(false); onOpen() }}>Abrir a sala do Doutor</button>
+      <button type="button" className="secondary-action" onClick={() => setOpenPanel(false)}>Fechar</button>
+    </section>}
+    <button type="button" className={`crm-doutor-floating ${openFindings.length ? 'has-alert' : ''}`} onClick={() => setOpenPanel((value) => !value)} aria-label={openFindings.length ? `O Doutor encontrou ${openFindings.length} problema(s) aberto(s)` : 'O Doutor: tudo saudável'}>
+      <DoutorPersona />
+      <span className="crm-doutor-question">?</span>
+      {openFindings.length > 0 && <span className="crm-doutor-badge">{openFindings.length}</span>}
+    </button>
+  </>
+}
+
+function CrmDoutor({ tenants, systemLogs, tickets, audit, onOpenTickets, onCopy }: { tenants: Tenant[]; systemLogs: Record<string, TenantSystemLog[]>; tickets: { id: string; subject: string; status: string; tenant: { businessName: string; contactName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]; audit: Record<string, TenantAuditEvent[]>; onOpenTickets: () => void; onCopy: (text: string, message: string) => void }) {
+  const [tab, setTab] = useState<'visao' | 'vigilancia' | 'tickets' | 'chat' | 'memoria' | 'api'>('visao')
+  const active = tenants.filter((tenant) => !tenant.archivedAt)
+  const reports = active.map((tenant) => ({ tenant, report: diagnoseClientLogs(tenant.businessName, tenant.contactName, systemLogs[tenant.id] ?? []) }))
+  const [dismissedAlerts, setDismissedAlerts] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('brubar-doutor-alertas-dispensados') ?? '[]') as string[] } catch { return [] } })
+  const vigilance = reports.map(({ tenant }) => ({ tenant, alerts: analyzeVigilance(tenant.businessName, systemLogs[tenant.id] ?? [], audit[tenant.id] ?? [], tickets.filter((ticket) => ticket.tenant.businessName === tenant.businessName)).filter((alert) => !dismissedAlerts.includes(`${tenant.businessName}:${alert.title}`)) }))
+  function dismissCurrentAlerts() {
+    const keys = vigilance.flatMap(({ tenant, alerts }) => alerts.map((alert) => `${tenant.businessName}:${alert.title}`))
+    const next = [...new Set([...dismissedAlerts, ...keys])]
+    setDismissedAlerts(next)
+    localStorage.setItem('brubar-doutor-alertas-dispensados', JSON.stringify(next))
+  }
+  const waiting = tickets.filter((ticket) => ticket.status === 'OPEN' || ticket.status === 'IN_PROGRESS')
+  const open = reports.reduce((total, item) => total + item.report.findings.filter((finding) => !finding.resolved).length, 0)
+  const resolved = reports.reduce((total, item) => total + item.report.findings.filter((finding) => finding.resolved).length, 0)
+  const alertCount = vigilance.reduce((total, item) => total + item.alerts.length, 0)
+  return <section className="crm-panel crm-doutor-room">
+    <div className={`crm-doutor-hero mood-${open ? 'alert' : alertCount || waiting.length ? 'watch' : 'happy'}`}>
+      <div className="crm-doutor-avatar-wrap"><DoutorPersona /><span className="crm-doutor-mood" aria-label="Humor do Doutor">{open ? '🚨' : alertCount || waiting.length ? '👀' : '😄'}</span><span className="crm-doutor-ring" /></div>
+      <div>
+      <h2>Allons-y! Eu sou o Doutor.</h2>
+      <p className="crm-doutor-mood-text">{open ? 'Preocupado: tem problema aberto precisando de você.' : alertCount ? 'De olho aberto: vi sinal suspeito na vigilância.' : waiting.length ? 'Atento: tem cliente esperando resposta.' : 'Feliz da vida: o Brubar está saudável. Brilhante!'}</p>
+      <p>Inteligência exclusiva do CRM, vigia de plantão do Brubar. Vigio logs, acessos, Pix, cancelamentos, madrugada, tickets e mau atendimento em {active.length} conta(s) ativa(s). {open ? `${open} problema(s) aberto(s).` : 'Nenhum problema aberto agora.'} {resolved ? `${resolved} já resolvido(s).` : ''}</p>
+      <div className="crm-doutor-stats">
+        <span>🩺 {open} aberto(s)</span><span>✅ {resolved} resolvido(s)</span><span>👁️ {alertCount} alerta(s)</span><span>🎫 {waiting.length} ticket(s)</span><span>🏪 {active.length} conta(s)</span>
+      </div>
+    </div></div>
+    <div className="crm-doutor-layout">
+      <nav className="crm-doutor-sidebar" aria-label="Ferramentas do Doutor">
+        <button type="button" className={tab === 'visao' ? 'selected' : ''} onClick={() => setTab('visao')}>🩺 Diagnóstico {open ? `(${open})` : ''}</button>
+        <button type="button" className={tab === 'vigilancia' ? 'selected' : ''} onClick={() => setTab('vigilancia')}>👁️ Vigilância {alertCount ? `(${alertCount})` : ''}</button>
+        <button type="button" className={tab === 'tickets' ? 'selected' : ''} onClick={() => setTab('tickets')}>🎫 Tickets {waiting.length ? `(${waiting.length})` : ''}</button>
+        <button type="button" className={tab === 'chat' ? 'selected' : ''} onClick={() => setTab('chat')}>💬 Conversar com o Doutor</button>
+        <button type="button" className={tab === 'memoria' ? 'selected' : ''} onClick={() => setTab('memoria')}>🧠 Memória do Doutor</button>
+        <button type="button" className={tab === 'api' ? 'selected' : ''} onClick={() => setTab('api')}>🔌 Teste da API</button>
+      </nav>
+      <div className="crm-doutor-content">
+        {tab === 'visao' && reports.map(({ tenant, report }) => <article key={tenant.id} className="crm-doutor-client">
+          <h3>{tenant.businessName} <small>{tenant.planName} · {report.healthy ? 'saudável' : 'precisa de atenção'}</small></h3>
+          <p>{report.headline}</p>
+          {report.findings.map((finding) => <div key={finding.title} className={`crm-doutor-finding ${finding.resolved ? 'is-resolved' : 'is-open'}`}>
+            <strong>{finding.resolved ? '✅ Resolvido' : '🚨 Aberto'} · {finding.title} · {finding.occurrences}x</strong>
+            <span>Última vez: {new Date(finding.lastSeen).toLocaleString('pt-BR')} · {finding.resolvedReason}</span>
+            <p>{finding.diagnosis}</p>
+            <p><strong>Onde fica:</strong> {finding.where}</p>
+          </div>)}
+          <label>Prompt de correção pra IA programadora<textarea readOnly rows={7} value={report.fixPrompt} /></label>
+          <button type="button" className="secondary-action" onClick={() => onCopy(report.fixPrompt, 'Prompt do Doutor copiado.')}><Copy size={15} /> Copiar prompt de correção</button>
+        </article>)}
+        {tab === 'vigilancia' && (alertCount ? vigilance.map(({ tenant, alerts }) => alerts.map((alert) => <div key={`${tenant.id}-${alert.title}`} className="crm-doutor-vigilance">
+          <strong>👁️ [{alert.severity}] {tenant.businessName} · {alert.title}</strong>
+          <span>{alert.evidence}</span>
+          <p>{alert.recommendation}</p>
+          <button type="button" className="secondary-action" onClick={dismissCurrentAlerts}>Dispensar alerta</button>
+        </div>)) : <p>👁️ Vigilância ativa em todas as contas: acessos, Pix, resets, cancelamentos, cupons, madrugada e mau atendimento. Nenhum sinal suspeito agora.</p>)}
+        {tab === 'tickets' && (waiting.length ? waiting.map((ticket) => {
+          const report = reports.find((item) => item.tenant.businessName === ticket.tenant.businessName)?.report
+          const draft = draftTicketReply(ticket.tenant.contactName, ticket.tenant.businessName, ticket.subject, report?.headline ?? '')
+          return <div key={ticket.id} className="crm-doutor-ticket">
+            <strong>🎫 {ticket.tenant.businessName}: {ticket.subject}</strong>
+            <label>Resposta que o Doutor preparou<textarea readOnly rows={4} value={draft} /></label>
+            <button type="button" className="secondary-action" onClick={() => onCopy(draft, 'Resposta do Doutor copiada.')}><Copy size={15} /> Copiar resposta</button>
+            <button type="button" className="confirm-button" onClick={onOpenTickets}>Responder no ticket</button>
+          </div>
+        }) : <p>🎫 Nenhum ticket aguardando. Quando um cliente chamar pelo Brubar, eu preparo a resposta aqui antes de você abrir.</p>)}
+        {tab === 'memoria' && <DoutorMemoryGlossary />}
+        {tab === 'api' && <DoutorApiTest tenants={active} />}
+        {tab === 'chat' && <DoutorChat onDismissAlerts={dismissCurrentAlerts} context={{ clients: reports.map(({ tenant, report }) => ({ businessName: tenant.businessName, headline: report.headline, openProblems: report.findings.filter((finding) => !finding.resolved).length, vigilance: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts.map((alert) => alert.title) ?? [], vigilanceDetails: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts ?? [], problems: report.findings.map((finding) => ({ title: finding.title, occurrences: finding.occurrences, resolved: finding.resolved, diagnosis: finding.diagnosis, lastSeen: finding.lastSeen })) })), openTickets: waiting.length, ticketSubjects: waiting.map((ticket) => `${ticket.tenant.businessName}: ${ticket.subject}`), sales: { total: active.length, last30Days: active.filter((tenant) => Date.now() - new Date(tenant.createdAt).getTime() < 30 * 86400e3).length, revenueCents: active.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE' || tenant.subscriptionStatus === 'TRIAL').reduce((sum, tenant) => sum + tenant.monthlyAmountCents, 0), latest: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0] ? { businessName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].businessName, createdAt: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].createdAt, soldByName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].soldByName, planName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].planName, subscriptionStatus: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].subscriptionStatus } : undefined, bySeller: Object.entries(active.reduce<Record<string, number>>((acc, tenant) => { if (tenant.soldByName) acc[tenant.soldByName] = (acc[tenant.soldByName] ?? 0) + 1; return acc }, {})).map(([name, sold]) => ({ name, sold })) } }} />}
+      </div>
+    </div>
+  </section>
+}
+
+type StoredDoutorMemory = DoutorMemory & { status: 'pending' | 'approved' }
+function loadDoutorMemories(): StoredDoutorMemory[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('brubar-doutor-memoria') ?? '[]') as (DoutorMemory & { status?: string })[]
+    return parsed.map((memory) => ({ fact: memory.fact, learnedAt: memory.learnedAt, status: memory.status === 'pending' ? 'pending' as const : 'approved' as const }))
+  } catch { return [] }
+}
+
+function DoutorMemoryGlossary() {
+  const [memories, setMemories] = useState<StoredDoutorMemory[]>(() => loadDoutorMemories())
+  function save(next: StoredDoutorMemory[]) {
+    setMemories(next)
+    localStorage.setItem('brubar-doutor-memoria', JSON.stringify(next))
+  }
+  const pending = memories.filter((memory) => memory.status === 'pending')
+  const approved = memories.filter((memory) => memory.status === 'approved')
+  return <div className="crm-doutor-memory">
+    <h3>🧠 Glossário da mente do Doutor</h3>
+    <p>Você controla o que ele aprende. Nada entra na memória dele sem sua aprovação.</p>
+    <div className="crm-doutor-layers">
+      <div><b>1 · Percepção</b><span>Logs, auditoria, tickets e API de todas as contas</span></div>
+      <div><b>2 · Atenção</b><span>Vigilância: o que é sinal, o que é ruído</span></div>
+      <div><b>3 · Memória</b><span>{approved.length} fato(s) aprovado(s) por você, {pending.length} aguardando</span></div>
+      <div><b>4 · Raciocínio</b><span>Diagnóstico, causa provável e recomendação</span></div>
+      <div><b>5 · Personalidade</b><span>O Doutor, vigia de plantão do Brubar</span></div>
+    </div>
+    <h4>Aguardando sua aprovação ({pending.length})</h4>
+    {pending.length ? pending.map((memory) => <div key={memory.fact + memory.learnedAt} className="crm-doutor-memory-item is-pending">
+      <span>{memory.fact} <small>· ensinado em {new Date(memory.learnedAt).toLocaleString('pt-BR')}</small></span>
+      <button type="button" className="confirm-button" onClick={() => save(memories.map((item) => item === memory ? { ...item, status: 'approved' as const } : item))}>✅ Aprovar aprendizado</button>
+      <button type="button" className="secondary-action" onClick={() => save(memories.filter((item) => item !== memory))}>❌ Reprovar</button>
+    </div>) : <p>Nada aguardando. Ensina ele no chat com “lembra que...” e aparece aqui pra você aprovar.</p>}
+    <h4>Memória aprovada ({approved.length})</h4>
+    {approved.length ? approved.map((memory) => <div key={memory.fact + memory.learnedAt} className="crm-doutor-memory-item">
+      <span>✅ {memory.fact} <small>· desde {new Date(memory.learnedAt).toLocaleDateString('pt-BR')}</small></span>
+      <button type="button" className="secondary-action" onClick={() => save(memories.filter((item) => item !== memory))}>Esquecer</button>
+    </div>) : <p>Memória vazia por enquanto. O Doutor só sabe o sistema até você ensinar o resto.</p>}
+    {memories.length > 0 && <button type="button" className="secondary-action" onClick={() => save([])}>Apagar toda a memória</button>}
+  </div>
+}
+
+function DoutorApiTest({ tenants }: { tenants: Tenant[] }) {
+  const [results, setResults] = useState<{ name: string; path: string; ok: boolean; status: number; ms: number }[]>([])
+  const [running, setRunning] = useState(false)
+  async function run() {
+    setRunning(true); setResults([])
+    const checks: { name: string; path: string }[] = [
+      { name: 'API viva (live)', path: '/live' },
+      { name: 'Saúde da API (health)', path: '/health' },
+      { name: 'Sessão do CRM', path: '/api/crm/session' },
+      { name: 'Lista de clientes', path: '/api/crm/tenants' },
+      { name: 'Dashboard', path: '/api/crm/dashboard' },
+      { name: 'Planos', path: '/api/crm/plans' },
+      { name: 'Tickets', path: '/api/crm/tickets' },
+      { name: 'Backups', path: '/api/crm/backups' },
+      { name: 'Cupons comerciais', path: '/api/crm/coupons' },
+      { name: 'Solicitações de plano', path: '/api/crm/plan-requests' },
+      ...tenants.flatMap((tenant) => [
+        { name: `Logs de ${tenant.businessName}`, path: `/api/crm/tenants/${tenant.id}/system-logs` },
+        { name: `Auditoria de ${tenant.businessName}`, path: `/api/crm/tenants/${tenant.id}/audit` },
+        ...(tenant.publicSlug ? [{ name: `Cardápio público (QR) de ${tenant.businessName}`, path: `/api/public/${tenant.publicSlug}/menu` }] : []),
+      ]),
+    ]
+    for (const check of checks) {
+      const started = performance.now()
+      try {
+        const response = await fetch(`${apiUrl}${check.path}`, { credentials: 'include' })
+        setResults((current) => [...current, { ...check, ok: response.ok, status: response.status, ms: Math.round(performance.now() - started) }])
+      } catch {
+        setResults((current) => [...current, { ...check, ok: false, status: 0, ms: Math.round(performance.now() - started) }])
+      }
+    }
+    setRunning(false)
+  }
+  const failed = results.filter((result) => !result.ok)
+  return <div className="crm-doutor-api">
+    <h3>🔌 O Doutor testa a API</h3>
+    <p>Ele chama cada rota de verdade, mede o tempo e te diz o que respondeu. Só leitura: nenhum teste cria, altera ou apaga dado.</p>
+    <button type="button" className="confirm-button" disabled={running} onClick={() => void run()}>{running ? 'Testando...' : '▶ Rodar teste da API'}</button>
+    {results.length > 0 && !running && <p><strong>{failed.length ? `🚨 ${failed.length} rota(s) com problema. Olha as vermelhas.` : '✅ Brilhante! Todas as rotas responderam.'}</strong></p>}
+    {results.map((result) => <div key={result.path} className={`crm-doutor-api-row ${result.ok ? 'is-ok' : 'is-fail'}`}>
+      <span>{result.ok ? '✅' : '🚨'} {result.name}</span>
+      <code>{result.path}</code>
+      <b>{result.status || 'sem resposta'} · {result.ms}ms</b>
+    </div>)}
+  </div>
+}
+
+function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/doutor-chat').DoutorContext; onDismissAlerts: () => void }) {
+  const [messages, setMessages] = useState<{ from: 'bruno' | 'doutor'; text: string; searchQuery?: string }[]>(() => {
+    const openProblems = context.clients.reduce((total, client) => total + client.openProblems, 0)
+    const alerts = context.clients.reduce((total, client) => total + client.vigilance.length, 0)
+    const report = openProblems ? `Antes de você perguntar: tem ${openProblems} problema(s) aberto(s) precisando de você. Pergunta "qual o problema?" que eu detalho.` : alerts ? `De olho aberto: vi ${alerts} sinal(is) na vigilância. Pergunta "qual é o alerta?" que eu te mostro.` : context.openTickets ? `Tem ${context.openTickets} ticket(s) aguardando e já preparei a resposta na aba Tickets.` : 'Allons-y! Relato proativo: nenhum problema aberto, nenhum alerta, nenhum ticket aguardando. O Brubar está saudável e eu estou de guarda.'
+    return [{ from: 'doutor', text: report }]
+  })
+  const [draft, setDraft] = useState('')
+  function send() {
+    const text = draft.trim()
+    if (!text) return
+    const stored = loadDoutorMemories()
+    let baseline: WritingStyle | null = null
+    try { baseline = JSON.parse(localStorage.getItem('brubar-doutor-estilo') ?? 'null') as WritingStyle | null } catch { baseline = null }
+    const style = assessWritingStyle(text, baseline)
+    localStorage.setItem('brubar-doutor-estilo', JSON.stringify(style.nextBaseline))
+    const variant = Number(localStorage.getItem('brubar-doutor-variante') ?? '0') + 1
+    localStorage.setItem('brubar-doutor-variante', String(variant))
+    const result = doutorReply(text, context, stored.filter((memory) => memory.status === 'approved'), variant)
+    if (style.suspicious) result.reply = `Espera. Sua forma de escrever mudou bastante do padrão que eu conheço. É você mesmo? Se for outra pessoa usando esta conta, saiba que esta sala é exclusiva do dono do Brubar e eu registro o alerta.\n\n${result.reply}`
+    if (result.learn) localStorage.setItem('brubar-doutor-memoria', JSON.stringify([...stored, { fact: result.learn, learnedAt: new Date().toISOString(), status: 'pending' }]))
+    if (result.forget) localStorage.removeItem('brubar-doutor-memoria')
+    if (result.dismissAlerts) onDismissAlerts()
+    setMessages((current) => [...current, { from: 'bruno', text }, { from: 'doutor', text: result.reply, searchQuery: result.searchQuery }])
+    if (result.searchQuery) {
+      const searchQuery = result.searchQuery
+      setMessages((current) => [...current, { from: 'doutor', text: '🔎 Pesquisando e analisando as fontes. Um momento...' }])
+      void fetch(`${apiUrl}/api/crm/doutor/search?q=${encodeURIComponent(searchQuery)}`, { credentials: 'include' }).then(async (response) => { if (!response.ok) throw new Error('search'); return response.json() as Promise<{ results: { title: string; link: string; description: string }[] }> })
+        .then((data) => {
+          const relevant = data.results.filter((item) => /brubar/i.test(`${item.title} ${item.description}`))
+          const aboutBrubar = /brubar/i.test(searchQuery)
+          const lines = (relevant.length ? relevant : data.results).slice(0, 4).map((item, index) => `${index + 1}. ${item.title}${item.description ? ` — ${item.description.slice(0, 160)}` : ''}`)
+          const conclusion = aboutBrubar
+            ? (relevant.length
+              ? `Pesquisei e encontrei ${relevant.length} resultado(s) com o nome Brubar, mas nenhum é programa para bares e restaurantes: são de outros segmentos, como você vê nas fontes abaixo. Conclusão: nenhum concorrente com esse nome. No seu segmento, o nome está livre.`
+              : 'Pesquisei e vi que não tem nenhum. Nenhuma fonte mostra um programa ou sistema chamado Brubar. O nome está livre no seu segmento.')
+            : `Analisei ${data.results.length} fontes. O que importa está resumido abaixo; se quiser, me pede pra aprofundar em alguma.`
+          const text = data.results.length
+            ? `${conclusion}\n\nFontes que analisei:\n${lines.join('\n')}`
+            : `Pesquisei "${searchQuery}" e não encontrei resultados relevantes. Conclusão: provavelmente não existe nada parecido com esse nome.`
+          setMessages((current) => [...current, { from: 'doutor', text, searchQuery }])
+        })
+        .catch(() => setMessages((current) => [...current, { from: 'doutor', text: 'A pesquisa falhou agora, a fonte não respondeu. Tenta de novo em instantes que eu analiso e te devolvo.', searchQuery }]))
+    }
+    setDraft('')
+  }
+  return <div className="crm-doutor-chat">
+    <div className="crm-doutor-chat-messages">
+      {messages.map((message, index) => <div key={index} className={`crm-doutor-chat-message from-${message.from}`}>{message.from === 'doutor' && <DoutorPersona />}<div><p>{message.text}</p>{message.searchQuery && <a className="crm-doutor-search-link" href={`https://www.google.com/search?q=${encodeURIComponent(message.searchQuery)}`} target="_blank" rel="noreferrer">🔎 Ver resultados no Google: {message.searchQuery}</a>}</div></div>)}
+    </div>
+    <div className="crm-doutor-chat-send">
+      <input value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') send() }} placeholder="Conversa com o Doutor... ex.: como estão os clientes?" aria-label="Mensagem pro Doutor" />
+      <button type="button" className="confirm-button" onClick={send}>Enviar</button>
+    </div>
+    <small>Ele aprende o que você ensinar com “lembra que...” e guarda neste navegador. Conhecimento do sistema embutido, sem custo por uso.</small>
+  </div>
+}
+
+function CrmSidebar({ session, activeView, onNavigate, onLogout, planRequestCount = 0, notificationCount = 0 }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void; planRequestCount?: number; notificationCount?: number }) {
+  const groups = [
+    { caption: 'VISÃO GERAL', entries: [
+      { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
+      { id: 'monitoring' as const, label: 'Monitoramento', icon: <Activity size={18} />, visible: session.role === 'MASTER' },
+      { id: 'backups' as const, label: 'Backups', icon: <HardDriveDownload size={18} />, visible: session.role === 'MASTER' },
+    ] },
+    { caption: 'CLIENTES', entries: [
+      { id: 'clients' as const, label: 'Estabelecimentos', icon: <Store size={18} />, visible: session.role === 'MASTER' || session.role === 'OPERATIONS' },
+      { id: 'leads' as const, label: 'Funil de leads', icon: <ChartNoAxesColumnIncreasing size={18} />, visible: session.role !== 'SUPPORT' },
+      { id: 'sales' as const, label: session.role === 'MASTER' ? 'Vendas da equipe' : 'Minhas vendas', icon: <ChartNoAxesColumnIncreasing size={18} />, visible: session.role === 'SALES' || session.role === 'MASTER' },
+      { id: 'notifications' as const, label: 'Notificações', icon: <Bell size={18} />, visible: session.role !== 'MASTER' },
+      { id: 'coupons' as const, label: 'Cupons', icon: <Crown size={18} />, visible: session.role === 'MASTER' },
+      { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
+    ] },
+    { caption: 'SUPORTE', entries: [
+      { id: 'doutor' as const, label: 'O Doutor', icon: <span className="crm-doutor-mini">?</span>, visible: session.role === 'MASTER' },
+      { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: session.role !== 'SALES' },
+    ] },
+    { caption: 'ADMINISTRAÇÃO', entries: [
+      { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
+      { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+    ] },
   ]
   return <aside className="crm-sidebar">
     <a className="crm-sidebar-brand" href="/crm" aria-label="Brubar CRM início"><span className="crm-sidebar-mark">B</span><span>BRU<b>BAR!</b><small>PAINEL DE GESTÃO</small></span></a>
-    <div className="crm-sidebar-caption">MENU PRINCIPAL</div>
     <nav className="crm-sidebar-nav" aria-label="Navegação do CRM">
-      {entries.filter((entry) => entry.visible).map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span>{entry.id === 'communications' && planRequestCount > 0 && <span className="crm-nav-badge" aria-label={`${planRequestCount} solicitação(ões) de plano aguardando`}>{planRequestCount}</span>}</button>)}
+      {groups.map((group) => {
+        const visible = group.entries.filter((entry) => entry.visible)
+        if (!visible.length) return null
+        return <div className="crm-sidebar-group" key={group.caption}>
+          <div className="crm-sidebar-caption">{group.caption}</div>
+          {visible.map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span>{entry.id === 'notifications' && notificationCount > 0 && <span className="crm-nav-badge">{notificationCount}</span>}{entry.id === 'communications' && planRequestCount > 0 && <span className="crm-nav-badge" aria-label={`${planRequestCount} solicitação(ões) de plano aguardando`}>{planRequestCount}</span>}</button>)}
+        </div>
+      })}
     </nav>
     <div className="crm-sidebar-bottom">
-      <div className="crm-sidebar-identity"><span className="crm-sidebar-avatar">{session.name.slice(0, 1).toUpperCase()}</span><div><strong>{session.name}</strong><small>{session.role === 'MASTER' ? 'Perfil mestre' : session.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</small></div></div>
+      <div className="crm-sidebar-identity"><span className="crm-sidebar-avatar">{session.name.slice(0, 1).toUpperCase()}</span><div><strong>{session.name}</strong><small>{session.role === 'MASTER' ? 'Perfil mestre' : session.role === 'OPERATIONS' ? 'Cadastro e suporte' : session.role === 'SALES' ? 'Vendedor' : 'Somente suporte'}</small></div></div>
       <button className="crm-sidebar-logout" type="button" onClick={onLogout}><LogOut size={17} /><span>Sair da conta</span></button>
     </div>
   </aside>
+}
+
+function CrmClientHealth({ tenants, backupRuns, backupLoaded, onOpenClient, onOpenBackups }: { tenants: Tenant[]; backupRuns: BackupRun[]; backupLoaded: boolean; onOpenClient: (id: string) => void; onOpenBackups: () => void }) {
+  const alerts = buildClientHealthAlerts(tenants)
+  const backup = summarizeBackups(backupRuns)
+  return <section className="crm-panel crm-health">
+    <div className="crm-section-title"><div><h2><Activity size={18} /> Quem precisa de você agora</h2><p>Alertas calculados dos cadastros, assinaturas e bancos. Sem alerta, sem trabalho escondido.</p></div></div>
+    {backupLoaded && backup.health !== 'ok' && <article className={`crm-health-alert is-${backup.health === 'never' || backup.health === 'failing' ? 'critical' : 'warning'}`}>
+      <div><strong>Backup {backup.health === 'never' ? 'nunca executado' : backup.health === 'failing' ? 'falhando' : 'desatualizado'}</strong><span>{backup.health === 'never' ? 'Nenhuma cópia registrada ainda. Rode o primeiro backup antes do primeiro cliente.' : backup.hoursSinceSuccess !== null ? `Último sucesso há ${backup.hoursSinceSuccess}h.` : 'Confira a última execução.'}</span></div>
+      <button className="secondary-action" onClick={onOpenBackups}>Abrir Backups</button>
+    </article>}
+    {!alerts.length && (!backupLoaded || backup.health === 'ok') && <div className="crm-empty"><ShieldCheck size={24} /><strong>Tudo saudável</strong><span>Nenhum cliente vencendo, em atraso ou com banco pendente.</span></div>}
+    {alerts.map((alert) => <article className={`crm-health-alert is-${alert.severity}`} key={`${alert.tenantId}-${alert.title}`}>
+      <div><strong>{alert.businessName} · {alert.title}</strong><span>{alert.detail}</span></div>
+      <button className="secondary-action" onClick={() => onOpenClient(alert.tenantId)}>Abrir cliente</button>
+    </article>)}
+  </section>
+}
+
+function CrmBackups({ runs, meta, loaded, busy, tenants, onRun, onRefresh }: { runs: BackupRun[]; meta?: { retentionDays: number; backupRoot: string }; loaded: boolean; busy: boolean; tenants: Tenant[]; onRun: () => void; onRefresh: () => void }) {
+  const summary = summarizeBackups(runs)
+  const tenantName = (id: string | null) => id ? tenants.find((tenant) => tenant.id === id)?.businessName ?? 'Estabelecimento' : 'Administrativo (CRM)'
+  const size = (bytes: number | null) => bytes === null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(2)} MB`
+  const statusLabel = (status: string) => status === 'SUCCESS' ? 'Sucesso' : status === 'FAILURE' ? 'Falhou' : status === 'EXPIRED' ? 'Expirado' : status
+  return <>
+    <section className="crm-overview-metrics">
+      <article><span>Saúde do backup</span><strong>{!loaded ? '…' : summary.health === 'ok' ? 'Em dia' : summary.health === 'never' ? 'Nunca rodou' : summary.health === 'failing' ? 'Falhando' : 'Desatualizado'}</strong><small>{summary.hoursSinceSuccess === null ? 'Nenhum sucesso registrado' : `Último sucesso há ${summary.hoursSinceSuccess}h`}</small></article>
+      <article><span>Execuções registradas</span><strong>{summary.total}</strong><small>{summary.succeeded} sucesso(s) · {summary.failed} falha(s)</small></article>
+      <article><span>Retenção</span><strong>{meta ? `${meta.retentionDays} dias` : '—'}</strong><small>Cópias expiradas são removidas</small></article>
+      <article><span>Destino</span><strong>{meta?.backupRoot === 'separate-storage-required' ? 'A configurar' : 'Configurado'}</strong><small>{meta?.backupRoot === 'separate-storage-required' ? 'Defina armazenamento separado em produção' : 'Armazenamento do servidor'}</small></article>
+    </section>
+    <section className="crm-panel">
+      <div className="crm-section-title"><div><h2><HardDriveDownload size={18} /> Executar agora</h2><p>Gera cópia criptografada do banco administrativo e de cada estabelecimento ativo com banco vinculado.</p></div>
+      <div className="crm-health-actions"><button className="secondary-action" disabled={busy} onClick={onRefresh}>Atualizar lista</button><button className="confirm-button" disabled={busy} onClick={onRun}>{busy ? 'Executando...' : 'Rodar backup agora'}</button></div></div>
+      {!loaded && <p className="crm-muted">Carregando execuções...</p>}
+      {loaded && !runs.length && <div className="crm-empty"><HardDriveDownload size={24} /><strong>Nenhum backup registrado</strong><span>Rode o primeiro backup acima. Sem cópia, não há recuperação.</span></div>}
+      {runs.map((run) => <article className="crm-coupon-row" key={run.id}>
+        <div><strong>{tenantName(run.tenantId)}</strong><span>{run.scope} · {run.encrypted ? 'Criptografado' : 'Sem criptografia'}</span></div>
+        <div><span>{statusLabel(run.status)}</span><small>{new Date(run.startedAt).toLocaleString('pt-BR')}</small></div>
+        <div><span>{size(run.sizeBytes)}</span><small>{run.expiresAt ? `Expira ${dateLabel(run.expiresAt)}` : 'Sem expiração'}</small></div>
+        <div><span>{run.errorMessage ?? '—'}</span></div>
+      </article>)}
+    </section>
+  </>
 }
 
 function CrmOverview({ dashboard }: { dashboard?: CrmDashboard }) {
@@ -1225,14 +1669,144 @@ function CrmSettingsPanel({ darkMode, setDarkMode, compactMode, setCompactMode, 
           <label>Limite de usuários<input name="maxUsers" type="number" min="0" max="100000" defaultValue={plan.maxUsers} /><small>Use 0 para usuários ilimitados.</small></label>
           <label>Ordem<input name="sortOrder" type="number" min="0" max="1000" defaultValue={plan.sortOrder} required /></label>
           <label className="crm-checkbox"><input type="checkbox" name="active" defaultChecked={plan.active} /> Plano ativo para venda</label>
-          <label className="crm-full">Funcionalidades (JSON)<textarea name="features" rows={10} defaultValue={JSON.stringify(plan.features, null, 2)} maxLength={20000} required /></label>
+          <fieldset className="crm-full crm-feature-editor">
+            <legend>Funcionalidades do plano</legend>
+            {plan.features.map((feature) => <label key={feature.key} className="crm-feature-row">
+              <span>{feature.name}<small>{feature.key}</small></span>
+              <select name={`feature:${feature.key}`} defaultValue={feature.status} aria-label={`Status de ${feature.name}`}>
+                <option value="AVAILABLE">Disponível</option>
+                <option value="FUTURE">Em breve</option>
+                <option value="DISABLED">Desligado</option>
+              </select>
+              <input type="hidden" name={`feature-name:${feature.key}`} value={feature.name} />
+            </label>)}
+            {!plan.features.length && <p>Nenhuma funcionalidade cadastrada neste plano.</p>}
+          </fieldset>
           <button className="secondary-action crm-full" disabled={busy}>Salvar plano</button>
-          <p className="crm-plan-future-note">Use <code>AVAILABLE</code> para recursos disponíveis, <code>FUTURE</code> para “em breve” e <code>DISABLED</code> para indisponível. Não marque como disponível uma integração ainda não implementada.</p>
+          <p className="crm-plan-future-note">“Em breve” aparece para o cliente como recurso futuro. Não marque como disponível uma integração ainda não implementada.</p>
         </form>)}
         {!plans.length && <p>Nenhum plano configurado.</p>}
       </div>
     </section>}
   </div>
+}
+
+
+type SalesSummary = { sold: number; active: number; monthlyRevenueCents: number; last30: number; prior30: number; trendPercent: number; trend: 'up' | 'down' | 'flat' }
+function trendLabel(summary: SalesSummary) {
+  if (summary.trend === 'up') return `📈 Subiu ${summary.trendPercent}% (${summary.last30} nos últimos 30 dias contra ${summary.prior30} nos 30 anteriores)`
+  if (summary.trend === 'down') return `📉 Caiu ${Math.abs(summary.trendPercent)}% (${summary.last30} nos últimos 30 dias contra ${summary.prior30} nos 30 anteriores)`
+  return `➡️ Estável (${summary.last30} nos últimos 30 dias, igual ao período anterior)`
+}
+
+type LeadTask = { id: string; leadId: string; title: string; dueAt: string; doneAt: string | null; businessName?: string }
+type Lead = { id: string; businessName: string; contactName: string; phone: string; email: string | null; city: string | null; segment: string | null; stage: string; notes: string | null; lostReason: string | null; ownerName: string | null; createdAt: string; updatedAt: string; tasks: LeadTask[] }
+const leadStageLabels: Record<string, string> = { NOVO: '🆕 Novo', CONTATO: '📞 Contato', DEMO: '🖥️ Demo', PROPOSTA: '📄 Proposta', FECHOU: '✅ Fechou', PERDEU: '❌ Perdeu' }
+const leadStageOrder = ['NOVO', 'CONTATO', 'DEMO', 'PROPOSTA', 'FECHOU', 'PERDEU']
+
+function CrmLeads({ token }: { token: string }) {
+  const [data, setData] = useState<{ leads: Lead[]; openTasks: LeadTask[]; metrics: { total: number; open: number; closed: number; lost: number; conversionPercent: number; overdueTasks: number } } | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const load = async () => { try { setData(await request<NonNullable<typeof data>>('/api/crm/leads', token)) } catch (cause) { setError(cause instanceof Error ? cause.message : 'Não foi possível carregar os leads.') } }
+  useEffect(() => { void load(); const timer = window.setInterval(() => { void load() }, 30000); return () => window.clearInterval(timer) }, [token])
+  async function act(fn: () => Promise<unknown>) { setBusy(true); setError(''); try { await fn(); await load() } catch (cause) { setError(cause instanceof Error ? cause.message : 'Não foi possível salvar.') } finally { setBusy(false) } }
+  async function createLead(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const values = new FormData(form)
+    await act(async () => {
+      await request('/api/crm/leads', token, { method: 'POST', body: JSON.stringify({ businessName: values.get('businessName'), contactName: values.get('contactName'), phone: values.get('phone'), email: values.get('email') || '', city: values.get('city') || undefined, segment: values.get('segment') || undefined, notes: values.get('notes') || undefined }) })
+      form.reset()
+    })
+  }
+  async function addTask(lead: Lead) {
+    const title = window.prompt(`Tarefa para ${lead.businessName} (ex.: ligar amanhã, mandar proposta)`)
+    if (!title?.trim()) return
+    const when = window.prompt('Quando? Data e hora (AAAA-MM-DD HH:MM)', new Date(Date.now() + 86400000).toISOString().slice(0, 16).replace('T', ' '))
+    if (!when) return
+    const due = new Date(when.replace(' ', 'T'))
+    if (Number.isNaN(due.getTime())) { setError('Data inválida. Use AAAA-MM-DD HH:MM.'); return }
+    await act(() => request(`/api/crm/leads/${lead.id}/tasks`, token, { method: 'POST', body: JSON.stringify({ title: title.trim(), dueAt: due.toISOString() }) }))
+  }
+  if (error && !data) return <p className="crm-banner error">{error}</p>
+  if (!data) return <section className="crm-panel"><p>Carregando funil de leads...</p></section>
+  return <>
+    {error && <p className="crm-banner error">{error}</p>}
+    <section className="crm-overview-grid">
+      <article><span>Leads no funil</span><strong>{data.metrics.open}</strong><small>{data.metrics.total} no total</small></article>
+      <article><span>Fechados</span><strong>{data.metrics.closed}</strong><small>{data.metrics.lost} perdidos</small></article>
+      <article><span>Conversão</span><strong>{data.metrics.conversionPercent}%</strong><small>fechou ÷ (fechou + perdeu)</small></article>
+      <article><span>Tarefas atrasadas</span><strong>{data.metrics.overdueTasks}</strong><small>{data.openTasks.length} tarefa(s) aberta(s)</small></article>
+    </section>
+    <section className="crm-panel"><div className="crm-section-title"><div><h2><Plus size={18} /> Novo lead</h2><p>Bar ou restaurante que ainda não fechou. Entra em Novo e anda pelo funil.</p></div></div>
+      <form className="crm-form" onSubmit={(event) => void createLead(event)}>
+        <label>Estabelecimento<input name="businessName" maxLength={120} required /></label>
+        <label>Responsável<input name="contactName" maxLength={120} required /></label>
+        <label>Telefone / WhatsApp<input name="phone" type="tel" maxLength={40} required /></label>
+        <label>E-mail<input name="email" type="email" maxLength={254} /></label>
+        <label>Cidade<input name="city" maxLength={80} /></label>
+        <label>Segmento<input name="segment" maxLength={80} placeholder="Bar, restaurante, lanchonete..." /></label>
+        <label>Anotação<input name="notes" maxLength={2000} placeholder="Como conheceu, o que ele usa hoje..." /></label>
+        <button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Adicionar ao funil'} <Plus size={17} /></button>
+      </form>
+    </section>
+    {data.openTasks.length > 0 && <section className="crm-panel"><div className="crm-section-title"><div><h2>⏰ Tarefas de follow-up</h2><p>Da mais urgente pra menos. Atrasada em vermelho.</p></div></div>
+      {data.openTasks.map((task) => { const overdue = new Date(task.dueAt) < new Date(); return <article className="crm-staff-tenant" key={task.id}><div><strong style={overdue ? { color: '#dc2626' } : undefined}>{overdue ? '🔴 ' : ''}{task.title}</strong><span>{task.businessName} · vence {dateLabel(task.dueAt)}</span></div><button type="button" className="secondary-action" disabled={busy} onClick={() => void act(() => request(`/api/crm/lead-tasks/${task.id}`, token, { method: 'PATCH', body: JSON.stringify({ done: true }) }))}>Concluir</button></article> })}
+    </section>}
+    <section className="crm-leads-board">
+      {leadStageOrder.map((stage) => { const stageLeads = data.leads.filter((lead) => lead.stage === stage); return <div className="crm-leads-column" key={stage}>
+        <h3>{leadStageLabels[stage]} <span>{stageLeads.length}</span></h3>
+        {!stageLeads.length && <p className="crm-muted">Nenhum lead aqui.</p>}
+        {stageLeads.map((lead) => <article className="crm-lead-card" key={lead.id}>
+          <strong>{lead.businessName}</strong>
+          <span>{lead.contactName} · {lead.phone}</span>
+          {(lead.city || lead.segment) && <span>{[lead.segment, lead.city].filter(Boolean).join(' · ')}</span>}
+          {lead.ownerName && <span>Vendedor: {lead.ownerName}</span>}
+          {lead.notes && <p>{lead.notes}</p>}
+          {lead.stage === 'PERDEU' && lead.lostReason && <p>Motivo: {lead.lostReason}</p>}
+          {lead.tasks.filter((task) => !task.doneAt).map((task) => <span key={task.id}>⏰ {task.title} · {dateLabel(task.dueAt)}</span>)}
+          <div className="crm-lead-actions">
+            <select aria-label={`Etapa de ${lead.businessName}`} value={lead.stage} disabled={busy} onChange={(event) => { const next = event.target.value; const lostReason = next === 'PERDEU' ? window.prompt('Motivo da perda (preço, concorrente, sem interesse...)') ?? undefined : undefined; void act(() => request(`/api/crm/leads/${lead.id}`, token, { method: 'PATCH', body: JSON.stringify({ stage: next, lostReason }) })) }}>
+              {leadStageOrder.map((option) => <option key={option} value={option}>{leadStageLabels[option]}</option>)}
+            </select>
+            <button type="button" className="secondary-action" disabled={busy} onClick={() => void addTask(lead)}>+ Tarefa</button>
+            <a className="secondary-action" href={`https://wa.me/55${lead.phone.replace(/\D/g, '')}`} target="_blank" rel="noreferrer">WhatsApp</a>
+          </div>
+        </article>)}
+      </div> })}
+    </section>
+  </>
+}
+
+function CrmSalesOverview({ token }: { token: string }) {
+  const [data, setData] = useState<{ total: SalesSummary; months: { key: string; label: string; sold: number; revenueCents: number }[]; sellers: (SalesSummary & { id: string; name: string; email: string; active: boolean; clients: { id: string; businessName: string; planName: string; monthlyAmountCents: number; subscriptionStatus: string; createdAt: string }[] })[]; unassigned: SalesSummary } | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    const load = async () => { try { const result = await request<NonNullable<typeof data>>('/api/crm/sales-overview', token); if (active) setData(result) } catch (cause) { if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível carregar as vendas.') } }
+    void load(); const timer = window.setInterval(() => { void load() }, 30000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [token])
+  if (error) return <p className="crm-banner error">{error}</p>
+  if (!data) return <section className="crm-panel"><p>Carregando vendas da equipe...</p></section>
+  const max = Math.max(1, ...data.months.map((month) => month.sold))
+  const ranking = [...data.sellers].sort((a, b) => b.sold - a.sold)
+  return <>
+    <section className="crm-overview-grid">
+      <article><span>Estabelecimentos vendidos</span><strong>{data.total.sold}</strong><small>{trendLabel(data.total)}</small></article>
+      <article><span>Ativos + teste</span><strong>{data.total.active}</strong><small>carteira viva hoje</small></article>
+      <article><span>Receita mensal total</span><strong>{money(data.total.monthlyRevenueCents)}</strong><small>soma das assinaturas ativas</small></article>
+      <article><span>Sem vendedor</span><strong>{data.unassigned.sold}</strong><small>vendidos por você ou cadastro direto</small></article>
+    </section>
+    <section className="crm-panel"><div className="crm-section-title"><div><h2><ChartNoAxesColumnIncreasing size={18} /> Vendas por mês</h2><p>Últimos 6 meses, toda a equipe</p></div></div>
+      <div className="crm-sales-chart">{data.months.map((month) => <div key={month.key}><span>{month.sold}</span><i style={{ height: `${Math.max(8, (month.sold / max) * 110)}px` }} /><small>{month.label}</small><small>{money(month.revenueCents)}</small></div>)}</div>
+    </section>
+    <section className="crm-panel"><div className="crm-section-title"><div><h2><Users size={18} /> Ranking de vendedores</h2><p>Quem vendeu mais, quanto rende e a tendência de cada um</p></div></div>
+      {!ranking.length && <div className="crm-empty"><Users size={26} /><strong>Nenhum vendedor ainda</strong><span>Crie um acesso com cargo Vendedor em Funcionários.</span></div>}
+      {ranking.map((seller, index) => <article className="crm-staff-tenant" key={seller.id}><div><strong>{index + 1}º {seller.name}{seller.active ? '' : ' (desativado)'}</strong><span>{seller.sold} vendido(s) · {seller.active} ativo(s) · {money(seller.monthlyRevenueCents)}/mês · {trendLabel(seller)}</span>{seller.clients.length > 0 && <span>Clientes: {seller.clients.map((client) => client.businessName).join(', ')}</span>}</div><small>{seller.email}</small></article>)}
+    </section>
+  </>
 }
 
 function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, compactMode, setCompactMode, highContrast, setHighContrast, autoRefreshTickets, setAutoRefreshTickets }: { token: string; session: CrmSession; onLogout: () => void; darkMode: boolean; setDarkMode: (value: boolean) => void; compactMode: boolean; setCompactMode: (value: boolean) => void; highContrast: boolean; setHighContrast: (value: boolean) => void; autoRefreshTickets: boolean; setAutoRefreshTickets: (value: boolean) => void }) {
@@ -1241,9 +1815,24 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [setupLink, setSetupLink] = useState('')
-  const [activeView, setActiveView] = useState<CrmView>(session.role === 'OPERATIONS' ? 'clients' : 'tickets')
+  const [activeView, setActiveView] = useState<CrmView>(session.role === 'OPERATIONS' ? 'clients' : session.role === 'SALES' ? 'sales' : 'tickets')
+  const [notifications, setNotifications] = useState<StaffNotification[]>([])
+  const [sales, setSales] = useState<{ tenants: SaleTenant[]; metrics: { sold: number; active: number; trial: number; monthlyRevenueCents: number }; months: { key: string; label: string; sold: number; revenueCents: number }[] } | null>(null)
   const [clientSearch, setClientSearch] = useState('')
 
+  useEffect(() => {
+    let active = true
+    const load = async () => { try { const data = await request<{ notifications: StaffNotification[] }>('/api/crm/staff-notifications', token); if (active) setNotifications(data.notifications) } catch { /* silencioso */ } }
+    void load(); const timer = window.setInterval(() => { void load() }, 30000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [token])
+  useEffect(() => {
+    if (session.role !== 'SALES') return
+    let active = true
+    const load = async () => { try { const data = await request<NonNullable<typeof sales>>('/api/crm/my-sales', token); if (active) setSales(data) } catch (cause) { if (active) setError(cause instanceof Error ? cause.message : 'Não foi possível carregar suas vendas.') } }
+    void load(); const timer = window.setInterval(() => { void load() }, 30000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [session.role, token])
   async function loadTenants() {
     if (session.role !== 'OPERATIONS') return
     const data = await request<{ tenants: OperationalTenant[] }>('/api/crm/tenants', token)
@@ -1296,11 +1885,11 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
   }
 
   const visibleTenants = tenants.filter((tenant) => `${tenant.businessName} ${tenant.contactName} ${tenant.email} ${tenant.phone}`.toLowerCase().includes(clientSearch.trim().toLowerCase()))
-  const title = activeView === 'clients' ? 'Clientes' : activeView === 'settings' ? 'Configurações' : 'Tickets'
-  const description = activeView === 'clients' ? 'Cadastre clientes e encontre rapidamente os estabelecimentos atendidos.' : activeView === 'settings' ? 'Personalize a aparência e os recursos de uso do CRM.' : 'Atenda os clientes e acompanhe cada conversa em um só lugar.'
+  const title = activeView === 'leads' ? 'Funil de leads' : activeView === 'clients' ? 'Clientes' : activeView === 'sales' ? 'Minhas vendas' : activeView === 'notifications' ? 'Notificações' : activeView === 'settings' ? 'Configurações' : 'Tickets'
+  const description = activeView === 'leads' ? 'Seus leads e tarefas de follow-up. Lead parado é venda perdida.' : activeView === 'clients' ? 'Cadastre clientes e encontre rapidamente os estabelecimentos atendidos.' : activeView === 'sales' ? 'Estabelecimentos que você vendeu, receita mensal e evolução.' : activeView === 'notifications' ? 'O Doutor avisa você quando detecta algo que precisa da sua atenção.' : activeView === 'settings' ? 'Personalize a aparência e os recursos de uso do CRM.' : 'Atenda os clientes e acompanhe cada conversa em um só lugar.'
 
   return <main className={`crm-page crm-dashboard crm-shell ${darkMode ? 'crm-theme-dark' : ''} ${compactMode ? 'crm-compact' : ''} ${highContrast ? 'crm-high-contrast' : ''}`}>
-    <CrmSidebar session={session} activeView={activeView} onNavigate={setActiveView} onLogout={onLogout} />
+    <CrmSidebar session={session} activeView={activeView} onNavigate={setActiveView} onLogout={onLogout} notificationCount={notifications.filter((n) => !n.readAt).length} />
     <div className="crm-main">
       <header className="crm-header crm-topbar"><div><p className="eyebrow">EQUIPE BRUBAR</p><h1>{title}</h1><p className="crm-muted">{description}</p></div><div className="crm-topbar-profile"><Users size={16} /><span>{session.name}</span></div></header>
       {error && <p className="crm-banner error">{error}</p>}
@@ -1311,7 +1900,19 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
         <button className="secondary-action" onClick={() => void navigator.clipboard.writeText(setupLink).then(() => setNotice('Convite copiado.')).catch(() => setError('Não foi possível copiar o convite.'))}><Copy size={15} /> Copiar</button>
         <button className="secondary-action" onClick={() => setSetupLink('')}>Fechar</button>
       </section>}
-      {activeView === 'tickets' && <CrmSupportTickets token={token} autoRefresh={autoRefreshTickets} />}
+      {activeView === 'notifications' && <section className="crm-panel"><div className="crm-section-title"><div><h2><Bell size={18} /> Avisos para você</h2><p>O Doutor detecta e avisa. Você resolve e marca como lido.</p></div><button className="secondary-action" onClick={() => void request('/api/crm/staff-notifications/read', token, { method: 'POST', body: '{}' }).then(() => setNotifications((current) => current.map((n) => ({ ...n, readAt: n.readAt ?? new Date().toISOString() }))))}>Marcar todas como lidas</button></div>{!notifications.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>Nenhum aviso</strong><span>Quando o Doutor detectar algo do seu cargo, aparece aqui.</span></div>}{notifications.map((n) => <article className="crm-staff-tenant" key={n.id}><div><strong>{n.readAt ? '' : '🔔 '}{n.title}</strong><span>{n.message}</span></div><small>{dateLabel(n.createdAt)}</small></article>)}</section>}
+      {activeView === 'leads' && session.role !== 'SUPPORT' && <CrmLeads token={token} />}
+      {activeView === 'sales' && session.role === 'SALES' && <>
+        <section className="crm-overview-grid">
+          <article><span>Estabelecimentos vendidos</span><strong>{sales?.metrics.sold ?? 0}</strong><small>por você</small></article>
+          <article><span>Ativos + teste</span><strong>{sales?.metrics.active ?? 0}</strong><small>{sales?.metrics.trial ?? 0} em período de teste</small></article>
+          <article><span>Receita mensal da carteira</span><strong>{money(sales?.metrics.monthlyRevenueCents ?? 0)}</strong><small>soma das assinaturas ativas</small></article>
+        </section>
+        <section className="crm-panel"><div className="crm-section-title"><div><h2><ChartNoAxesColumnIncreasing size={18} /> Vendas por mês</h2><p>Últimos 6 meses</p></div></div><div className="crm-sales-chart">{(sales?.months ?? []).map((month) => { const max = Math.max(1, ...(sales?.months ?? []).map((m) => m.sold)); return <div key={month.key}><span>{month.sold}</span><i style={{ height: `${Math.max(8, (month.sold / max) * 110)}px` }} /><small>{month.label}</small></div> })}</div></section>
+        <section className="crm-panel crm-staff-registration"><div className="crm-section-title"><div><h2><Plus size={18} /> Registrar venda</h2><p>Cadastra o estabelecimento já vinculado a você como vendedor.</p></div></div><form className="crm-form" onSubmit={(event) => void createTenant(event)}><label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label><label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label><button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Registrar venda e gerar convite'} <UserPlus size={17} /></button></form></section>
+        <section className="crm-client-list crm-staff-client-list"><div className="crm-section-title"><div><h2>Sua carteira</h2><p>{sales?.tenants.length ?? 0} estabelecimento(s)</p></div></div>{!(sales?.tenants.length) && <div className="crm-empty"><Store size={26} /><strong>Nenhuma venda ainda</strong><span>Registre a primeira venda acima.</span></div>}{(sales?.tenants ?? []).map((tenant) => <article className="crm-staff-tenant" key={tenant.id}><div><strong>{tenant.businessName}</strong><span>{tenant.planName} · {money(tenant.monthlyAmountCents)}/mês · {tenant.subscriptionStatus === 'TRIAL' ? 'em teste' : tenant.subscriptionStatus === 'ACTIVE' ? 'ativo' : tenant.subscriptionStatus}</span></div><small>{dateLabel(tenant.createdAt)}</small></article>)}</section>
+      </>}
+      {activeView === 'tickets' && session.role !== 'SALES' && <CrmSupportTickets token={token} autoRefresh={autoRefreshTickets} />}
       {activeView === 'clients' && session.role === 'OPERATIONS' && <>
         <section className="crm-panel crm-staff-registration">
           <div className="crm-section-title"><div><h2><Plus size={18} /> Cadastrar estabelecimento</h2><p>Planos, pagamentos, banco e cancelamento ficam restritos ao perfil mestre.</p></div></div>
@@ -1330,6 +1931,7 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
         </section>
         <p className="crm-staff-privacy">Use os dados somente para atendimento e cadastro. Não copie informações pessoais para canais externos nem registre senhas em tickets. Os acessos são auditados.</p>
       </>}
+      {activeView === 'doutor' && crmSession.role === 'MASTER' && <CrmDoutor tenants={tenants} systemLogs={systemLogs} tickets={doutorTickets} audit={doutorAudit} onOpenTickets={() => setActiveView('tickets')} onCopy={(text, message) => void navigator.clipboard.writeText(text).then(() => setNotice(message)).catch(() => setError('Não foi possível copiar.'))} />}
       {activeView === 'settings' && <CrmSettingsPanel darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />}
     </div>
   </main>

@@ -8,6 +8,10 @@ import { comandaLabel, effectiveTableId, isKitchenVisible, isOrderOpenForCheckou
 import { groupMenuProducts } from './domain/menu-grouping'
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
+import { buildAdvancedReport } from './domain/advanced-reports'
+import { evaluateCoupon, normalizeCouponCode, registerCouponUse, type CustomerCoupon } from './domain/customer-coupons'
+import { applyRedemption, earnPoints, normalizePhone, redeemDiscount, type LoyaltyAccount } from './domain/loyalty'
+import { addStock, applySaleToInventory, type InventoryItem, type ProductRecipe } from './domain/inventory'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Employee, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
@@ -93,7 +97,7 @@ function elapsedLabel(openedAt: string | undefined, now: number) {
 }
 const starsLabel = (rating: number) => '★'.repeat(rating) + '☆'.repeat(Math.max(0, 5 - rating))
 const authUserKey = 'brubar-authenticated-user'
-const accountApiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl as accountApiUrl } from './api-url'
 
 // Foto do produto: arquivo local no servidor, fora do banco de dados.
 // O painel só guarda imageUpdatedAt para saber que existe foto e furar cache.
@@ -663,11 +667,12 @@ function App() {
       setSyncState('offline')
     }
   }
-  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number; serviceChargeRate?: number }) {
+  async function closeOrder(paymentInput: { method: PaymentMethod; receivedCents?: number; serviceChargeRate?: number; couponId?: string; discountCents?: number; loyaltyPhone?: string; loyaltyPointsUsed?: number }) {
     if (!activeOrder) return
     const tableId = effectiveTableId(activeOrder)
     const rate = paymentInput.serviceChargeRate ?? 0
-    const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents: activeOrder.discountCents, serviceChargeRate: rate }).totalCents
+    const discountCents = paymentInput.discountCents ?? activeOrder.discountCents
+    const amountCents = calculateCheckout({ lines: toOrderLines(activeOrder.items), discountCents, serviceChargeRate: rate }).totalCents
     const payment: Payment = {
       id: makeId('payment'),
       orderId: activeOrder.id,
@@ -677,7 +682,7 @@ function App() {
       changeCents: paymentInput.receivedCents === undefined ? 0 : paymentInput.receivedCents - amountCents,
       createdAt: new Date().toISOString(),
     }
-    const paidOrder = stampOrder({ ...activeOrder, tableId, status: 'PAID' as const, productionStatus: 'COMPLETED' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
+    const paidOrder = stampOrder({ ...activeOrder, tableId, discountCents, status: 'PAID' as const, productionStatus: 'COMPLETED' as const, closedAt: payment.createdAt, totalCents: amountCents, serviceChargeRate: rate, paymentMethod: payment.method })
     const table = tables.find((item) => item.id === tableId)
     const remaining = tableComandas.filter((item) => item.id !== activeOrder.id)
     const remainingTotal = remaining.reduce((sum, item) => sum + orderSubtotalCents(item), 0)
@@ -699,6 +704,26 @@ function App() {
     if (!saved) {
       showNotice('Comanda alterada. Confira o pagamento antes de fechar.')
       return
+    }
+    if (establishment?.appearance) {
+      let appearance = { ...establishment.appearance }
+      if (paymentInput.couponId && appearance.customerCoupons) {
+        appearance = { ...appearance, customerCoupons: registerCouponUse(appearance.customerCoupons, paymentInput.couponId) }
+      }
+      if (paymentInput.loyaltyPhone && normalizePhone(paymentInput.loyaltyPhone).length >= 10) {
+        let accounts = appearance.loyaltyAccounts ?? []
+        if (paymentInput.loyaltyPointsUsed) accounts = applyRedemption(accounts, paymentInput.loyaltyPhone, paymentInput.loyaltyPointsUsed)
+        accounts = earnPoints(accounts, paymentInput.loyaltyPhone, activeOrder.attendantName, activeOrder.id, amountCents).accounts
+        appearance = { ...appearance, loyaltyAccounts: accounts }
+      }
+      if (appearance.inventoryItems?.length) {
+        const result = applySaleToInventory(appearance.inventoryItems, appearance.productRecipes ?? [], activeOrder.items, appearance.inventoryProcessedOrderIds ?? [], activeOrder.id)
+        appearance = { ...appearance, inventoryItems: result.items, inventoryProcessedOrderIds: result.processedOrderIds }
+        if (result.lowStock.length) showNotice(`Estoque baixo: ${result.lowStock.map((item) => item.name).join(', ')}`)
+      }
+      const updatedEstablishment = { ...establishment, appearance }
+      await db.settings.put(updatedEstablishment)
+      await enqueueSync('Establishment', updatedEstablishment.id, 'UPDATE', updatedEstablishment)
     }
     if (hasSyncSession && navigator.onLine) {
       setSyncState('syncing')
@@ -780,7 +805,7 @@ function App() {
     const employeeNames = data.getAll('employeeName').map((value) => String(value).trim())
     const employeeRoles = data.getAll('employeeRole').map((value) => String(value).trim())
     const savedEmployees: Employee[] = employeeNames.flatMap((name, index) => name ? [{ id: establishment.appearance?.employees?.find((employee) => employee.name.toLowerCase() === name.toLowerCase())?.id ?? makeId('employee'), name, role: employeeRoles[index] || undefined, active: true }] : [])
-    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined, employees: data.has('employeeSection') ? savedEmployees : establishment.appearance?.employees, menuCategories: establishment.appearance?.menuCategories, logoUpdatedAt: establishment.appearance?.logoUpdatedAt }
+    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined, employees: data.has('employeeSection') ? savedEmployees : establishment.appearance?.employees, menuCategories: establishment.appearance?.menuCategories, logoUpdatedAt: establishment.appearance?.logoUpdatedAt, customerCoupons: establishment.appearance?.customerCoupons, loyaltyAccounts: establishment.appearance?.loyaltyAccounts, inventoryItems: establishment.appearance?.inventoryItems, productRecipes: establishment.appearance?.productRecipes, inventoryProcessedOrderIds: establishment.appearance?.inventoryProcessedOrderIds }
     const currentPix = establishment.appearance
     const pixChanged = (appearance.pixKey ?? '') !== (currentPix?.pixKey ?? '') || (appearance.pixReceiverName ?? '') !== (currentPix?.pixReceiverName ?? '') || (appearance.pixCity ?? '') !== (currentPix?.pixCity ?? '')
     if (pixChanged && !pixPasswordConfirmed) { setPixPasswordError(''); setPixPasswordPrompt(entries); return }
@@ -910,6 +935,13 @@ function App() {
     || cachedEntitlements?.features.sales_reports === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
     || accountProfile?.tenant.planName === 'Premium'
+  const advancedReportsAvailable = accountProfile?.entitlements.features.advanced_reports === 'AVAILABLE'
+    || cachedEntitlements?.features.advanced_reports === 'AVAILABLE'
+    || accountProfile?.tenant.planName === 'Premium'
+  const couponsAvailable = accountProfile?.entitlements.features.coupons === 'AVAILABLE'
+    || cachedEntitlements?.features.coupons === 'AVAILABLE'
+    || accountProfile?.tenant.planName === 'Premium'
+  const loyaltyAvailable = accountProfile?.entitlements.features.loyalty === 'AVAILABLE' || cachedEntitlements?.features.loyalty === 'AVAILABLE' || accountProfile?.tenant.planName === 'Premium'
   const teamAvailable = accountProfile?.entitlements.features.team_permissions === 'AVAILABLE'
     || cachedEntitlements?.features.team_permissions === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
@@ -938,15 +970,15 @@ function App() {
       {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
       {view === 'menu' && <MenuView products={products} categories={menuCategories} query={query} onQuery={setQuery} onNew={(category) => { setEditingProduct(undefined); setNewProductCategory(category); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} onAddCategory={(name) => void addMenuCategory(name)} onRenameCategory={(current, next) => void renameMenuCategory(current, next)} onDeleteCategory={(category) => void deleteMenuCategory(category)} onMoveCategory={(category, direction) => void moveMenuCategory(category, direction)} />}
       {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
-      {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
+      {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} advancedReportsAvailable={advancedReportsAvailable} onLockedFeature={() => setUpgradeFeatureModal({ feature: 'advanced_reports', name: featureLabels.advanced_reports ?? 'Relatórios avançados' })} />}
       {view === 'support' && <SupportTickets />}
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
-      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} teamAvailable={teamAvailable} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
+      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} products={products} establishment={establishment} teamAvailable={teamAvailable} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
     </main>
     {activeOrder && selectedTable && view === 'tables' && <OrderDrawer table={selectedTable} comandas={tableComandas} activeOrder={activeOrder} employees={employees} teamAvailable={teamAvailable} onAssignServer={(name) => void assignServer(name)} products={activeProducts} totalCents={totals?.totalCents ?? 0} clock={clock} onSelectOrder={setSelectedOrderId} onNewSalon={() => void newSalonComanda()} onQr={() => setQrTable(selectedTable)} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => { setSelectedTableId(undefined); setSelectedOrderId(undefined) }} onCheckout={() => setCheckoutOpen(true)} />}
     {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
     {productFormOpen && <ProductModal product={editingProduct} categories={menuCategories} defaultCategory={newProductCategory} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined); setNewProductCategory(undefined) }} onSubmit={saveProduct} />}
-    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} establishment={establishment} tableName={selectedTable?.name} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
+    {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} establishment={establishment} couponsAvailable={couponsAvailable} loyaltyAvailable={loyaltyAvailable} tableName={selectedTable?.name} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
     {qrTable && <TableQrModal table={tables.find((item) => item.id === qrTable.id) ?? qrTable} comandas={checkoutOrders.filter((order) => effectiveTableId(order) === qrTable.id)} clock={clock} onClose={() => setQrTable(undefined)} />}
     {upgradeFeatureModal && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUpgradeFeatureModal(undefined) }}>
       <section className="feature-entitlement-modal" role="dialog" aria-modal="true" aria-labelledby="feature-entitlement-title">
@@ -1079,7 +1111,7 @@ function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tab
   </section>
 }
 
-function HistoryView({ establishment, orders, tables, payments }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[] }) {
+function HistoryView({ establishment, orders, tables, payments, advancedReportsAvailable, onLockedFeature }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[]; advancedReportsAvailable: boolean; onLockedFeature: () => void }) {
     const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
   const reviews = useLiveQuery(() => db.reviews.toArray(), []) ?? []
   const reviewByOrder = new Map(reviews.map((review) => [review.orderId, review]))
@@ -1113,6 +1145,9 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   })
   const paginated = paginateHistory(filteredOrders, page, 25)
   const comparison = buildMonthlyHistoryComparison(orders, comparisonYear)
+  const advancedReport = buildAdvancedReport(orders, reviews, new Date(`${fromDate}T00:00:00`), new Date(new Date(`${toDate}T00:00:00`).getTime() + 24 * 60 * 60 * 1000))
+  const weekdayNames = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado']
+  const paymentNames: Record<string, string> = { PIX: 'Pix', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
   function exportCsv() {
     const csv = buildHistoryCsv(filteredOrders, paymentByOrder, reviewByOrder, tables)
     const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' })
@@ -1155,6 +1190,25 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         <div className="history-month-grid">{comparison.months.map((month) => <article key={month.month}><span>{month.month.slice(5)}</span><strong>{formatCurrency(month.totalSalesCents)}</strong><small>{month.salesCount} venda(s)</small></article>)}</div>
         <p>{comparison.variationPercent === null ? 'Sem ano anterior para comparar.' : `${comparison.variationPercent >= 0 ? '+' : ''}${comparison.variationPercent.toFixed(2)}% contra ${comparisonYear - 1}.`}</p>
       </div>
+      {advancedReportsAvailable ? <div className="advanced-report">
+        <div className="advanced-report-heading"><strong>Relatórios avançados</strong><span>Premium · período selecionado, comparado ao período anterior de mesmo tamanho</span></div>
+        <div className="history-summary-grid">
+          <article><span>Faturamento do período</span><strong>{formatCurrency(advancedReport.revenueCents)}</strong><small>{advancedReport.revenueChangePercent === null ? 'Sem período anterior para comparar' : `${advancedReport.revenueChangePercent >= 0 ? '+' : ''}${advancedReport.revenueChangePercent.toLocaleString(getLocale())}% vs. período anterior (${formatCurrency(advancedReport.previousRevenueCents)})`}</small></article>
+          <article><span>Horário de pico</span><strong>{advancedReport.peakHour === null ? 'Sem vendas' : `${String(advancedReport.peakHour).padStart(2, '0')}h`}</strong><small>{advancedReport.bestWeekday === null ? '' : `Melhor dia: ${weekdayNames[advancedReport.bestWeekday]}`}</small></article>
+          <article><span>Avaliação média</span><strong>{advancedReport.averageRating === null ? 'Sem avaliações' : `${advancedReport.averageRating.toLocaleString(getLocale(), { minimumFractionDigits: 1 })}/5`}</strong><small>{advancedReport.ratingsCount} avaliação(ões) no período</small></article>
+        </div>
+        <div className="advanced-report-grid">
+          <article><h3>Produtos mais vendidos</h3>{advancedReport.topProducts.length ? <ol>{advancedReport.topProducts.map((product) => <li key={product.name}><span>{product.name}</span><strong>{product.quantity}x · {formatCurrency(product.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Faturamento por categoria</h3>{advancedReport.revenueByCategory.length ? <ol>{advancedReport.revenueByCategory.map((item) => <li key={item.category}><span>{item.category}</span><strong>{formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Vendas por horário</h3>{advancedReport.salesByHour.length ? <ol>{advancedReport.salesByHour.map((item) => <li key={item.hour}><span>{String(item.hour).padStart(2, '0')}h</span><strong>{item.salesCount} venda(s) · {formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Quem mais vende</h3>{advancedReport.revenueByServer.length ? <ol>{advancedReport.revenueByServer.map((item) => <li key={item.serverName}><span>{item.serverName}</span><strong>{item.salesCount} venda(s) · {formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Atribua funcionários às mesas para ver este ranking.</p>}</article>
+          <article><h3>Formas de pagamento</h3>{advancedReport.paymentMethods.length ? <ol>{advancedReport.paymentMethods.map((item) => <li key={item.method}><span>{paymentNames[item.method] ?? item.method}</span><strong>{item.sharePercent.toLocaleString(getLocale())}% · {formatCurrency(item.revenueCents)}</strong></li>)}</ol> : <p>Sem vendas no período.</p>}</article>
+          <article><h3>Comentários recentes</h3>{advancedReport.recentComments.length ? <ol>{advancedReport.recentComments.map((item, index) => <li key={index}><span>{starsLabel(item.rating)} “{item.comment}”</span></li>)}</ol> : <p>Nenhum comentário no período.</p>}</article>
+        </div>
+      </div> : <div className="advanced-report advanced-report-locked">
+        <div><strong>Relatórios avançados</strong><p>Produtos campeões, horário de pico, quem mais vende e comparação de faturamento fazem parte do plano Premium.</p></div>
+        <button className="primary-button" type="button" onClick={onLockedFeature}>Ver o Premium</button>
+      </div>}
       {paginated.items.length === 0
         ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste período" text={`Escolha uma data dentro da janela operacional de ${retentionPolicy.operationalDays} dias.`} />
         : <div className="history-table-wrap">
@@ -1498,19 +1552,44 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
   </main>
 }
 
-function SettingsView({ establishment, teamAvailable, onSubmit, onClearCache, onResetData, onRetrySync }: { establishment: Establishment; teamAvailable: boolean; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void; onRetrySync: () => void }) {
+function SettingsView({ products, establishment, teamAvailable, onSubmit, onClearCache, onResetData, onRetrySync }: { products: Product[]; establishment: Establishment; teamAvailable: boolean; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void; onRetrySync: () => void }) {
   const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
-  const [settingsSection, setSettingsSection] = useState<'geral' | 'pix' | 'funcionarios' | 'aparencia' | 'retencao' | 'dados' | 'logs'>('geral')
+  const [settingsSection, setSettingsSection] = useState<'geral' | 'pix' | 'funcionarios' | 'cupons' | 'fidelidade' | 'estoque' | 'aparencia' | 'retencao' | 'dados' | 'logs'>('geral')
   const settingsCategories = [
     { id: 'geral' as const, label: 'Geral', icon: Building2 },
     { id: 'pix' as const, label: 'Recebimento por Pix', icon: Wallet },
     { id: 'funcionarios' as const, label: 'Funcionários', icon: Users },
+    { id: 'cupons' as const, label: 'Cupons do cliente', icon: ReceiptText },
+    { id: 'fidelidade' as const, label: 'Fidelidade', icon: Users },
+    { id: 'estoque' as const, label: 'Estoque', icon: Database },
     { id: 'aparencia' as const, label: 'Aparência', icon: Palette },
     { id: 'retencao' as const, label: 'Retenção', icon: ShieldCheck },
     { id: 'dados' as const, label: 'Dados do dispositivo', icon: Database },
     { id: 'logs' as const, label: 'Logs do sistema', icon: ScrollText },
   ]
   const [employeeRows, setEmployeeRows] = useState<Array<{ name: string; role: string }>>(() => (appearance.employees ?? []).map((employee) => ({ name: employee.name, role: employee.role ?? '' })))
+  const [couponRows, setCouponRows] = useState<CustomerCoupon[]>(() => appearance.customerCoupons ?? [])
+  const [couponMessage, setCouponMessage] = useState('')
+  async function saveCoupons(next: CustomerCoupon[]) {
+    const cleaned = next.filter((coupon) => normalizeCouponCode(coupon.code)).map((coupon) => ({ ...coupon, code: normalizeCouponCode(coupon.code) }))
+    setCouponRows(cleaned)
+    const updated = { ...establishment, appearance: { theme: 'light' as const, contrast: 'standard' as const, brightness: 100, ...establishment.appearance, customerCoupons: cleaned } }
+    await db.settings.put(updated)
+    await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+    setCouponMessage('Cupons salvos. O operador já pode aplicar no fechamento da comanda.')
+  }
+  const [inventoryRows, setInventoryRows] = useState<InventoryItem[]>(() => appearance.inventoryItems ?? [])
+  const [recipeRows, setRecipeRows] = useState<ProductRecipe[]>(() => appearance.productRecipes ?? [])
+  const [inventoryMessage, setInventoryMessage] = useState('')
+  async function saveInventory(next: InventoryItem[]) {
+    const cleaned = next.filter((item) => item.name.trim())
+    const cleanedRecipes = recipeRows.map((recipe) => ({ ...recipe, lines: recipe.lines.filter((line) => line.inventoryItemId && line.quantity > 0 && cleaned.some((item) => item.id === line.inventoryItemId)) })).filter((recipe) => recipe.productId && recipe.lines.length)
+    setInventoryRows(cleaned); setRecipeRows(cleanedRecipes)
+    const updated = { ...establishment, appearance: { theme: 'light' as const, contrast: 'standard' as const, brightness: 100, ...establishment.appearance, inventoryItems: cleaned, productRecipes: cleanedRecipes } }
+    await db.settings.put(updated)
+    await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+    setInventoryMessage('Estoque salvo. A baixa automática usa a ficha técnica dos produtos.')
+  }
   const [logoBusy, setLogoBusy] = useState(false)
   const [logoMessage, setLogoMessage] = useState('')
   async function saveLogoUpdatedAt(logoUpdatedAt: string | undefined) {
@@ -1597,6 +1676,59 @@ function SettingsView({ establishment, teamAvailable, onSubmit, onClearCache, on
           <button type="button" className="secondary-action" onClick={() => setEmployeeRows((rows) => [...rows, { name: '', role: '' }])}>Adicionar funcionário</button>
           <p className="settings-info full-field">Salve as alterações para o funcionário aparecer na escolha da mesa. Remover da lista não apaga o nome dos atendimentos já registrados no Histórico.</p>
         </div> : <p className="settings-info">Disponível a partir do plano Pro.</p>}
+      </section>
+      <section className="settings-section" hidden={settingsSection !== 'cupons'}>
+        <div><h3>Cupons do cliente</h3><p>Crie cupons de desconto para divulgar aos clientes. O operador aplica o código no fechamento da comanda e o desconto aparece separado no recibo. Recurso do plano Premium.</p></div>
+        <div className="settings-grid">
+          {couponRows.map((coupon, index) => <div className="employee-row full-field" key={coupon.id}>
+            <label>Código<input aria-label="Código do cupom" value={coupon.code} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, code: event.target.value } : item))} placeholder="Ex.: BEMVINDO10" /></label>
+            <label>Tipo<select aria-label="Tipo do cupom" value={coupon.kind} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, kind: event.target.value as CustomerCoupon['kind'] } : item))}><option value="PERCENT">Percentual (%)</option><option value="FIXED">Valor fixo (centavos)</option></select></label>
+            <label>Valor<input aria-label="Valor do cupom" type="number" min="0" value={coupon.value} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, value: Number(event.target.value) || 0 } : item))} /></label>
+            <label>Limite de usos<input aria-label="Limite de usos" type="number" min="0" value={coupon.maxUses ?? ''} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, maxUses: event.target.value ? Number(event.target.value) : undefined } : item))} placeholder="Sem limite" /></label>
+            <label>Validade<input aria-label="Validade do cupom" type="date" value={coupon.expiresAt?.slice(0, 10) ?? ''} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, expiresAt: event.target.value || undefined } : item))} /></label>
+            <label>Ativo<input aria-label="Cupom ativo" type="checkbox" checked={coupon.active} onChange={(event) => setCouponRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, active: event.target.checked } : item))} /></label>
+            <span>{coupon.usedCount} uso(s)</span>
+            <button type="button" className="secondary-action" onClick={() => setCouponRows((rows) => rows.filter((_, itemIndex) => itemIndex !== index))}>Remover</button>
+          </div>)}
+          <button type="button" className="secondary-action" onClick={() => setCouponRows((rows) => [...rows, { id: makeId('coupon'), code: '', kind: 'PERCENT', value: 10, active: true, usedCount: 0 }])}>Adicionar cupom</button>
+          <button type="button" className="confirm-button" onClick={() => void saveCoupons(couponRows)}>Salvar cupons</button>
+          {couponMessage && <p className="settings-info full-field" role="status">{couponMessage}</p>}
+        </div>
+      </section>
+      <section className="settings-section" hidden={settingsSection !== 'fidelidade'}>
+        <div><h3>Programa de fidelidade</h3><p>Cliente ganha 1 ponto a cada R$ 1 pago e resgata 100 pontos por R$ 5 de desconto. O operador informa o telefone do cliente no fechamento da comanda. Recurso do plano Premium.</p></div>
+        <div className="settings-grid">
+          {(appearance.loyaltyAccounts ?? []).length ? (appearance.loyaltyAccounts ?? []).map((account: LoyaltyAccount) => <div className="employee-row full-field" key={account.phone}><span>{account.name ?? 'Cliente'} · {account.phone}</span><strong>{account.points} ponto(s)</strong></div>) : <p className="settings-info full-field">Nenhum cliente pontuou ainda. Informe o telefone no fechamento para começar.</p>}
+        </div>
+      </section>
+      <section className="settings-section" hidden={settingsSection !== 'estoque'}>
+        <div><h3>Controle de estoque</h3><p>Cadastre os insumos e o estoque mínimo. A venda baixa automaticamente pela ficha técnica do produto e o painel avisa quando passar do mínimo. Recurso do plano Premium.</p></div>
+        <div className="settings-grid">
+          {inventoryRows.map((item, index) => <div className="employee-row full-field" key={item.id}>
+            <label>Insumo<input aria-label="Nome do insumo" value={item.name} onChange={(event) => setInventoryRows((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, name: event.target.value } : row))} placeholder="Ex.: Pão de hambúrguer" /></label>
+            <label>Unidade<input aria-label="Unidade" value={item.unit} onChange={(event) => setInventoryRows((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, unit: event.target.value } : row))} placeholder="un, kg, L" /></label>
+            <label>Quantidade<input aria-label="Quantidade em estoque" type="number" step="0.01" value={item.quantity} onChange={(event) => setInventoryRows((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, quantity: Number(event.target.value) || 0 } : row))} /></label>
+            <label>Estoque mínimo<input aria-label="Estoque mínimo" type="number" step="0.01" min="0" value={item.minQuantity} onChange={(event) => setInventoryRows((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, minQuantity: Number(event.target.value) || 0 } : row))} /></label>
+            <span>{item.quantity <= item.minQuantity ? '⚠ Estoque baixo' : 'OK'}</span>
+            <button type="button" className="secondary-action" onClick={() => setInventoryRows((rows) => rows.map((row, rowIndex) => rowIndex === index ? addStock([row], row.id, 10)[0] : row))}>+10 entrada</button>
+            <button type="button" className="secondary-action" onClick={() => setInventoryRows((rows) => rows.filter((_, rowIndex) => rowIndex !== index))}>Remover</button>
+          </div>)}
+          <button type="button" className="secondary-action" onClick={() => setInventoryRows((rows) => [...rows, { id: makeId('inventory'), name: '', unit: 'un', quantity: 0, minQuantity: 0 }])}>Adicionar insumo</button>
+          <button type="button" className="confirm-button" onClick={() => void saveInventory(inventoryRows)}>Salvar estoque</button>
+          {inventoryMessage && <p className="settings-info full-field" role="status">{inventoryMessage}</p>}
+          <div className="full-field"><h4>Ficha técnica dos produtos</h4><p className="settings-info">Associe insumos aos produtos para a baixa automática acontecer na venda. Produto sem ficha não baixa estoque. Salve o estoque depois de montar as fichas.</p></div>
+          {recipeRows.map((recipe, recipeIndex) => <div className="employee-row full-field" key={recipeIndex}>
+            <label>Produto<select aria-label="Produto da ficha técnica" value={recipe.productId} onChange={(event) => setRecipeRows((rows) => rows.map((row, rowIndex) => rowIndex === recipeIndex ? { ...row, productId: event.target.value } : row))}><option value="">Escolha o produto</option>{products.map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}</select></label>
+            {recipe.lines.map((line, lineIndex) => <span key={lineIndex} className="employee-row">
+              <label>Insumo<select aria-label="Insumo da ficha técnica" value={line.inventoryItemId} onChange={(event) => setRecipeRows((rows) => rows.map((row, rowIndex) => rowIndex === recipeIndex ? { ...row, lines: row.lines.map((item, itemIndex) => itemIndex === lineIndex ? { ...item, inventoryItemId: event.target.value } : item) } : row))}><option value="">Escolha o insumo</option>{inventoryRows.filter((item) => item.name.trim()).map((item) => <option key={item.id} value={item.id}>{item.name} ({item.unit})</option>)}</select></label>
+              <label>Qtd por venda<input aria-label="Quantidade por venda" type="number" step="0.01" min="0" value={line.quantity} onChange={(event) => setRecipeRows((rows) => rows.map((row, rowIndex) => rowIndex === recipeIndex ? { ...row, lines: row.lines.map((item, itemIndex) => itemIndex === lineIndex ? { ...item, quantity: Number(event.target.value) || 0 } : item) } : row))} /></label>
+              <button type="button" className="secondary-action" onClick={() => setRecipeRows((rows) => rows.map((row, rowIndex) => rowIndex === recipeIndex ? { ...row, lines: row.lines.filter((_, itemIndex) => itemIndex !== lineIndex) } : row))}>Remover insumo</button>
+            </span>)}
+            <button type="button" className="secondary-action" onClick={() => setRecipeRows((rows) => rows.map((row, rowIndex) => rowIndex === recipeIndex ? { ...row, lines: [...row.lines, { inventoryItemId: '', quantity: 1 }] } : row))}>Adicionar insumo à ficha</button>
+            <button type="button" className="secondary-action" onClick={() => setRecipeRows((rows) => rows.filter((_, rowIndex) => rowIndex !== recipeIndex))}>Remover ficha</button>
+          </div>)}
+          <button type="button" className="secondary-action" onClick={() => setRecipeRows((rows) => [...rows, { productId: '', lines: [{ inventoryItemId: '', quantity: 1 }] }])}>Adicionar ficha técnica</button>
+        </div>
       </section>
       <section className="settings-section" hidden={settingsSection !== 'aparencia'}>
         <div><h3>Aparência e acessibilidade</h3><p>Use alto contraste em telas com muita luz. O brilho afeta somente esta aplicação.</p></div>
@@ -1863,6 +1995,6 @@ function TableQrModal({ table, comandas, clock, onClose }: { table: VenueTable; 
   </div>
 }
 
-function CheckoutModal({ order, establishment, tableName, onClose, onConfirm }: { order: Order; establishment: Establishment; tableName?: string; totalCents: number; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: rate }); const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; const pixPayload = method === 'PIX' && establishment.appearance?.pixKey ? buildPixPayload({ key: establishment.appearance.pixKey, receiverName: establishment.appearance.pixReceiverName || establishment.name, city: establishment.appearance.pixCity || 'Brasil', amountCents: total, txid: `BRUBAR${order.id}` }) : null; const [pixCopied, setPixCopied] = useState(false); return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div><div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString(getLocale())}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div><button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'PIX' && (pixPayload ? <div className="pix-checkout"><QRCodeSVG value={pixPayload} size={190} includeMargin /><div><strong>Pix de {formatCurrency(total)}</strong><span>Cliente escaneia e paga o valor exato desta comanda. Confira o recebimento no banco antes de confirmar.</span><button type="button" className="small-action" onClick={() => { void navigator.clipboard?.writeText(pixPayload); setPixCopied(true) }}><Copy size={14} /> {pixCopied ? 'Código copiado' : 'Copiar código Pix (copia e cola)'}</button></div></div> : <p className="pix-missing">Nenhuma chave Pix cadastrada. Cadastre em Configurações &gt; Recebimento por Pix para gerar o QR Code com o valor da comanda.</p>)}{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado no Brubar. Este comprovante de comanda não tem valor fiscal; emita a NFC-e pelo emissor fiscal quando exigida. Dados de cartão não são armazenados.</p></div></div> }
+function CheckoutModal({ order, establishment, tableName, couponsAvailable, loyaltyAvailable, onClose, onConfirm }: { order: Order; establishment: Establishment; tableName?: string; totalCents: number; couponsAvailable: boolean; loyaltyAvailable: boolean; onClose: () => void; onConfirm: (payment: { method: PaymentMethod; receivedCents?: number; serviceChargeRate: number; couponId?: string; discountCents?: number; loyaltyPhone?: string; loyaltyPointsUsed?: number }) => void }) { const [method, setMethod] = useState<PaymentMethod>('PIX'); const [received, setReceived] = useState(''); const [includeService, setIncludeService] = useState(false); const rate = includeService ? order.serviceChargeRate : 0; const [couponCode, setCouponCode] = useState(''); const [appliedCoupon, setAppliedCoupon] = useState<{ id: string; code: string; discountCents: number } | undefined>(); const [couponError, setCouponError] = useState(''); const subtotal = calculateCheckout({ lines: toOrderLines(order.items), discountCents: 0, serviceChargeRate: 0 }); const [loyaltyPhone, setLoyaltyPhone] = useState(''); const [loyaltyApplied, setLoyaltyApplied] = useState<{ pointsUsed: number; discountCents: number } | undefined>(); const [loyaltyMessage, setLoyaltyMessage] = useState(''); const discountCents = (appliedCoupon?.discountCents ?? order.discountCents) + (loyaltyApplied?.discountCents ?? 0); function applyLoyalty() { const result = redeemDiscount(establishment.appearance?.loyaltyAccounts ?? [], loyaltyPhone, subtotal.subtotalCents - (appliedCoupon?.discountCents ?? 0)); if (!result.ok) { setLoyaltyMessage(result.reason); setLoyaltyApplied(undefined); return } setLoyaltyApplied({ pointsUsed: result.pointsUsed, discountCents: result.discountCents }); setLoyaltyMessage(`Resgate aplicado: ${result.pointsUsed} pontos = -${formatCurrency(result.discountCents)}`) } const service = calculateCheckout({ lines: toOrderLines(order.items), discountCents, serviceChargeRate: rate }); function applyCoupon() { const result = evaluateCoupon(establishment.appearance?.customerCoupons ?? [], couponCode, subtotal.subtotalCents); if (!result.ok) { setCouponError(result.reason); setAppliedCoupon(undefined); return } setCouponError(''); setAppliedCoupon({ id: result.coupon.id, code: result.coupon.code, discountCents: result.discountCents }) } const total = service.totalCents; const receivedCents = parsePriceCents(received || '0'); const changeCents = receivedCents - total; const canConfirm = method !== 'CASH' || receivedCents >= total; const pixPayload = method === 'PIX' && establishment.appearance?.pixKey ? buildPixPayload({ key: establishment.appearance.pixKey, receiverName: establishment.appearance.pixReceiverName || establishment.name, city: establishment.appearance.pixCity || 'Brasil', amountCents: total, txid: `BRUBAR${order.id}` }) : null; const [pixCopied, setPixCopied] = useState(false); return <div className="modal-backdrop"><div className="checkout-modal"><div className="modal-header"><div><p className="eyebrow">FECHAMENTO · {tableName ?? 'Mesa'} · {comandaLabel(order)}</p><h2>Conferir e receber</h2></div><button className="icon-button" onClick={onClose} title="Voltar"><X size={19} /></button></div><div className="receipt-preview">{order.items.map((item) => <div key={item.id}><span>{item.quantity}x {item.name}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></div>)}<hr /><div><span>Subtotal</span><b>{formatCurrency(subtotal.subtotalCents)}</b></div>{discountCents > 0 && <div><span>Desconto{appliedCoupon ? ` (cupom ${appliedCoupon.code})` : ''}</span><b>-{formatCurrency(discountCents)}</b></div>}<div><span>Taxa de serviço opcional ({(order.serviceChargeRate * 100).toLocaleString(getLocale())}%)</span><b>{formatCurrency(service.serviceChargeCents)}</b></div><div className="grand-total"><span>Total a pagar</span><b>{formatCurrency(total)}</b></div></div>{loyaltyAvailable && <div className="coupon-apply"><label>Telefone do cliente (fidelidade)<input aria-label="Telefone fidelidade" value={loyaltyPhone} onChange={(event) => setLoyaltyPhone(event.target.value)} placeholder="(62) 99999-0000" inputMode="tel" /></label><button type="button" className="small-action" onClick={applyLoyalty}>Resgatar pontos</button>{loyaltyMessage && <span className={loyaltyApplied ? 'coupon-ok' : 'coupon-error'} role="status">{loyaltyMessage}</span>}<span className="coupon-ok">1 ponto por R$ 1 pago · 100 pontos = R$ 5</span></div>}{couponsAvailable && <div className="coupon-apply"><label>Cupom do cliente<input aria-label="Código do cupom" value={couponCode} onChange={(event) => setCouponCode(event.target.value)} placeholder="Ex.: BEMVINDO10" /></label><button type="button" className="small-action" onClick={applyCoupon}>Aplicar cupom</button>{couponError && <span className="coupon-error" role="alert">{couponError}</span>}{appliedCoupon && <span className="coupon-ok">Cupom {appliedCoupon.code} aplicado: -{formatCurrency(appliedCoupon.discountCents)}</span>}</div>}<button type="button" className="service-toggle" onClick={() => setIncludeService(!includeService)}>{includeService ? 'Retirar taxa de serviço' : 'Adicionar taxa de serviço (opcional)'}</button><p className="payment-label">Forma de pagamento</p><div className="payment-options"><button className={`payment-option ${method === 'PIX' ? 'selected' : ''}`} onClick={() => setMethod('PIX')}><span>PIX</span><small>Pagamento instantâneo</small></button><button className={`payment-option ${method === 'CASH' ? 'selected' : ''}`} onClick={() => setMethod('CASH')}><span>Dinheiro</span><small>Registrar troco</small></button><button className={`payment-option ${method === 'DEBIT' ? 'selected' : ''}`} onClick={() => setMethod('DEBIT')}><span>Débito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'CREDIT' ? 'selected' : ''}`} onClick={() => setMethod('CREDIT')}><span>Crédito</span><small>Sem dados de cartão</small></button><button className={`payment-option ${method === 'OTHER' ? 'selected' : ''}`} onClick={() => setMethod('OTHER')}><span>Outro</span><small>Registro manual</small></button></div>{method === 'PIX' && (pixPayload ? <div className="pix-checkout"><QRCodeSVG value={pixPayload} size={190} includeMargin /><div><strong>Pix de {formatCurrency(total)}</strong><span>Cliente escaneia e paga o valor exato desta comanda. Confira o recebimento no banco antes de confirmar.</span><button type="button" className="small-action" onClick={() => { void navigator.clipboard?.writeText(pixPayload); setPixCopied(true) }}><Copy size={14} /> {pixCopied ? 'Código copiado' : 'Copiar código Pix (copia e cola)'}</button></div></div> : <p className="pix-missing">Nenhuma chave Pix cadastrada. Cadastre em Configurações &gt; Recebimento por Pix para gerar o QR Code com o valor da comanda.</p>)}{method === 'CASH' && <div className="cash-fields"><label>Valor recebido (R$)<input value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0,00" inputMode="decimal" autoFocus /></label><strong className={changeCents < 0 ? 'missing-cash' : ''}>{changeCents < 0 ? `Faltam ${formatCurrency(Math.abs(changeCents))}` : `Troco: ${formatCurrency(changeCents)}`}</strong></div>}<button className="confirm-button" disabled={!canConfirm} onClick={() => onConfirm({ method, serviceChargeRate: rate, receivedCents: method === 'CASH' ? receivedCents : undefined, couponId: appliedCoupon?.id, discountCents, loyaltyPhone: loyaltyPhone || undefined, loyaltyPointsUsed: loyaltyApplied?.pointsUsed })}><Check size={18} /> Confirmar pagamento</button><p className="secure-note">Pagamento registrado no Brubar. Este comprovante de comanda não tem valor fiscal; emita a NFC-e pelo emissor fiscal quando exigida. Dados de cartão não são armazenados.</p></div></div> }
 
 export default App

@@ -5,7 +5,7 @@ import './crm.css'
 import './crm-lifecycle.css'
 import './password-policy.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 
 export default function CrmProfileSetup() {
   const [setupToken] = useState(() => new URL(window.location.href).searchParams.get('token') ?? '')
