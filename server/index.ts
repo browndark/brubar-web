@@ -17,7 +17,7 @@ import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantData
 import { calculateCheckout } from '../src/domain/finance.ts'
 import { normalizeRetentionPolicy } from '../src/domain/order-history.ts'
 import { getPasswordPolicyFailures } from '../src/domain/password-policy.ts'
-import { SUBSCRIPTION_PLANS } from '../src/domain/subscription-plans.ts'
+import { syncPlanFeatures } from '../src/domain/subscription-plans.ts'
 import { InMemoryRateLimiter } from './rate-limit.ts'
 import { base32Encode, verifyTotp } from './totp.ts'
 import { MFA_SETUP_TOKEN_KIND, MFA_VERIFY_TOKEN_KIND, databaseFingerprint, hasForeignTenantData, isMfaEnrollmentOpen } from './p0-security.ts'
@@ -470,18 +470,8 @@ async function resolveTenantEntitlements(tenant: { planId: string | null; planNa
     ? await prisma.subscriptionPlan.findUnique({ where: { id: tenant.planId } })
     : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
   const features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'> = {}
-  if (plan && Array.isArray(plan.features)) {
-    for (const value of plan.features as unknown[]) {
-      if (!value || typeof value !== 'object') continue
-      const feature = value as { key?: unknown; status?: unknown }
-      if (typeof feature.key === 'string' && (feature.status === 'AVAILABLE' || feature.status === 'FUTURE' || feature.status === 'DISABLED')) {
-        features[feature.key] = feature.status
-      }
-    }
-  }
-  if (!Object.keys(features).length) {
-    const fallback = SUBSCRIPTION_PLANS.find((item) => item.name === tenant.planName)
-    for (const feature of fallback?.features ?? []) features[feature.key] = feature.status
+  for (const feature of syncPlanFeatures(plan?.name ?? tenant.planName, plan?.features)) {
+    features[feature.key] = feature.status
   }
   return {
     maxUsers: plan?.maxUsers ?? fallbackPlanMaxUsers(tenant.planName),
@@ -616,7 +606,7 @@ function publicSubscriptionPlan(plan: {
     description: plan.description,
     monthlyAmountCents: plan.monthlyAmountCents,
     maxUsers: plan.maxUsers,
-    features: Array.isArray(plan.features) ? plan.features : [],
+    features: syncPlanFeatures(plan.name, plan.features),
     active: plan.active,
     sortOrder: plan.sortOrder,
   }
