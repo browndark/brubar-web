@@ -154,21 +154,19 @@ export async function restoreArchive(artifactPath, destination, subject, expecte
 }
 
 async function restoreDump(manifest, destination) {
-  try {
-    const connection = pgConnection(destination)
-    // Keep the decrypted archive off disk, including on Windows.
-    await new Promise((resolve, reject) => {
-      const child = spawn('pg_restore', ['--single-transaction', '--exit-on-error', '--no-owner', '--no-acl', '--dbname', connection.url], {
-        env: connection.env, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
-      })
-      child.once('error', reject)
-      child.once('close', code => code === 0 ? resolve() : reject(new Error('Restore failed')))
-      child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error) })
-      child.stdin.end(Buffer.from(manifest.pgDumpCustom, 'base64'))
+  const connection = pgConnection(destination)
+  // Keep the decrypted archive off disk, including on Windows.
+  await new Promise((resolve, reject) => {
+    const child = spawn('pg_restore', ['--single-transaction', '--exit-on-error', '--no-owner', '--no-acl', '--dbname', connection.url], {
+      env: connection.env, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'],
     })
-  } catch {
-    throw new Error('PostgreSQL restore failed. Check empty target and client tools.')
-  }
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2000) })
+    child.once('error', error => reject(new Error(`PostgreSQL restore failed to start pg_restore: ${error.message}`)))
+    child.once('close', code => code === 0 ? resolve() : reject(new Error(`PostgreSQL restore failed (exit ${code}): ${stderr.trim() || 'no stderr'}`)))
+    child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error) })
+    child.stdin.end(Buffer.from(manifest.pgDumpCustom, 'base64'))
+  })
 }
 
 export async function restoreTest(artifactPath, targetDatabase) {
