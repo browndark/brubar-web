@@ -25,3 +25,25 @@ describe('subscription plans', () => {
     expect(getSubscriptionPlan('Premium')?.features.find((feature) => feature.key === 'whatsapp')?.status).toBe('FUTURE')
   })
 })
+
+describe('syncPlanFeatures', () => {
+  it('promotes a launched feature stuck as FUTURE in the database', async () => {
+    const { syncPlanFeatures } = await import('./subscription-plans')
+    const synced = syncPlanFeatures('Pro', [
+      { key: 'team_permissions', name: 'Gestão de funcionários e permissões', status: 'FUTURE' },
+    ])
+    expect(synced.find((f) => f.key === 'team_permissions')?.status).toBe('AVAILABLE')
+    expect(synced.find((f) => f.key === 'kitchen')?.status).toBe('AVAILABLE')
+  })
+
+  it('keeps an explicitly disabled feature disabled and preserves custom features', async () => {
+    const { syncPlanFeatures } = await import('./subscription-plans')
+    const synced = syncPlanFeatures('Premium', [
+      { key: 'whatsapp', name: 'Integração com WhatsApp', status: 'DISABLED' },
+      { key: 'custom_x', name: 'Recurso personalizado', status: 'AVAILABLE' },
+    ])
+    expect(synced.find((f) => f.key === 'whatsapp')?.status).toBe('DISABLED')
+    expect(synced.find((f) => f.key === 'loyalty')?.status).toBe('FUTURE')
+    expect(synced.find((f) => f.key === 'custom_x')?.status).toBe('AVAILABLE')
+  })
+})

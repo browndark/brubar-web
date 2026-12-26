@@ -65,3 +65,39 @@ export function isUpgradePlan(currentName: string, requestedName: string) {
   const requestedIndex = SUBSCRIPTION_PLANS.findIndex((plan) => plan.name === requestedName)
   return requestedIndex >= 0 && requestedIndex > Math.max(currentIndex, -1)
 }
+
+export type PlanFeatureStatus = 'AVAILABLE' | 'FUTURE' | 'DISABLED'
+export type StoredPlanFeature = { key: string; name: string; status: PlanFeatureStatus }
+
+/**
+ * Keeps stored plan features in step with what the product actually ships.
+ * A feature the code marks AVAILABLE must never keep showing as "em breve"
+ * just because the database row predates its launch. A feature explicitly
+ * DISABLED in the CRM stays disabled, and custom stored features survive.
+ */
+export function syncPlanFeatures(planName: string, stored: unknown): StoredPlanFeature[] {
+  const catalog = getSubscriptionPlan(planName)
+  const storedList: StoredPlanFeature[] = []
+  if (Array.isArray(stored)) {
+    for (const value of stored) {
+      if (!value || typeof value !== 'object') continue
+      const feature = value as { key?: unknown; name?: unknown; status?: unknown }
+      if (typeof feature.key === 'string' && typeof feature.name === 'string'
+        && (feature.status === 'AVAILABLE' || feature.status === 'FUTURE' || feature.status === 'DISABLED')) {
+        storedList.push({ key: feature.key, name: feature.name, status: feature.status })
+      }
+    }
+  }
+  if (!catalog) return storedList
+  const storedByKey = new Map(storedList.map((feature) => [feature.key, feature]))
+  const synced = catalog.features.map((feature) => {
+    const existing = storedByKey.get(feature.key)
+    if (existing?.status === 'DISABLED') return existing
+    return { key: feature.key, name: existing?.name ?? feature.name, status: feature.status as PlanFeatureStatus }
+  })
+  const catalogKeys = new Set<string>(catalog.features.map((feature) => feature.key))
+  for (const feature of storedList) {
+    if (!catalogKeys.has(feature.key)) synced.push(feature)
+  }
+  return synced
+}
