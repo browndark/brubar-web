@@ -8,7 +8,7 @@ import './crm-lifecycle.css'
 import './crm-workspace.css'
 import './crm-communications.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 const sharedProvisioningEnabled = import.meta.env.VITE_SHARED_PROVISIONING === 'true'
 const tokenKey = 'brubar-crm-token'
 type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'CANCELED'

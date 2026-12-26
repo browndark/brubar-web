@@ -4,7 +4,7 @@ import { getPasswordPolicyFailures, getPasswordPolicyStatus, isPasswordPolicySat
 import './password-setup.css'
 import './password-policy.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 
 export default function TenantPasswordSetup() {
   const [token] = useState(() => {

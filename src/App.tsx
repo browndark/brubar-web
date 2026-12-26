@@ -93,7 +93,7 @@ function elapsedLabel(openedAt: string | undefined, now: number) {
 }
 const starsLabel = (rating: number) => '★'.repeat(rating) + '☆'.repeat(Math.max(0, 5 - rating))
 const authUserKey = 'brubar-authenticated-user'
-const accountApiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl as accountApiUrl } from './api-url'
 
 // Foto do produto: arquivo local no servidor, fora do banco de dados.
 // O painel só guarda imageUpdatedAt para saber que existe foto e furar cache.
