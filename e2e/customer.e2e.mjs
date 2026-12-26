@@ -48,7 +48,7 @@ test('login: falha de senha e MFA inválido não abrem sessão', async ({ page }
 test('QR: adiciona produtos, envia pedido e acompanha status', async ({ page }) => {
   const menu = { establishment: { name: 'Bar de teste', phone: '00000000', serviceChargeRate: 0.1 }, categories: ['Bebidas'], products: [{ id: 'produto-1', section: 'DRINK', category: 'Bebidas', name: 'Suco', description: '', priceCents: 1000 }] }
   let submitted
-  await page.route('**/api/public/bar-teste/menu', (route) => route.fulfill({ status: 200, json: menu }))
+  await page.route('**/api/public/bar-teste/menu**', (route) => route.fulfill({ status: 200, json: menu }))
   await page.route('**/api/public/bar-teste/orders', async (route) => {
     submitted = route.request().postDataJSON()
     await route.fulfill({ status: 201, json: { orderId: 'pedido-teste' } })
@@ -93,15 +93,18 @@ test('operação local: produto, mesa, cozinha, pagamento e histórico', async (
   await page.getByRole('button', { name: 'Mesas', exact: true }).click()
   await page.getByRole('button', { name: 'Nova mesa' }).first().click()
   await page.getByLabel('Nome da mesa').fill('Mesa teste')
-  await page.getByRole('button', { name: 'Salvar mesa' }).click()
-  await page.getByRole('button', { name: /Mesa teste/ }).click()
+  await page.getByRole('button', { name: 'Salvar mesa e criar QR' }).click()
+  // Salvar abre o QR de atendimento da mesa; fecha para operar.
+  await expect(page.getByRole('dialog', { name: 'QR de atendimento da Mesa teste' })).toBeVisible()
+  await page.getByRole('button', { name: 'Fechar' }).click()
+  await page.getByRole('button', { name: /Mesa teste/ }).first().click()
   await page.getByRole('button', { name: /Prato teste/ }).click()
   await expect(page.getByText('1x Prato teste')).toBeVisible()
   await page.getByRole('button', { name: 'Cozinha', exact: true }).click()
   await page.getByRole('button', { name: 'Começar preparo' }).click()
   await expect(page.getByRole('button', { name: 'Marcar pronto' })).toBeVisible()
   await page.getByRole('navigation', { name: 'Navegação principal' }).getByRole('button', { name: /^Mesas/ }).click()
-  await page.getByRole('button', { name: /Mesa teste/ }).click()
+  await page.getByRole('button', { name: /Mesa teste/ }).first().click()
   await page.getByRole('button', { name: 'Fechar conta' }).click()
   await page.getByRole('button', { name: 'Confirmar pagamento' }).click()
   await page.getByRole('button', { name: 'Agora não' }).click()
