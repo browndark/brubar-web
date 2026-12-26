@@ -12,6 +12,7 @@ dist
 dist-ssr
 *.local
 backups/
+uploads/
 test-results/
 playwright-report/
 .env

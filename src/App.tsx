@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type SubmitEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { Bell, Check, ChevronLeft, Clock3, Coffee, Copy, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, Printer, QrCode, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, WifiOff, X } from 'lucide-react'
+import { Bell, Building2, Check, Database, Palette, ScrollText, ShieldCheck, Users, Wallet, ChevronLeft, Clock3, Coffee, Copy, CreditCard, Crown, History, LayoutGrid, MessageCircle, PackagePlus, Pencil, Plus, Printer, QrCode, ReceiptText, Search, Settings2, ShoppingBag, Utensils, UserRound, WifiOff, X } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { calculateCheckout, formatCurrency } from './domain/finance'
 import { buildPixPayload, normalizePixKey } from './domain/pix'
 import { comandaLabel, effectiveTableId, isKitchenVisible, isOrderOpenForCheckout, isQrOrder, orderSubtotalCents } from './domain/order-display'
+import { groupMenuProducts } from './domain/menu-grouping'
 import { buildDailyHistorySummary, buildHistoryCsv, buildMonthlyHistoryComparison, buildPeriodHistorySummary, createFinancialLedgerSnapshot, historyDate, isHistoricalOrder, isSaleHistoryOrder, localDateKey, normalizeRetentionPolicy, paginateHistory } from './domain/order-history'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
-import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
+import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Employee, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
 import { getLanguage, getLocale, initI18n, setLanguage, type AppLanguage } from './i18n'
+import { formatSystemLogs, installSystemLogCapture, logEvent, SYSTEM_LOG_RETENTION_DAYS } from './system-log'
 import './App.css'
 import './kitchen-drag.css'
 import './settings.css'
@@ -92,6 +94,49 @@ function elapsedLabel(openedAt: string | undefined, now: number) {
 const starsLabel = (rating: number) => '★'.repeat(rating) + '☆'.repeat(Math.max(0, 5 - rating))
 const authUserKey = 'brubar-authenticated-user'
 const accountApiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+
+// Foto do produto: arquivo local no servidor, fora do banco de dados.
+// O painel só guarda imageUpdatedAt para saber que existe foto e furar cache.
+// Foto de perfil do estabelecimento: arquivo local no servidor, fora do banco.
+function establishmentImageUrl(establishment: Establishment) {
+  const slug = localStorage.getItem('brubar-public-slug')
+  if (!slug) return undefined
+  // Sem depender do marcador local: outro dispositivo/navegador pode não ter
+  // logoUpdatedAt ainda, mas a foto está no servidor. Se não houver foto, o
+  // avatar cai para a letra inicial no onError.
+  const version = establishment.appearance?.logoUpdatedAt ?? 'atual'
+  return `${accountApiUrl}/api/public/${encodeURIComponent(slug)}/image?v=${encodeURIComponent(version)}`
+}
+
+function EstablishmentAvatar({ establishment, fallback, className }: { establishment: Establishment; fallback: string; className: string }) {
+  const url = establishmentImageUrl(establishment)
+  const [failedUrl, setFailedUrl] = useState<string | undefined>(undefined)
+  return <div className={className}>{url && failedUrl !== url ? <img src={url} alt="" onError={() => setFailedUrl(url)} /> : fallback}</div>
+}
+
+function productImageUrl(product: Product) {
+  const slug = localStorage.getItem('brubar-public-slug')
+  if (!slug || !product.imageUpdatedAt) return undefined
+  return `${accountApiUrl}/api/public/${encodeURIComponent(slug)}/products/${encodeURIComponent(product.id)}/image?v=${encodeURIComponent(product.imageUpdatedAt)}`
+}
+
+async function compressProductImage(file: File) {
+  const bitmap = await createImageBitmap(file)
+  const scale = Math.min(1, 900 / Math.max(bitmap.width, bitmap.height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('Não foi possível preparar a foto.')
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+  bitmap.close()
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82))
+  if (!blob) throw new Error('Não foi possível preparar a foto.')
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  let binary = ''
+  for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+  return btoa(binary)
+}
 const dayInMilliseconds = 24 * 60 * 60 * 1000
 const featureLabels: Record<string, string> = {
   kitchen: 'Painel da cozinha',
@@ -180,10 +225,12 @@ function App() {
   const [tableFormOpen, setTableFormOpen] = useState(false)
   const [productFormOpen, setProductFormOpen] = useState(false)
   const [editingProduct, setEditingProduct] = useState<Product>()
+  const [newProductCategory, setNewProductCategory] = useState<string>()
   const [query, setQuery] = useState('')
   const [notice, setNotice] = useState('')
   const [authenticatedUser, setAuthenticatedUser] = useState<AdminUser | undefined>(storedUser)
   const [syncState, setSyncState] = useState<'offline' | 'syncing' | 'synced'>('offline')
+  const syncFailureLoggedRef = useRef(false)
   const [hasSyncSession, setHasSyncSession] = useState(hasTenantSession)
   const [subscriptionRestricted, setSubscriptionRestricted] = useState(hasRestrictedSubscription)
   const [accountProfile, setAccountProfile] = useState<AccountProfile>()
@@ -248,9 +295,10 @@ function App() {
     return () => { active = false }
   }, [authenticatedUser])
   useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15000); return () => window.clearInterval(timer) }, [])
+  useEffect(() => { installSystemLogCapture(); logEvent('INFO', 'sistema', 'Brubar aberto neste dispositivo') }, [])
   useEffect(() => {
     if (!isSyncConfigured() || !hasSyncSession) return
-    const runSync = async () => { if (!navigator.onLine) { setSyncState('offline'); return }; setSyncState('syncing'); try { await synchronize(); setSyncState('synced') } catch { setSyncState('offline') } }
+    const runSync = async () => { if (!navigator.onLine) { setSyncState('offline'); return }; setSyncState('syncing'); try { await synchronize(); setSyncState('synced'); if (syncFailureLoggedRef.current) { syncFailureLoggedRef.current = false; logEvent('INFO', 'sync', 'Sincronização voltou a funcionar') } } catch (cause) { setSyncState('offline'); if (!syncFailureLoggedRef.current) { syncFailureLoggedRef.current = true; logEvent('ERROR', 'sync', 'Falha ao sincronizar com o servidor', cause instanceof Error ? cause.message : undefined) } } }
     void runSync(); window.addEventListener('online', runSync); const timer = window.setInterval(() => { if (!document.hidden) void runSync() }, 30000)
     return () => { window.removeEventListener('online', runSync); window.clearInterval(timer) }
   }, [hasSyncSession, subscriptionRestricted])
@@ -404,6 +452,22 @@ function App() {
       setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível atualizar a notificação.')
     }
   }
+  async function clearNotifications() {
+    setNotificationError('')
+    try {
+      await tenantAccountRequest('/api/auth/notifications', { method: 'DELETE' })
+      setNotifications([])
+    } catch (cause) {
+      setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível limpar as notificações.')
+    }
+  }
+
+  function toggleNotificationPanel() {
+    // Abrir a central marca tudo como lido: o número do sino some.
+    if (!notificationPanelOpen && notifications.some((notification) => !notification.readAt)) void markAllNotificationsRead()
+    setNotificationPanelOpen(!notificationPanelOpen)
+  }
+
   async function markAllNotificationsRead() {
     setNotificationError('')
     try {
@@ -414,7 +478,7 @@ function App() {
       setNotificationError(cause instanceof Error ? cause.message : 'Não foi possível marcar as notificações como lidas.')
     }
   }
-  function showNotice(message: string) { setNotice(message); window.setTimeout(() => setNotice(''), 2500) }
+  function showNotice(message: string) { setNotice(message); logEvent(/falha|inválid|não foi|erro/i.test(message) ? 'WARN' : 'INFO', 'operacao', message); window.setTimeout(() => setNotice(''), 2500) }
 
   async function finishSetup(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); const data = new FormData(event.currentTarget); const name = String(data.get('name') ?? '').trim(); const phone = String(data.get('phone') ?? '').trim(); const adminName = String(data.get('adminName') ?? '').trim(); const email = String(data.get('email') ?? '').trim(); const password = String(data.get('password') ?? '')
@@ -450,12 +514,26 @@ function App() {
     setSelectedTableId(table.id); setCheckoutOpen(false); setView('tables')
   }
 
+  async function assignServer(serverName: string) {
+    if (!selectedTable) return
+    const name = serverName.trim() || undefined
+    const updatedTable = { ...selectedTable, attendantName: name }
+    await db.venueTables.put(updatedTable)
+    await enqueueSync('VenueTable', updatedTable.id, 'UPDATE', updatedTable)
+    for (const order of tableComandas) {
+      const changed = stampOrder({ ...order, serverName: name })
+      await db.orders.put(changed)
+      await enqueueSync('Order', order.id, 'UPDATE', changed)
+    }
+    showNotice(name ? `${name} está atendendo a ${selectedTable.name}.` : `Funcionário removido da ${selectedTable.name}.`)
+  }
+
   async function newSalonComanda() {
     if (!selectedTable) return
     const existing = tableComandas.find((item) => !isQrOrder(item))
     if (existing) { setSelectedOrderId(existing.id); return }
     const openedAt = selectedTable.openedAt ?? new Date().toISOString()
-    const order = stampOrder({ id: makeId('order'), tableId: selectedTable.id, attendantName: 'Administrador', items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order)
+    const order = stampOrder({ id: makeId('order'), tableId: selectedTable.id, attendantName: 'Administrador', serverName: selectedTable.attendantName && selectedTable.attendantName !== 'Administrador' ? selectedTable.attendantName : undefined, items: [], openedAt: new Date().toISOString(), discountCents: 0, serviceChargeRate: establishment?.serviceChargeRate ?? 0.1, status: 'OPEN', productionStatus: 'RECEIVED' } as Order)
     await db.transaction('rw', db.orders, db.venueTables, db.syncQueue, async () => {
       await db.orders.add(order)
       await db.venueTables.update(selectedTable.id, { status: 'OCCUPIED', openedAt })
@@ -473,11 +551,71 @@ function App() {
 
   async function saveProduct(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); const form = event.currentTarget; const data = new FormData(form); const name = String(data.get('name') ?? '').trim(); const priceCents = parsePriceCents(String(data.get('price') ?? '')); if (!name || !priceCents) return
-    const now = new Date().toISOString(); const product: Product = { id: editingProduct?.id ?? makeId('product'), section: String(data.get('section')) as Product['section'], category: String(data.get('category') ?? '').trim() || 'Geral', name, description: String(data.get('description') ?? '').trim(), priceCents, favorite: false, active: true, createdAt: editingProduct?.createdAt ?? now, updatedAt: now }
-    await db.products.put(product); await enqueueSync('Product', product.id, editingProduct ? 'UPDATE' : 'CREATE', product); form.reset(); setEditingProduct(undefined); setProductFormOpen(false); showNotice(`${name} salvo no cardápio`)
+    const now = new Date().toISOString()
+    const imageFile = data.get('image')
+    const removeImage = data.get('removeImage') === 'on'
+    const product: Product = { id: editingProduct?.id ?? makeId('product'), section: editingProduct?.section ?? 'FOOD', category: String(data.get('category') ?? '').trim() || 'Geral', name, description: String(data.get('description') ?? '').trim(), priceCents, favorite: editingProduct?.favorite ?? false, active: editingProduct?.active ?? true, createdAt: editingProduct?.createdAt ?? now, updatedAt: now, imageUpdatedAt: removeImage ? undefined : editingProduct?.imageUpdatedAt }
+    await db.products.put(product); await enqueueSync('Product', product.id, editingProduct ? 'UPDATE' : 'CREATE', product)
+    if (establishment && !(establishment.appearance?.menuCategories ?? []).some((category) => category.toLocaleLowerCase('pt-BR') === product.category.toLocaleLowerCase('pt-BR'))) {
+      await saveMenuCategories([...(establishment.appearance?.menuCategories ?? []), product.category])
+    }
+    form.reset(); setEditingProduct(undefined); setNewProductCategory(undefined); setProductFormOpen(false)
+    const hasNewImage = imageFile instanceof File && imageFile.size > 0
+    if ((hasNewImage || removeImage) && isSyncConfigured() && hasSyncSession) {
+      try {
+        await synchronize()
+        if (hasNewImage) {
+          const imageBase64 = await compressProductImage(imageFile as File)
+          await tenantAccountRequest(`/api/products/${encodeURIComponent(product.id)}/image`, { method: 'PUT', body: JSON.stringify({ imageBase64 }) })
+          const withImage = { ...product, imageUpdatedAt: new Date().toISOString() }
+          await db.products.put(withImage); await enqueueSync('Product', product.id, 'UPDATE', withImage); void synchronize().catch(() => undefined)
+          showNotice(`${name} salvo no cardápio, com foto`)
+          return
+        }
+        await tenantAccountRequest(`/api/products/${encodeURIComponent(product.id)}/image`, { method: 'DELETE' })
+        showNotice(`${name} salvo no cardápio, sem foto`)
+        return
+      } catch (cause) {
+        showNotice(cause instanceof Error ? `${name} salvo, mas a foto falhou: ${cause.message}` : `${name} salvo, mas a foto falhou`)
+        return
+      }
+    }
+    showNotice(hasNewImage ? `${name} salvo. Entre na conta online para enviar a foto.` : `${name} salvo no cardápio`)
   }
 
   async function toggleProduct(product: Product) { const updated = { ...product, active: !product.active, updatedAt: new Date().toISOString() }; await db.products.put(updated); await enqueueSync('Product', product.id, 'UPDATE', updated); showNotice(updated.active ? 'Produto ativado' : 'Produto desativado') }
+  const menuCategories = establishment?.appearance?.menuCategories ?? [...new Set(products.map((item) => item.category.trim()).filter(Boolean))]
+  async function saveMenuCategories(categories: string[]) {
+    if (!establishment) return
+    const updated = { ...establishment, appearance: { theme: 'light' as const, contrast: 'standard' as const, brightness: 100, ...establishment.appearance, menuCategories: categories } }
+    await db.settings.put(updated); await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+  }
+  async function addMenuCategory(name: string) {
+    const category = name.trim()
+    if (!category) return
+    if (menuCategories.some((item) => item.toLocaleLowerCase('pt-BR') === category.toLocaleLowerCase('pt-BR'))) { showNotice(`A categoria ${category} já existe`); return }
+    await saveMenuCategories([...menuCategories, category]); showNotice(`Categoria ${category} criada. Cadastre os itens nela.`)
+  }
+  async function renameMenuCategory(current: string, next: string) {
+    const category = next.trim()
+    if (!category || category === current) return
+    if (menuCategories.some((item) => item !== current && item.toLocaleLowerCase('pt-BR') === category.toLocaleLowerCase('pt-BR'))) { showNotice(`A categoria ${category} já existe`); return }
+    for (const product of products.filter((item) => item.category.trim().toLocaleLowerCase('pt-BR') === current.toLocaleLowerCase('pt-BR'))) {
+      const updated = { ...product, category, updatedAt: new Date().toISOString() }
+      await db.products.put(updated); await enqueueSync('Product', product.id, 'UPDATE', updated)
+    }
+    await saveMenuCategories(menuCategories.map((item) => item === current ? category : item)); showNotice(`Categoria renomeada para ${category}`)
+  }
+  async function deleteMenuCategory(category: string) {
+    if (products.some((item) => item.category.trim().toLocaleLowerCase('pt-BR') === category.toLocaleLowerCase('pt-BR'))) { showNotice(`A categoria ${category} tem itens. Mova ou desative os itens antes de excluir.`); return }
+    await saveMenuCategories(menuCategories.filter((item) => item !== category)); showNotice(`Categoria ${category} excluída`)
+  }
+  async function moveMenuCategory(category: string, direction: -1 | 1) {
+    const index = menuCategories.indexOf(category); const target = index + direction
+    if (index < 0 || target < 0 || target >= menuCategories.length) return
+    const next = [...menuCategories]; [next[index], next[target]] = [next[target], next[index]]
+    await saveMenuCategories(next)
+  }
   async function updateComandaItems(items: Order['items']) {
     if (!activeOrder) return
     const updatedOrder = stampOrder({ ...activeOrder, tableId: effectiveTableId(activeOrder), items, totalCents: orderSubtotalCents({ items, discountCents: activeOrder.discountCents }), productionStatus: activeOrder.productionStatus === 'COMPLETED' ? 'RECEIVED' as const : activeOrder.productionStatus, closedAt: undefined })
@@ -639,7 +777,10 @@ function App() {
     const pixKeyRaw = String(data.get('pixKey') ?? '').trim()
     const pixKey = pixKeyRaw ? normalizePixKey(pixKeyRaw) : undefined
     if (pixKeyRaw && !pixKey) { showNotice('Chave Pix inválida. Use CPF, CNPJ, e-mail, telefone com DDD ou chave aleatória.'); return }
-    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined }
+    const employeeNames = data.getAll('employeeName').map((value) => String(value).trim())
+    const employeeRoles = data.getAll('employeeRole').map((value) => String(value).trim())
+    const savedEmployees: Employee[] = employeeNames.flatMap((name, index) => name ? [{ id: establishment.appearance?.employees?.find((employee) => employee.name.toLowerCase() === name.toLowerCase())?.id ?? makeId('employee'), name, role: employeeRoles[index] || undefined, active: true }] : [])
+    const appearance: AppearanceSettings = { theme: String(data.get('theme')) as AppearanceSettings['theme'], contrast: String(data.get('contrast')) as AppearanceSettings['contrast'], brightness: Math.min(100, Math.max(50, Number(data.get('brightness')) || 100)), pixKey: pixKey ?? undefined, pixReceiverName: String(data.get('pixReceiverName') ?? '').trim() || undefined, pixCity: String(data.get('pixCity') ?? '').trim() || undefined, employees: data.has('employeeSection') ? savedEmployees : establishment.appearance?.employees, menuCategories: establishment.appearance?.menuCategories, logoUpdatedAt: establishment.appearance?.logoUpdatedAt }
     const currentPix = establishment.appearance
     const pixChanged = (appearance.pixKey ?? '') !== (currentPix?.pixKey ?? '') || (appearance.pixReceiverName ?? '') !== (currentPix?.pixReceiverName ?? '') || (appearance.pixCity ?? '') !== (currentPix?.pixCity ?? '')
     if (pixChanged && !pixPasswordConfirmed) { setPixPasswordError(''); setPixPasswordPrompt(entries); return }
@@ -769,14 +910,19 @@ function App() {
     || cachedEntitlements?.features.sales_reports === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
     || accountProfile?.tenant.planName === 'Premium'
+  const teamAvailable = accountProfile?.entitlements.features.team_permissions === 'AVAILABLE'
+    || cachedEntitlements?.features.team_permissions === 'AVAILABLE'
+    || accountProfile?.tenant.planName === 'Pro'
+    || accountProfile?.tenant.planName === 'Premium'
+  const employees = (establishment.appearance?.employees ?? []).filter((employee) => employee.active)
   return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${Math.min(100, Math.max(50, establishment.appearance?.brightness ?? 100)) / 100}` } as CSSProperties}>
     <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
     <main className="main-content">
       <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}{blockedSyncCount > 0 && <strong className="sync-pending-count sync-blocked">{blockedSyncCount} bloqueada(s)</strong>}{conflictCount > 0 && <button type="button" className="sync-pending-count sync-conflict sync-recovery-button" onClick={() => void resolveLocalConflicts()}>{conflictCount} conflito(s) · manter local</button>}</div>
         {profileAvailable && <div className="notification-control">
-          <button type="button" className="notification-trigger" aria-label={`Notificações${unreadNotifications ? `: ${unreadNotifications} não lidas` : ''}`} aria-expanded={notificationPanelOpen} onClick={() => setNotificationPanelOpen((open) => !open)}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</button>
+          <button type="button" className="notification-trigger" aria-label={`Notificações${unreadNotifications ? `: ${unreadNotifications} não lidas` : ''}`} aria-expanded={notificationPanelOpen} onClick={toggleNotificationPanel}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</button>
           {notificationPanelOpen && <section className="notification-panel" aria-label="Central de notificações">
-            <header><div><strong>Notificações</strong><span>{unreadNotifications} não lida(s)</span></div>{unreadNotifications > 0 && <button type="button" onClick={() => void markAllNotificationsRead()}>Marcar todas como lidas</button>}</header>
+            <header><div><strong>Notificações</strong><span>{unreadNotifications} não lida(s)</span></div>{notifications.length > 0 && <button type="button" onClick={() => void clearNotifications()}>Limpar todas</button>}</header>
             {notificationError && <p className="notification-error" role="alert">{notificationError}</p>}
             {!notifications.length && !notificationError && <p className="notification-empty">Você não tem notificações.</p>}
             <div className="notification-list">{notifications.map((notification) => <article className={!notification.readAt ? 'is-unread' : ''} key={notification.id}>
@@ -786,20 +932,20 @@ function App() {
             </article>)}</div>
           </section>}
         </div>}
-        <div className="mini-avatar">{authenticatedUser.name.slice(0, 1).toUpperCase()}</div></div></header>
+        <EstablishmentAvatar className="mini-avatar" establishment={establishment} fallback={authenticatedUser.name.slice(0, 1).toUpperCase()} /></div></header>
       {accountProfile?.tenant.billingAlertMessage && <section className="billing-alert-banner" role="alert"><div><strong>Aviso de cobrança</strong><span>{accountProfile.tenant.billingAlertMessage}</span></div><small>Enviado em {accountProfile.tenant.billingAlertCreatedAt ? new Date(accountProfile.tenant.billingAlertCreatedAt).toLocaleString(getLocale()) : 'data não informada'} · Para dúvidas, fale com o Brubar.</small></section>}
       {view === 'tables' && <TablesView tables={tables} activeOrders={activeOrders} orders={orders} checkoutOrders={checkoutOrders} clock={clock} onNew={() => setTableFormOpen(true)} onOpen={openTable} onQr={setQrTable} />}
       {view === 'orders' && <OrdersView orders={orders} tables={tables} payments={payments} onOpen={openTable} />}
-      {view === 'menu' && <MenuView products={products} query={query} onQuery={setQuery} onNew={() => { setEditingProduct(undefined); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} />}
+      {view === 'menu' && <MenuView products={products} categories={menuCategories} query={query} onQuery={setQuery} onNew={(category) => { setEditingProduct(undefined); setNewProductCategory(category); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} onAddCategory={(name) => void addMenuCategory(name)} onRenameCategory={(current, next) => void renameMenuCategory(current, next)} onDeleteCategory={(category) => void deleteMenuCategory(category)} onMoveCategory={(category, direction) => void moveMenuCategory(category, direction)} />}
       {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
       {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} />}
       {view === 'support' && <SupportTickets />}
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
-      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
+      {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} establishment={establishment} teamAvailable={teamAvailable} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
     </main>
-    {activeOrder && selectedTable && view === 'tables' && <OrderDrawer table={selectedTable} comandas={tableComandas} activeOrder={activeOrder} products={activeProducts} totalCents={totals?.totalCents ?? 0} clock={clock} onSelectOrder={setSelectedOrderId} onNewSalon={() => void newSalonComanda()} onQr={() => setQrTable(selectedTable)} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => { setSelectedTableId(undefined); setSelectedOrderId(undefined) }} onCheckout={() => setCheckoutOpen(true)} />}
+    {activeOrder && selectedTable && view === 'tables' && <OrderDrawer table={selectedTable} comandas={tableComandas} activeOrder={activeOrder} employees={employees} teamAvailable={teamAvailable} onAssignServer={(name) => void assignServer(name)} products={activeProducts} totalCents={totals?.totalCents ?? 0} clock={clock} onSelectOrder={setSelectedOrderId} onNewSalon={() => void newSalonComanda()} onQr={() => setQrTable(selectedTable)} onQuery={setQuery} query={query} onAdd={addProduct} onQuantity={changeQuantity} onClose={() => { setSelectedTableId(undefined); setSelectedOrderId(undefined) }} onCheckout={() => setCheckoutOpen(true)} />}
     {tableFormOpen && <TableModal onClose={() => setTableFormOpen(false)} onSubmit={addTable} />}
-    {productFormOpen && <ProductModal product={editingProduct} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined) }} onSubmit={saveProduct} />}
+    {productFormOpen && <ProductModal product={editingProduct} categories={menuCategories} defaultCategory={newProductCategory} onClose={() => { setProductFormOpen(false); setEditingProduct(undefined); setNewProductCategory(undefined) }} onSubmit={saveProduct} />}
     {checkoutOpen && activeOrder && <CheckoutModal order={activeOrder} establishment={establishment} tableName={selectedTable?.name} totalCents={totals?.totalCents ?? 0} onClose={() => setCheckoutOpen(false)} onConfirm={(payment) => void closeOrder(payment)} />}
     {qrTable && <TableQrModal table={tables.find((item) => item.id === qrTable.id) ?? qrTable} comandas={checkoutOrders.filter((order) => effectiveTableId(order) === qrTable.id)} clock={clock} onClose={() => setQrTable(undefined)} />}
     {upgradeFeatureModal && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUpgradeFeatureModal(undefined) }}>
@@ -854,7 +1000,7 @@ function Sidebar({ view, setView, establishment, user, activeOrders, supportAvai
       {profileAvailable && item('profile', 'Minha assinatura', <UserRound size={19} />)}
       {!restricted && <button className={`nav-item ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings2 size={19} /> Configurações</button>}
       <button className="nav-item logout-button" onClick={onLogout}><ChevronLeft size={17} /> Sair</button>
-      <div className="profile"><div className="avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><strong>{user.name}</strong><span>{establishment.name}</span></div></div>
+      <div className="profile"><EstablishmentAvatar className="avatar" establishment={establishment} fallback={user.name.slice(0, 1).toUpperCase()} /><div><strong>{user.name}</strong><span>{establishment.name}</span></div></div>
     </div>
   </aside>
 }
@@ -880,6 +1026,7 @@ function TablesView({ tables, activeOrders, orders, checkoutOrders, clock, onNew
     <section className="table-grid">
       {tables.map((table) => {
         const comandas = checkoutOrders.filter((order) => effectiveTableId(order) === table.id)
+        const visibleCount = comandas.filter((order) => order.items.length > 0).length || comandas.length
         const total = comandas.reduce((sum, order) => sum + orderSubtotalCents(order), 0)
         const inService = comandas.length > 0
         return <article key={table.id} className={`table-card ${inService ? 'occupied' : table.status.toLowerCase()}`}>
@@ -888,7 +1035,7 @@ function TablesView({ tables, activeOrders, orders, checkoutOrders, clock, onNew
             <strong>{table.name}</strong>
             <span className="table-total">{inService ? formatCurrency(total) : statusLabel[table.status === 'CLOSED' ? 'FREE' : table.status]}</span>
             {inService
-              ? <span className="table-meta"><span><Clock3 size={12} /> desde {formatTime(table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0])} · {elapsedLabel(table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0], clock)}</span><span>{comandas.length} comanda(s)</span></span>
+              ? <span className="table-meta"><span><Clock3 size={12} /> desde {formatTime(table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0])} · {elapsedLabel(table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0], clock)}</span><span>{visibleCount} comanda(s)</span></span>
               : <span className="table-meta"><span>Sem atendimento</span><span>QR pronto</span></span>}
           </button>
           <button type="button" className="table-qr-button" onClick={() => onQr(table)} aria-label={`QR de atendimento da ${table.name}`}><QrCode size={15} /> QR da mesa</button>
@@ -902,11 +1049,12 @@ function TablesView({ tables, activeOrders, orders, checkoutOrders, clock, onNew
 function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tables: VenueTable[]; payments: Payment[]; onOpen: (table: VenueTable, orderId?: string) => void }) {
   const reviews = useLiveQuery(() => db.reviews.toArray(), []) ?? []
   const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
+  const visibleOrders = orders.filter((order) => order.items.length > 0 || order.status === 'PAID')
   return <section className="module-page">
     <div className="module-toolbar"><div><p className="eyebrow">HISTÓRICO OPERACIONAL</p><h2>Pedidos e vendas</h2><p>Cada comanda é separada por mesa e cliente. Pedidos concluídos e cancelados continuam no histórico para conferência.</p></div></div>
-    {orders.length === 0
+    {visibleOrders.length === 0
       ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido ainda" text="Abra uma mesa ou receba um pedido pelo QR da mesa." />
-      : <div className="orders-list">{orders.map((order) => {
+      : <div className="orders-list">{visibleOrders.map((order) => {
         const payment = payments.find((item) => item.orderId === order.id)
         const review = reviews.find((item) => item.orderId === order.id)
         const table = tables.find((item) => item.id === effectiveTableId(order))
@@ -932,7 +1080,7 @@ function OrdersView({ orders, tables, payments, onOpen }: { orders: Order[]; tab
 }
 
 function HistoryView({ establishment, orders, tables, payments }: { establishment: Establishment; orders: Order[]; tables: VenueTable[]; payments: Payment[] }) {
-  const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
+    const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
   const reviews = useLiveQuery(() => db.reviews.toArray(), []) ?? []
   const reviewByOrder = new Map(reviews.map((review) => [review.orderId, review]))
   const retentionPolicy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
@@ -946,6 +1094,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
   const [paymentFilter, setPaymentFilter] = useState('TODOS')
   const [page, setPage] = useState(1)
   const [comparisonYear, setComparisonYear] = useState(new Date().getFullYear())
+  const [detailOrder, setDetailOrder] = useState<Order>()
   const summary = buildDailyHistorySummary(orders, selectedDate)
   const methodLabel: Record<PaymentMethod, string> = { PIX: 'PIX', CASH: 'Dinheiro', DEBIT: 'Débito', CREDIT: 'Crédito', OTHER: 'Outro' }
   const dateLabel = selectedDate ? new Date(`${selectedDate}T12:00:00`).toLocaleDateString(getLocale(), { dateStyle: 'long' }) : ''
@@ -955,7 +1104,8 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
     const table = tables.find((item) => item.id === effectiveTableId(order))
     const payment = paymentByOrder.get(order.id)
     const review = reviewByOrder.get(order.id)
-    const haystack = `${order.attendantName} ${table?.name ?? ''} ${review?.comment ?? ''} ${review ? `${review.rating} estrelas avaliação` : ''}`.toLowerCase()
+    const fullOrder = orders.find((item) => item.id === order.id)
+    const haystack = `${order.attendantName} ${fullOrder?.serverName ?? ''} ${table?.name ?? ''} ${fullOrder?.items.map((item) => item.name).join(' ') ?? ''} ${review?.comment ?? ''} ${review ? `${review.rating} estrelas avaliação` : ''}`.toLowerCase()
     if (search.trim() && !haystack.includes(search.trim().toLowerCase())) return false
     if (statusFilter !== 'TODOS' && !(statusFilter === 'PAGO' ? order.status === 'PAID' : statusFilter === 'CANCELADO' ? order.status === 'CANCELED' || order.productionStatus === 'CANCELED' : order.productionStatus === statusFilter)) return false
     if (paymentFilter !== 'TODOS' && (order.paymentMethod ?? payment?.method) !== paymentFilter) return false
@@ -1009,7 +1159,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
         ? <EmptyState icon={<ReceiptText size={30} />} title="Nenhum pedido neste período" text={`Escolha uma data dentro da janela operacional de ${retentionPolicy.operationalDays} dias.`} />
         : <div className="history-table-wrap">
           <table className="history-table">
-            <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th><th>Avaliação do cliente</th></tr></thead>
+            <thead><tr><th>Horário</th><th>Mesa/cliente</th><th>Itens</th><th>Status</th><th>Pagamento</th><th>Total</th><th>Avaliação do cliente</th><th>Detalhes</th></tr></thead>
             <tbody>{paginated.items.map((order) => {
               const payment = paymentByOrder.get(order.id)
               const table = tables.find((item) => item.id === effectiveTableId(order))
@@ -1026,6 +1176,7 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
                 <td>{paymentMethod ? methodLabel[paymentMethod as PaymentMethod] ?? paymentMethod : '—'}</td>
                 <td>{formatCurrency(amount)}</td>
                 <td>{review ? <div className="history-review"><strong>{starsLabel(review.rating)} {review.rating}/5</strong><span>{review.comment ? `“${review.comment}”` : 'Sem comentário'}</span><small>{new Date(review.createdAt).toLocaleString(getLocale())}</small></div> : '—'}</td>
+                <td><button type="button" className="secondary-action history-detail-button" onClick={() => setDetailOrder(orders.find((item) => item.id === order.id))}>Detalhes</button></td>
               </tr>
             })}</tbody>
           </table>
@@ -1033,10 +1184,91 @@ function HistoryView({ establishment, orders, tables, payments }: { establishmen
       <div className="history-pagination"><button type="button" disabled={paginated.page <= 1} onClick={() => setPage(paginated.page - 1)}>Anterior</button><span>Página {paginated.page} de {paginated.totalPages} · {paginated.total} registro(s)</span><button type="button" disabled={paginated.page >= paginated.totalPages} onClick={() => setPage(paginated.page + 1)}>Próxima</button></div>
       <p className="history-retention-note">Após {retentionPolicy.operationalDays} dias, a rotina substitui nomes e remove comentários de avaliações em pedidos elegíveis. Itens e registros financeiros permanecem preservados; outras cópias podem conter dados pessoais.</p>
     </div>
+    {detailOrder && (() => {
+      const table = tables.find((item) => item.id === effectiveTableId(detailOrder))
+      const payment = paymentByOrder.get(detailOrder.id)
+      const review = reviewByOrder.get(detailOrder.id)
+      const subtotal = detailOrder.items.reduce((sum, item) => sum + item.quantity * item.priceCents, 0)
+      const total = detailOrder.totalCents ?? subtotal
+      const service = Math.max(0, total - subtotal + detailOrder.discountCents)
+      const server = detailOrder.serverName ?? (table?.attendantName && table.attendantName !== 'Administrador' && table.attendantName !== detailOrder.attendantName ? table.attendantName : undefined)
+      return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetailOrder(undefined) }}>
+        <section className="history-detail-modal" role="dialog" aria-modal="true" aria-label="Detalhes do pedido">
+          <div className="modal-header"><div><p className="eyebrow">DETALHES DO ATENDIMENTO</p><h2>{table?.name ?? 'Pedido'} · {comandaLabel(detailOrder)}</h2></div><button className="icon-button" type="button" onClick={() => setDetailOrder(undefined)} aria-label="Fechar detalhes"><X size={19} /></button></div>
+          <dl className="history-detail-grid">
+            <div><dt>Cliente</dt><dd>{isQrOrder(detailOrder) ? detailOrder.attendantName : 'Salão'}</dd></div>
+            <div><dt>Funcionário que atendeu</dt><dd>{server ?? 'Não registrado'}</dd></div>
+            <div><dt>Abertura</dt><dd>{new Date(detailOrder.openedAt).toLocaleString(getLocale())}</dd></div>
+            <div><dt>Fechamento</dt><dd>{detailOrder.closedAt ? new Date(detailOrder.closedAt).toLocaleString(getLocale()) : '—'}</dd></div>
+            <div><dt>Pagamento</dt><dd>{(detailOrder.paymentMethod ?? payment?.method) ? methodLabel[(detailOrder.paymentMethod ?? payment?.method) as PaymentMethod] ?? detailOrder.paymentMethod ?? payment?.method : '—'}</dd></div>
+            <div><dt>Origem</dt><dd>{isQrOrder(detailOrder) ? 'QR Code da mesa' : 'Lançado no salão'}</dd></div>
+          </dl>
+          <h3>O que o cliente pediu</h3>
+          {detailOrder.items.length ? <ul className="history-detail-items">{detailOrder.items.map((item) => <li key={item.id}><span>{item.quantity}x {item.name}{item.notes ? <small>{item.notes}</small> : null}</span><b>{formatCurrency(item.quantity * item.priceCents)}</b></li>)}</ul> : <p>Nenhum item registrado.</p>}
+          <dl className="history-detail-totals">
+            <div><dt>Subtotal</dt><dd>{formatCurrency(subtotal)}</dd></div>
+            {detailOrder.discountCents > 0 && <div><dt>Desconto</dt><dd>-{formatCurrency(detailOrder.discountCents)}</dd></div>}
+            <div><dt>Taxa de serviço</dt><dd>{formatCurrency(service)}</dd></div>
+            <div className="grand-total"><dt>Total</dt><dd>{formatCurrency(total)}</dd></div>
+          </dl>
+          {review && <p className="history-detail-review">Avaliação do cliente: <b>{starsLabel(review.rating)} {review.rating}/5</b>{review.comment ? ` — “${review.comment}”` : ''}</p>}
+        </section>
+      </div>
+    })()}
   </section>
 }
 
-function MenuView({ products, query, onQuery, onNew, onEdit, onToggle }: { products: Product[]; query: string; onQuery: (value: string) => void; onNew: () => void; onEdit: (product: Product) => void; onToggle: (product: Product) => void }) { const [section, setSection] = useState<Product['section']>('FOOD'); const shown = products.filter((product) => product.section === section && product.name.toLowerCase().includes(query.toLowerCase())); return <section className="module-page"><div className="module-toolbar"><div><p className="eyebrow">CADASTRO DO CARDÁPIO</p><h2>Produtos</h2><p>Cadastre livremente comidas, bebidas e preços do seu estabelecimento.</p></div><button className="primary-button" onClick={onNew}><PackagePlus size={18} /> Novo produto</button></div><div className="menu-controls"><div className="section-tabs"><button className={section === 'FOOD' ? 'selected' : ''} onClick={() => setSection('FOOD')}><Utensils size={16} /> Comidas</button><button className={section === 'DRINK' ? 'selected' : ''} onClick={() => setSection('DRINK')}><Coffee size={16} /> Bebidas</button></div><div className="menu-search"><Search size={16} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Buscar produto" /></div></div>{shown.length === 0 ? <EmptyState icon={<PackagePlus size={30} />} title={`Nenhuma ${section === 'FOOD' ? 'comida' : 'bebida'} cadastrada`} text="Use Novo produto para cadastrar o primeiro item." /> : <div className="product-grid">{shown.map((product) => <article className={`catalog-card ${product.active ? '' : 'inactive'}`} key={product.id}><div className="catalog-symbol">{section === 'FOOD' ? <Utensils size={21} /> : <Coffee size={21} />}</div><div className="catalog-copy"><span>{product.category}</span><strong>{product.name}</strong><small>{product.description || 'Sem descrição'}</small></div><b>{formatCurrency(product.priceCents)}</b><div className="catalog-actions"><button title="Editar produto" onClick={() => onEdit(product)}><Pencil size={15} /></button><button title={product.active ? 'Desativar produto' : 'Ativar produto'} onClick={() => onToggle(product)}>{product.active ? <X size={15} /> : <Check size={15} />}</button></div></article>)}</div>}</section> }
+function MenuView({ products, categories, query, onQuery, onNew, onEdit, onToggle, onAddCategory, onRenameCategory, onDeleteCategory, onMoveCategory }: { products: Product[]; categories: string[]; query: string; onQuery: (value: string) => void; onNew: (category?: string) => void; onEdit: (product: Product) => void; onToggle: (product: Product) => void; onAddCategory: (name: string) => void; onRenameCategory: (current: string, next: string) => void; onDeleteCategory: (category: string) => void; onMoveCategory: (category: string, direction: -1 | 1) => void }) {
+  const [newCategory, setNewCategory] = useState('')
+  const [renaming, setRenaming] = useState<string>()
+  const [renameValue, setRenameValue] = useState('')
+  const searching = query.trim().length > 0
+  const shown = products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase()) || product.category.toLowerCase().includes(query.toLowerCase()))
+  const groups = groupMenuProducts(shown, categories).filter((group) => !searching || group.products.length > 0)
+  return <section className="module-page">
+    <div className="module-toolbar"><div><p className="eyebrow">CADASTRO DO CARDÁPIO</p><h2>Cardápio por categorias</h2><p>Você cria as categorias do seu estabelecimento — Petiscos, Frios, Bebidas, o que quiser — e cadastra os itens dentro de cada uma, com foto. É esse cardápio, nessa ordem, que o cliente vê ao escanear o QR da mesa.</p></div><button className="primary-button" onClick={() => onNew()}><PackagePlus size={18} /> Novo produto</button></div>
+    <div className="menu-controls">
+      <form className="new-category-form" onSubmit={(event) => { event.preventDefault(); onAddCategory(newCategory); setNewCategory('') }}>
+        <input value={newCategory} onChange={(event) => setNewCategory(event.target.value)} placeholder="Nova categoria. Ex.: Frios" maxLength={60} aria-label="Nome da nova categoria" />
+        <button type="submit" className="small-action">Criar categoria</button>
+      </form>
+      <div className="menu-search"><Search size={16} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Buscar produto ou categoria" /></div>
+    </div>
+    {groups.length === 0
+      ? <EmptyState icon={<PackagePlus size={30} />} title="Nenhuma categoria ainda" text="Crie a primeira categoria acima, por exemplo Petiscos, e cadastre os itens nela." />
+      : groups.map((group, index) => <div className="menu-category" key={group.category}>
+          <div className="menu-category-head">
+            {renaming === group.category
+              ? <form className="rename-category-form" onSubmit={(event) => { event.preventDefault(); onRenameCategory(group.category, renameValue); setRenaming(undefined) }}>
+                  <input value={renameValue} onChange={(event) => setRenameValue(event.target.value)} maxLength={60} autoFocus aria-label="Novo nome da categoria" />
+                  <button type="submit" className="small-action">Salvar</button>
+                  <button type="button" className="small-action" onClick={() => setRenaming(undefined)}>Cancelar</button>
+                </form>
+              : <>
+                  <h3 className="menu-category-title">{group.category} <span>{group.products.length}</span></h3>
+                  <div className="menu-category-actions">
+                    <button type="button" className="small-action" onClick={() => onNew(group.category)}>Adicionar item</button>
+                    <button type="button" title="Mover categoria para cima" aria-label={`Mover ${group.category} para cima`} disabled={index === 0} onClick={() => onMoveCategory(group.category, -1)}>↑</button>
+                    <button type="button" title="Mover categoria para baixo" aria-label={`Mover ${group.category} para baixo`} disabled={index === groups.length - 1} onClick={() => onMoveCategory(group.category, 1)}>↓</button>
+                    <button type="button" title="Renomear categoria" aria-label={`Renomear ${group.category}`} onClick={() => { setRenaming(group.category); setRenameValue(group.category) }}><Pencil size={14} /></button>
+                    <button type="button" title="Excluir categoria" aria-label={`Excluir ${group.category}`} onClick={() => onDeleteCategory(group.category)}><X size={14} /></button>
+                  </div>
+                </>}
+          </div>
+          {group.products.length === 0
+            ? <p className="menu-category-empty">Nenhum item nesta categoria ainda. Use Adicionar item para cadastrar o primeiro.</p>
+            : <div className="product-grid">{group.products.map((product) => {
+                const imageUrl = productImageUrl(product)
+                return <article className={`catalog-card ${product.active ? '' : 'inactive'}`} key={product.id}>
+                  {imageUrl ? <img className="catalog-photo" src={imageUrl} alt={product.name} loading="lazy" /> : <div className="catalog-symbol"><Utensils size={21} /></div>}
+                  <div className="catalog-copy"><strong>{product.name}</strong><small>{product.description || 'Sem descrição'}</small></div>
+                  <b>{formatCurrency(product.priceCents)}</b>
+                  <div className="catalog-actions"><button title="Editar produto" onClick={() => onEdit(product)}><Pencil size={15} /></button><button title={product.active ? 'Desativar produto' : 'Ativar produto'} onClick={() => onToggle(product)}>{product.active ? <X size={15} /> : <Check size={15} />}</button></div>
+                </article>
+              })}</div>}
+        </div>)}
+  </section>
+}
 
 function KitchenView({ orders, tables, onStatus, onArchive }: { orders: Order[]; tables: VenueTable[]; onStatus: (order: Order, status: ProductionStatus) => void; onArchive: (order: Order) => void }) {
   const draggedOrderId = useRef<string | undefined>(undefined)
@@ -1266,25 +1498,85 @@ function BrandIntro({ onComplete }: { onComplete: () => void }) {
   </main>
 }
 
-function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRetrySync }: { establishment: Establishment; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void; onRetrySync: () => void }) {
+function SettingsView({ establishment, teamAvailable, onSubmit, onClearCache, onResetData, onRetrySync }: { establishment: Establishment; teamAvailable: boolean; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void; onClearCache: () => void; onResetData: () => void; onRetrySync: () => void }) {
   const appearance = establishment.appearance ?? { theme: 'light', contrast: 'standard', brightness: 100 }
+  const [settingsSection, setSettingsSection] = useState<'geral' | 'pix' | 'funcionarios' | 'aparencia' | 'retencao' | 'dados' | 'logs'>('geral')
+  const settingsCategories = [
+    { id: 'geral' as const, label: 'Geral', icon: Building2 },
+    { id: 'pix' as const, label: 'Recebimento por Pix', icon: Wallet },
+    { id: 'funcionarios' as const, label: 'Funcionários', icon: Users },
+    { id: 'aparencia' as const, label: 'Aparência', icon: Palette },
+    { id: 'retencao' as const, label: 'Retenção', icon: ShieldCheck },
+    { id: 'dados' as const, label: 'Dados do dispositivo', icon: Database },
+    { id: 'logs' as const, label: 'Logs do sistema', icon: ScrollText },
+  ]
+  const [employeeRows, setEmployeeRows] = useState<Array<{ name: string; role: string }>>(() => (appearance.employees ?? []).map((employee) => ({ name: employee.name, role: employee.role ?? '' })))
+  const [logoBusy, setLogoBusy] = useState(false)
+  const [logoMessage, setLogoMessage] = useState('')
+  async function saveLogoUpdatedAt(logoUpdatedAt: string | undefined) {
+    const updated = { ...establishment, appearance: { theme: 'light' as const, contrast: 'standard' as const, brightness: 100, ...establishment.appearance, logoUpdatedAt } }
+    await db.settings.put(updated)
+    await enqueueSync('Establishment', updated.id, 'UPDATE', updated)
+  }
+  async function uploadLogo(file: File) {
+    setLogoBusy(true); setLogoMessage('')
+    try {
+      const imageBase64 = await compressProductImage(file)
+      const result = await tenantAccountRequest('/api/establishment/image', { method: 'PUT', body: JSON.stringify({ imageBase64 }) }) as { version?: number }
+      await saveLogoUpdatedAt(String(result.version ?? Date.now()))
+      setLogoMessage('Foto de perfil salva. Ela já aparece no painel e no cardápio do QR.')
+    } catch (cause) {
+      setLogoMessage(cause instanceof Error ? cause.message : 'Não foi possível salvar a foto. Confira a conexão e tente de novo.')
+    } finally { setLogoBusy(false) }
+  }
+  async function removeLogo() {
+    setLogoBusy(true); setLogoMessage('')
+    try {
+      await tenantAccountRequest('/api/establishment/image', { method: 'DELETE' })
+      await saveLogoUpdatedAt(undefined)
+      setLogoMessage('Foto de perfil removida.')
+    } catch (cause) {
+      setLogoMessage(cause instanceof Error ? cause.message : 'Não foi possível remover a foto.')
+    } finally { setLogoBusy(false) }
+  }
+  const [logLevel, setLogLevel] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL')
+  const [logSearch, setLogSearch] = useState('')
+  const systemLogs = useLiveQuery(() => db.systemLogs.orderBy('createdAt').reverse().limit(500).toArray(), []) ?? []
+  const visibleLogs = systemLogs.filter((log) => (logLevel === 'ALL' || log.level === logLevel) && (!logSearch.trim() || `${log.category} ${log.message} ${log.details ?? ''}`.toLocaleLowerCase('pt-BR').includes(logSearch.trim().toLocaleLowerCase('pt-BR'))))
   const savedPolicy = useLiveQuery(() => db.retentionPolicies.get('establishment'), [])
   const policy = normalizeRetentionPolicy(savedPolicy ? { operationalDays: savedPolicy.operationalDays, archiveDays: savedPolicy.archiveDays, financialDays: savedPolicy.financialDays } : undefined)
   return <section className="module-page settings-page">
     <div className="module-toolbar"><div><p className="eyebrow">PREFERÊNCIAS DO SISTEMA</p><h2>Configurações</h2><p>Ajuste os dados do negócio e a leitura da tela para cada ambiente.</p></div></div>
+    <div className="settings-layout">
+    <nav className="settings-sidebar" aria-label="Categorias de configurações">
+      {settingsCategories.map((category) => { const Icon = category.icon; return <button key={category.id} type="button" className={settingsSection === category.id ? 'settings-category active' : 'settings-category'} aria-current={settingsSection === category.id || undefined} onClick={() => setSettingsSection(category.id)}><Icon size={17} />{category.label}</button> })}
+    </nav>
+    <div className="settings-content">
     <form className="settings-form" onSubmit={onSubmit}>
-      <section className="settings-section">
+      <section className="settings-section" hidden={settingsSection !== 'geral'}>
         <div><h3>Estabelecimento</h3><p>Esses dados aparecem na operação e nos registros.</p></div>
         <div className="settings-grid">
           <label>Nome<input name="name" defaultValue={establishment.name} required /></label>
           <label>Telefone<input name="phone" defaultValue={establishment.phone} required /></label>
           <label className="full-field">Endereço<input name="address" defaultValue={establishment.address} /></label>
+          <div className="profile-photo-field full-field">
+            <span>Foto de perfil do estabelecimento</span>
+            <div className="profile-photo-row">
+              <EstablishmentAvatar className="profile-photo-preview" establishment={establishment} fallback={establishment.name.slice(0, 1).toUpperCase()} />
+              <div>
+                <label className="secondary-action profile-photo-button">{logoBusy ? 'Enviando...' : establishment.appearance?.logoUpdatedAt ? 'Trocar foto' : 'Enviar foto'}<input type="file" accept="image/*" hidden disabled={logoBusy} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void uploadLogo(file) }} /></label>
+                {establishment.appearance?.logoUpdatedAt && <button type="button" className="danger-action" disabled={logoBusy} onClick={() => void removeLogo()}>Remover foto</button>}
+                <p className="settings-info">Aparece no painel e em destaque no cardápio do QR. A foto fica em arquivo local no servidor, fora do banco de dados.</p>
+                {logoMessage && <p className="settings-info" role="status">{logoMessage}</p>}
+              </div>
+            </div>
+          </div>
           <label>Taxa de serviço (%)<input name="serviceChargeRate" type="number" min="0" max="100" step="0.1" defaultValue={establishment.serviceChargeRate * 100} /></label>
           <p className="settings-info full-field">A taxa é opcional: o fechamento inicia sem ela e o operador adiciona ou retira no pagamento. Ao salvar, o percentual novo vale para as comandas abertas e para os próximos pedidos pelo QR da mesa.</p>
           <p className="settings-info full-field">Pedidos finalizados e cancelados saem da cozinha após 1 hora. Você também pode arquivá-los manualmente; eles continuam no Histórico.</p>
         </div>
       </section>
-      <section className="settings-section">
+      <section className="settings-section" hidden={settingsSection !== 'pix'}>
         <div><h3>Recebimento por Pix</h3><p>Cadastre a chave Pix do estabelecimento. No fechamento, ao escolher PIX, o Brubar gera o QR Code já com o valor exato da comanda (com ou sem taxa de serviço) e o código copia e cola.</p></div>
         <div className="settings-grid">
           <label className="full-field">Chave Pix<input name="pixKey" defaultValue={appearance.pixKey} placeholder="CPF, CNPJ, e-mail, telefone com DDD ou chave aleatória" autoComplete="off" /></label>
@@ -1293,7 +1585,20 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
           <p className="settings-info full-field">Por segurança, alterar a chave Pix, o recebedor ou a cidade pede a senha de login da conta ao salvar. Confira no aplicativo do banco se o pagamento caiu antes de confirmar no Brubar: o QR é gerado no aparelho e o sistema não lê sua conta. O comprovante da comanda não tem valor fiscal; a nota ao consumidor (NFC-e, conforme o estado e o regime do CNPJ) continua sendo emitida pelo emissor fiscal do estabelecimento.</p>
         </div>
       </section>
-      <section className="settings-section">
+      <section className="settings-section" hidden={settingsSection !== 'funcionarios'}>
+        <div><h3>Funcionários</h3><p>{teamAvailable ? 'Cadastre quem atende as mesas. Na tela da mesa você escolhe o funcionário responsável e ele aparece nos detalhes do Histórico.' : 'O cadastro de funcionários faz parte do plano Pro. Faça upgrade para atribuir quem atende cada mesa e ver isso no Histórico.'}</p></div>
+        {teamAvailable ? <div className="settings-grid">
+          <input type="hidden" name="employeeSection" value="1" />
+          {employeeRows.map((row, index) => <div className="employee-row full-field" key={index}>
+            <label>Nome do funcionário<input name="employeeName" value={row.name} onChange={(event) => setEmployeeRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, name: event.target.value } : item))} placeholder="Ex.: Carlos" /></label>
+            <label>Função<input name="employeeRole" value={row.role} onChange={(event) => setEmployeeRows((rows) => rows.map((item, itemIndex) => itemIndex === index ? { ...item, role: event.target.value } : item))} placeholder="Ex.: Garçom" /></label>
+            <button type="button" className="secondary-action" onClick={() => setEmployeeRows((rows) => rows.filter((_, itemIndex) => itemIndex !== index))}>Remover</button>
+          </div>)}
+          <button type="button" className="secondary-action" onClick={() => setEmployeeRows((rows) => [...rows, { name: '', role: '' }])}>Adicionar funcionário</button>
+          <p className="settings-info full-field">Salve as alterações para o funcionário aparecer na escolha da mesa. Remover da lista não apaga o nome dos atendimentos já registrados no Histórico.</p>
+        </div> : <p className="settings-info">Disponível a partir do plano Pro.</p>}
+      </section>
+      <section className="settings-section" hidden={settingsSection !== 'aparencia'}>
         <div><h3>Aparência e acessibilidade</h3><p>Use alto contraste em telas com muita luz. O brilho afeta somente esta aplicação.</p></div>
         <div className="settings-grid">
           <label>Tema<select name="theme" defaultValue={appearance.theme} onChange={(event) => { document.documentElement.dataset.brubarTheme = event.currentTarget.value }}><option value="light">Claro</option><option value="dark">Escuro</option></select></label>
@@ -1304,7 +1609,7 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
           <label className="startup-audio-setting full-field"><span><strong>Som de abertura</strong><small>Silencie a animação inicial do aplicativo.</small></span><input name="startupSound" type="checkbox" defaultChecked={localStorage.getItem('brubar-startup-sound') !== 'off'} /></label>
         </div>
       </section>
-      <section className="settings-section">
+      <section className="settings-section" hidden={settingsSection !== 'retencao'}>
         <div><h3>Retenção e proteção financeira</h3><p>Os dados pessoais são retirados da operação antiga. Totais, pagamentos e relatórios financeiros são preservados em ledger.</p></div>
         <div className="settings-grid">
           <label>Operação detalhada (dias)<input key={policy.operationalDays} name="operationalRetention" type="number" min="30" max="365" defaultValue={policy.operationalDays} /></label>
@@ -1313,9 +1618,9 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
           <p className="settings-info full-field">Padrão seguro: 90 dias de operação detalhada e 2555 dias de registros financeiros. Ajustes não apagam histórico automaticamente nem migram dados existentes.</p>
         </div>
       </section>
-      <div className="settings-save-bar"><span>Confira os dados antes de salvar.</span><button className="confirm-button settings-save" type="submit">Salvar alterações</button></div>
+      <div className="settings-save-bar" hidden={settingsSection === 'dados' || settingsSection === 'logs'}><span>Confira os dados antes de salvar.</span><button className="confirm-button settings-save" type="submit">Salvar alterações</button></div>
     </form>
-    <section className="settings-section data-actions">
+    <section className="settings-section data-actions" hidden={settingsSection !== 'dados'}>
       <div><h3>Dados deste dispositivo</h3><p>O Brubar salva a operação localmente para funcionar sem internet.</p></div>
       <div className="settings-actions">
         <button type="button" className="secondary-action" onClick={onClearCache}>Limpar cache do app</button>
@@ -1323,6 +1628,29 @@ function SettingsView({ establishment, onSubmit, onClearCache, onResetData, onRe
         {!isSyncConfigured() && <button type="button" className="danger-action" onClick={onResetData}>Apagar dados e refazer cadastro</button>}
       </div>
     </section>
+    <section className="settings-section logs-section" hidden={settingsSection !== 'logs'}>
+      <div><h3>Logs do sistema</h3><p>O Brubar registra os acontecimentos deste dispositivo por {SYSTEM_LOG_RETENTION_DAYS} dias: abertura, operações, quedas de internet, falhas de sincronização e erros. Serve para o suporte encontrar onde falhou. Senhas, tokens e chaves nunca entram no log.</p></div>
+      <div className="logs-panel">
+        <div className="logs-toolbar">
+          <select aria-label="Filtrar logs por nível" value={logLevel} onChange={(event) => setLogLevel(event.target.value as typeof logLevel)}>
+            <option value="ALL">Todos os níveis</option><option value="INFO">Informações</option><option value="WARN">Avisos</option><option value="ERROR">Erros</option>
+          </select>
+          <input aria-label="Buscar nos logs" placeholder="Buscar nos logs" value={logSearch} onChange={(event) => setLogSearch(event.target.value)} />
+          <button type="button" className="secondary-action" onClick={() => { void navigator.clipboard?.writeText(formatSystemLogs([...visibleLogs].reverse())) }}>Copiar logs</button>
+          <button type="button" className="secondary-action" onClick={() => { const blob = new Blob([formatSystemLogs([...visibleLogs].reverse())], { type: 'text/plain;charset=utf-8' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'brubar-logs.txt'; link.click(); URL.revokeObjectURL(url) }}>Baixar logs</button>
+          <button type="button" className="danger-action" onClick={() => { void db.systemLogs.clear() }}>Limpar logs</button>
+        </div>
+        <p className="settings-info">{visibleLogs.length} registro(s) nos últimos {SYSTEM_LOG_RETENTION_DAYS} dias. Registros mais antigos são apagados automaticamente.</p>
+        <div className="logs-list">
+          {visibleLogs.length ? visibleLogs.map((log) => <article className={`log-entry log-${log.level.toLocaleLowerCase()}`} key={log.id}>
+            <span className="log-level">{log.level === 'ERROR' ? 'Erro' : log.level === 'WARN' ? 'Aviso' : 'Info'}</span>
+            <div><strong>{log.message}</strong>{log.details && <small>{log.details}</small>}<small>{new Date(log.createdAt).toLocaleString(getLocale())} · {log.category}</small></div>
+          </article>) : <p className="settings-info">Nenhum log neste filtro ainda. Os acontecimentos aparecem aqui conforme o sistema é usado.</p>}
+        </div>
+      </div>
+    </section>
+    </div>
+    </div>
   </section>
 }
 
@@ -1451,16 +1779,39 @@ function SubscriptionProfile({ profile, busy, error, onPlanChange, onCancel }: {
 
 function EmptyState({ icon, title, text }: { icon: ReactNode; title: string; text: string }) { return <div className="empty-module">{icon}<strong>{title}</strong><span>{text}</span></div> }
 function TableModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal"><div className="modal-header"><div><p className="eyebrow">CADASTRO</p><h2>Nova mesa</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Nome da mesa<input name="name" placeholder="Ex.: Mesa 01" autoFocus required /></label><label>Setor <span>(opcional)</span><input name="sector" placeholder="Salão, Varanda ou Balcão" /></label><p className="settings-info">Ao salvar, o QR de atendimento desta mesa é criado automaticamente para imprimir e deixar na mesa.</p><button className="confirm-button" type="submit">Salvar mesa e criar QR <Check size={18} /></button></form></div></div> }
-function ProductModal({ product, onClose, onSubmit }: { product?: Product; onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="small-modal product-modal"><div className="modal-header"><div><p className="eyebrow">CARDÁPIO</p><h2>{product ? 'Editar produto' : 'Novo produto'}</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div><form onSubmit={onSubmit} className="table-form"><label>Tipo<select name="section" defaultValue={product?.section ?? 'FOOD'}><option value="FOOD">Comida</option><option value="DRINK">Bebida</option></select></label><label>Categoria<input name="category" defaultValue={product?.category} placeholder="Ex.: Hambúrgueres, Refrigerantes" required /></label><label>Nome do produto<input name="name" defaultValue={product?.name} placeholder="Ex.: X-Bacon" autoFocus required /></label><label>Descrição <span>(opcional)</span><input name="description" defaultValue={product?.description} placeholder="Ingredientes ou detalhes" /></label><label>Preço (R$)<input name="price" defaultValue={product ? (product.priceCents / 100).toFixed(2).replace('.', ',') : ''} placeholder="0,00" inputMode="decimal" required /></label><button className="confirm-button" type="submit">Salvar produto <Check size={18} /></button></form></div></div> }
-function OrderDrawer({ table, comandas, activeOrder, products, totalCents, clock, onSelectOrder, onNewSalon, onQr, query, onQuery, onAdd, onQuantity, onClose, onCheckout }: { table: VenueTable; comandas: Order[]; activeOrder: Order; products: Product[]; totalCents: number; clock: number; onSelectOrder: (orderId: string) => void; onNewSalon: () => void; onQr: () => void; query: string; onQuery: (value: string) => void; onAdd: (product: Product) => void; onQuantity: (productId: string, delta: number) => void; onClose: () => void; onCheckout: () => void }) {
+function ProductModal({ product, categories, defaultCategory, onClose, onSubmit }: { product?: Product; categories: string[]; defaultCategory?: string; onClose: () => void; onSubmit: (event: SubmitEvent<HTMLFormElement>) => void }) {
+  const categoryOptions = [...new Set([...categories, ...(product?.category ? [product.category] : [])])]
+  const [preview, setPreview] = useState<string>()
+  const currentImage = product ? productImageUrl(product) : undefined
+  return <div className="modal-backdrop"><div className="small-modal product-modal"><div className="modal-header"><div><p className="eyebrow">CARDÁPIO</p><h2>{product ? 'Editar produto' : 'Novo produto'}</h2></div><button className="icon-button" onClick={onClose} title="Fechar"><X size={19} /></button></div>
+    <form onSubmit={onSubmit} className="table-form">
+      <label>Categoria do cardápio<select name="category" defaultValue={product?.category ?? defaultCategory ?? categoryOptions[0] ?? 'Geral'} required>{(categoryOptions.length ? categoryOptions : ['Geral']).map((category) => <option key={category} value={category}>{category}</option>)}</select></label>
+      <label>Nome do produto<input name="name" defaultValue={product?.name} placeholder="Ex.: X-Bacon" autoFocus required /></label>
+      <label>Descrição <span>(opcional)</span><input name="description" defaultValue={product?.description} placeholder="Ingredientes ou detalhes" /></label>
+      <label>Preço (R$)<input name="price" defaultValue={product ? (product.priceCents / 100).toFixed(2).replace('.', ',') : ''} placeholder="0,00" inputMode="decimal" required /></label>
+      <label>Foto do prato <span>(opcional, aparece no QR do cliente)</span>
+        <span className="product-photo-field">
+          {(preview || currentImage) && <img src={preview ?? currentImage} alt="Foto do produto" />}
+          <input name="image" type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; setPreview(file ? URL.createObjectURL(file) : undefined) }} />
+        </span>
+      </label>
+      {currentImage && !preview && <label className="product-photo-remove"><input name="removeImage" type="checkbox" /> Remover a foto atual</label>}
+      <button className="confirm-button" type="submit">Salvar produto <Check size={18} /></button>
+    </form></div></div>
+}
+function OrderDrawer({ table, comandas, activeOrder, employees, teamAvailable, onAssignServer, products, totalCents, clock, onSelectOrder, onNewSalon, onQr, query, onQuery, onAdd, onQuantity, onClose, onCheckout }: { table: VenueTable; comandas: Order[]; activeOrder: Order; employees: Employee[]; teamAvailable: boolean; onAssignServer: (name: string) => void; products: Product[]; totalCents: number; clock: number; onSelectOrder: (orderId: string) => void; onNewSalon: () => void; onQr: () => void; query: string; onQuery: (value: string) => void; onAdd: (product: Product) => void; onQuantity: (productId: string, delta: number) => void; onClose: () => void; onCheckout: () => void }) {
   const sessionOpenedAt = table.openedAt ?? comandas.map((order) => order.openedAt).sort()[0]
   const tableTotal = comandas.reduce((sum, order) => sum + orderSubtotalCents(order), 0)
+  // Comanda vazia não vira aba: só aparece quando é a selecionada (lançando pelo salão).
+  const visibleComandas = comandas.filter((order) => order.items.length > 0 || order.id === activeOrder.id)
+  const hasHiddenSalon = comandas.some((order) => !isQrOrder(order) && order.items.length === 0 && order.id !== activeOrder.id)
   return <section className="order-drawer">
     <div className="drawer-header">
       <div>
         <p className="eyebrow">ATENDIMENTO · DESDE {formatTime(sessionOpenedAt)} · {elapsedLabel(sessionOpenedAt, clock)}</p>
         <h2>{table.name}</h2>
-        <span className="drawer-subtitle">{comandas.length} comanda(s) separada(s) · total da mesa {formatCurrency(tableTotal)} sem taxa</span>
+        <span className="drawer-subtitle">{visibleComandas.length} comanda(s) separada(s) · total da mesa {formatCurrency(tableTotal)} sem taxa</span>
+        {teamAvailable && <label className="drawer-server">Funcionário atendendo<select aria-label="Funcionário atendendo esta mesa" value={employees.some((employee) => employee.name === table.attendantName) ? table.attendantName : ''} onChange={(event) => onAssignServer(event.target.value)}><option value="">{employees.length ? 'Selecionar funcionário' : 'Cadastre em Configurações'}</option>{employees.map((employee) => <option key={employee.id} value={employee.name}>{employee.name}{employee.role ? ` · ${employee.role}` : ''}</option>)}</select></label>}
       </div>
       <div className="drawer-header-actions">
         <button className="icon-button" onClick={onQr} title={`QR de atendimento da ${table.name}`} aria-label={`QR de atendimento da ${table.name}`}><QrCode size={18} /></button>
@@ -1468,14 +1819,14 @@ function OrderDrawer({ table, comandas, activeOrder, products, totalCents, clock
       </div>
     </div>
     <div className="comanda-list" role="tablist" aria-label="Comandas da mesa">
-      {comandas.map((order) => <button key={order.id} type="button" role="tab" aria-selected={order.id === activeOrder.id} className={`comanda-chip ${order.id === activeOrder.id ? 'selected' : ''}`} onClick={() => onSelectOrder(order.id)}>
+      {visibleComandas.map((order) => <button key={order.id} type="button" role="tab" aria-selected={order.id === activeOrder.id} className={`comanda-chip ${order.id === activeOrder.id ? 'selected' : ''}`} onClick={() => onSelectOrder(order.id)}>
         <strong>{comandaLabel(order)}{isQrOrder(order) ? ' · QR' : ''}</strong>
         <span>desde {formatTime(order.openedAt)} · {formatCurrency(orderSubtotalCents(order))}</span>
       </button>)}
-      {!comandas.some((order) => !isQrOrder(order)) && <button type="button" className="comanda-chip comanda-new" onClick={onNewSalon}><Plus size={14} /> Comanda do salão</button>}
+      {(!comandas.some((order) => !isQrOrder(order)) || hasHiddenSalon) && <button type="button" className="comanda-chip comanda-new" onClick={onNewSalon}><Plus size={14} /> Comanda do salão</button>}
     </div>
     <div className="drawer-search"><Search size={17} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={`Buscar no cardápio para ${comandaLabel(activeOrder)}`} /></div>
-    <div className="product-list">{products.length ? products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase())).map((product) => <button className="product-row" key={product.id} onClick={() => onAdd(product)}><div className="product-thumb">{product.name.slice(0, 1)}</div><div className="product-info"><strong>{product.name}</strong><span>{product.description}</span></div><b>{formatCurrency(product.priceCents)}</b><Plus size={17} /></button>) : <EmptyState icon={<PackagePlus size={25} />} title="Cardápio vazio" text="Cadastre produtos no Cardápio." />}</div>
+    <div className="product-list">{products.length ? products.filter((product) => product.name.toLowerCase().includes(query.toLowerCase())).map((product) => <button className="product-row" key={product.id} onClick={() => onAdd(product)}>{productImageUrl(product) ? <img className="product-thumb-photo" src={productImageUrl(product)} alt="" loading="lazy" /> : <div className="product-thumb">{product.name.slice(0, 1)}</div>}<div className="product-info"><strong>{product.name}</strong><span>{product.description}</span></div><b>{formatCurrency(product.priceCents)}</b><Plus size={17} /></button>) : <EmptyState icon={<PackagePlus size={25} />} title="Cardápio vazio" text="Cadastre produtos no Cardápio." />}</div>
     <div className="order-summary">
       <div className="order-summary-head"><span>Comanda de {comandaLabel(activeOrder)}</span><span>{activeOrder.items.reduce((sum, item) => sum + item.quantity, 0)} itens</span></div>
       {activeOrder.items.length === 0 ? <div className="empty-order"><ReceiptText size={27} /><span>Comanda vazia</span><small>Toque em um produto para adicionar</small></div> : activeOrder.items.map((item) => <div className="order-line" key={item.id}><div><strong>{item.quantity}x {item.name}</strong><span>{formatCurrency(item.priceCents * item.quantity)}</span></div><div className="quantity-control"><button onClick={() => onQuantity(item.id, -1)} aria-label={`Diminuir ${item.name}`}>−</button><span>{item.quantity}</span><button onClick={() => onQuantity(item.id, 1)} aria-label={`Aumentar ${item.name}`}>+</button></div></div>)}

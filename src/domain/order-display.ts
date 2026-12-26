@@ -7,6 +7,8 @@ export function isOrderOpenForCheckout(order: Pick<Order, 'status' | 'production
 }
 
 export function isKitchenVisible(order: Order, now: number) {
+  // Comanda vazia (ex.: salão recém-aberto, sem itens) não é trabalho de cozinha.
+  if (order.items.length === 0) return false
   if (order.status === 'PAID') return false
   if (order.productionStatus !== 'COMPLETED' && order.productionStatus !== 'CANCELED') return true
   if (order.kanbanHiddenAt) return false

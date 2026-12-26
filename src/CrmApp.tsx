@@ -366,7 +366,7 @@ export default function CrmApp() {
   }, [activeView, crmSession?.role, token])
 
   useEffect(() => {
-    if (!token || crmSession?.role !== 'MASTER' || activeView !== 'communications') return
+    if (!token || crmSession?.role !== 'MASTER') return
     let active = true
     const refresh = async () => {
       try {
@@ -841,7 +841,7 @@ export default function CrmApp() {
   if (crmSession.role !== 'MASTER') return <CrmStaffWorkspace token={token} session={crmSession} onLogout={logout} darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />
 
   return <main className={`crm-page crm-dashboard crm-shell ${darkMode ? 'crm-theme-dark' : ''} ${compactMode ? 'crm-compact' : ''} ${highContrast ? 'crm-high-contrast' : ''}`}>
-    <CrmSidebar session={crmSession} activeView={activeView} onNavigate={setActiveView} onLogout={logout} />
+    <CrmSidebar session={crmSession} activeView={activeView} onNavigate={setActiveView} onLogout={logout} planRequestCount={planRequests.length} />
     <div className="crm-main">
       <header className="crm-header crm-topbar">
         <div><p className="eyebrow">ADMINISTRAÇÃO BRUBAR</p><h1>{viewDetails[activeView].title}</h1><p className="crm-muted">{viewDetails[activeView].description}</p></div>
@@ -849,6 +849,11 @@ export default function CrmApp() {
       </header>
       {error && <p className="crm-banner error">{error}</p>}
       {notice && <p className="crm-banner success">{notice}</p>}
+      {planRequests.length > 0 && activeView !== 'communications' && <section className="crm-plan-request-alert" role="alert">
+        <Bell size={18} />
+        <div><strong>{planRequests.length === 1 ? 'Um cliente solicitou mudança de plano' : `${planRequests.length} clientes solicitaram mudança de plano`}</strong><span>{planRequests.map((planRequest) => `${planRequest.tenant.businessName}: ${planRequest.tenant.planName} → ${planRequest.requestedPlanName}`).join(' · ')}</span></div>
+        <button type="button" className="confirm-button" onClick={() => setActiveView('communications')}>Ver solicitação</button>
+      </section>}
       {setupLink && <section className="crm-invitation">
         <div><strong>Convite de senha — disponível somente nesta sessão</strong><span>Não enviamos este link por e-mail. Copie-o e envie manualmente ao responsável por um canal seguro. Expira em 24 horas e só pode ser usado uma vez.</span></div>
         <input aria-label="Link seguro de definição de senha" readOnly value={setupLink} onFocus={(event) => event.currentTarget.select()} />
@@ -1076,7 +1081,7 @@ export default function CrmApp() {
   </main>
 }
 
-function CrmSidebar({ session, activeView, onNavigate, onLogout }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void }) {
+function CrmSidebar({ session, activeView, onNavigate, onLogout, planRequestCount = 0 }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void; planRequestCount?: number }) {
   const entries = [
     { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
     { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
@@ -1091,7 +1096,7 @@ function CrmSidebar({ session, activeView, onNavigate, onLogout }: { session: Cr
     <a className="crm-sidebar-brand" href="/crm" aria-label="Brubar CRM início"><span className="crm-sidebar-mark">B</span><span>BRU<b>BAR!</b><small>PAINEL DE GESTÃO</small></span></a>
     <div className="crm-sidebar-caption">MENU PRINCIPAL</div>
     <nav className="crm-sidebar-nav" aria-label="Navegação do CRM">
-      {entries.filter((entry) => entry.visible).map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span></button>)}
+      {entries.filter((entry) => entry.visible).map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span>{entry.id === 'communications' && planRequestCount > 0 && <span className="crm-nav-badge" aria-label={`${planRequestCount} solicitação(ões) de plano aguardando`}>{planRequestCount}</span>}</button>)}
     </nav>
     <div className="crm-sidebar-bottom">
       <div className="crm-sidebar-identity"><span className="crm-sidebar-avatar">{session.name.slice(0, 1).toUpperCase()}</span><div><strong>{session.name}</strong><small>{session.role === 'MASTER' ? 'Perfil mestre' : session.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</small></div></div>

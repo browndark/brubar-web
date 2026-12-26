@@ -8,7 +8,7 @@ function order(overrides: Partial<Order>): Order {
     id: 'order-1',
     tableId: 'table-1',
     attendantName: 'Cliente',
-    items: [],
+    items: [{ priceCents: 1000, quantity: 1 } as never],
     openedAt: new Date(now - 11 * 60_000).toISOString(),
     discountCents: 0,
     serviceChargeRate: 0,
@@ -28,6 +28,11 @@ describe('kitchen terminal order visibility', () => {
 
   it('allows terminal orders to be archived manually', () => {
     expect(isKitchenVisible(order({ productionStatus: 'COMPLETED', kanbanHiddenAt: new Date(now).toISOString() }), now)).toBe(false)
+  })
+
+  it('hides empty comandas from the kitchen board', () => {
+    expect(isKitchenVisible(order({ items: [], productionStatus: 'RECEIVED' }), now)).toBe(false)
+    expect(isKitchenVisible(order({ items: [], productionStatus: 'PREPARING' }), now)).toBe(false)
   })
 
   it('keeps active orders visible and never treats paid orders as kitchen work', () => {

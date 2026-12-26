@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { releaseRevision, validateRemoteStage } from './release.ts'
 import 'dotenv/config'
 import { createCipheriv, createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
-import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { bindDatabase, prepareTenant, verifyNeonRuntime } from './database-binding.ts'
 import { databaseResourceId, isNeon, neonUrl } from './database-url.ts'
@@ -73,7 +73,7 @@ const establishmentSchema = z.object({
   address: z.string().optional(),
   serviceChargeRate: z.number(),
   currency: z.literal('BRL'),
-  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional() }).optional(),
+  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional(), employees: z.array(z.object({ id: z.string().max(80), name: z.string().trim().min(1).max(80), role: z.string().trim().max(60).optional(), active: z.boolean() })).max(100).optional(), menuCategories: z.array(z.string().trim().min(1).max(60)).max(60).optional(), logoUpdatedAt: z.string().max(40).optional() }).optional(),
   createdAt: z.iso.datetime(),
 })
 const tableSchema = z.object({
@@ -102,6 +102,7 @@ const orderSchema = z.object({
   publicRequestId: z.string().uuid().optional(),
   tableId: z.string(),
   attendantName: z.string(),
+  serverName: z.string().trim().max(80).optional(),
   items: z.array(z.record(z.string(), z.unknown())),
   openedAt: z.iso.datetime(),
   discountCents: z.number(),
@@ -266,11 +267,20 @@ function readCookie(cookieHeader: string | undefined, name: string) {
   return undefined
 }
 
-function bearerClaims(request: { headers: { authorization?: string; cookie?: string } }) {
+function bearerClaims(request: { headers: { authorization?: string; cookie?: string }; url?: string }) {
   const value = request.headers.authorization
   if (value?.startsWith('Bearer ')) return verifyToken(value.slice(7))
-  const cookieToken = readCookie(request.headers.cookie, TENANT_COOKIE) ?? readCookie(request.headers.cookie, CRM_COOKIE)
-  return cookieToken ? verifyToken(cookieToken) : undefined
+  // The shop and the CRM can be logged in at the same time in one browser.
+  // Pick the cookie that belongs to the route being called, otherwise the
+  // tenant cookie shadows the CRM session (and vice versa).
+  const cookieNames = request.url?.startsWith('/api/crm')
+    ? [CRM_COOKIE, TENANT_COOKIE]
+    : [TENANT_COOKIE, CRM_COOKIE]
+  for (const name of cookieNames) {
+    const cookieToken = readCookie(request.headers.cookie, name)
+    if (cookieToken) return verifyToken(cookieToken)
+  }
+  return undefined
 }
 
 function csrfForClaims(claims: TokenClaims) {
@@ -772,7 +782,8 @@ async function applyChange(tx: Prisma.TransactionClient, tenantId: string, chang
       conflict.statusCode = 409
       throw conflict
     }
-    await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
+    const { serverName: _serverName, ...orderValue } = value
+    await tx.order.upsert({ where: { id: value.id }, create: { ...orderValue, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
   } else if (change.entityType === 'Payment') {
     const value = paymentSchema.parse(payload)
     if (value.id !== change.entityId) syncConflict('Payment ID mismatch.')
@@ -891,10 +902,20 @@ app.addHook('onSend', async (_request, reply, payload) => {
 })
 app.addHook('preHandler', async (request, reply) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return
-  const cookieToken = readCookie(request.headers.cookie, TENANT_COOKIE) ?? readCookie(request.headers.cookie, CRM_COOKIE)
+  const cookieNames = request.url.startsWith('/api/crm')
+    ? [CRM_COOKIE, TENANT_COOKIE]
+    : [TENANT_COOKIE, CRM_COOKIE]
+  const cookieToken = cookieNames
+    .map((name) => readCookie(request.headers.cookie, name))
+    .find(Boolean)
   if (!cookieToken) return
   const exempt = [
     '/api/crm/login',
+    // MFA challenge endpoints authenticate with the mfaToken in the body,
+    // before any CRM cookie exists; a shop cookie in the same browser must
+    // not make them demand a CSRF token they cannot have yet.
+    '/api/crm/mfa/verify',
+    '/api/crm/mfa/setup-confirm',
     '/api/crm/profiles/setup-password',
     '/api/auth/login',
     '/api/auth/setup-password',
@@ -990,6 +1011,43 @@ async function findPublicTenant(slug: string) {
   return tenant
 }
 
+// Fotos dos produtos ficam em arquivo local no servidor, fora do banco de
+// dados: uploads/product-images/<tenantId>/<productId>.jpg (raiz configurável
+// por PRODUCT_IMAGES_ROOT, para apontar para um disco persistente em produção).
+const productImagesRoot = path.resolve(process.env.PRODUCT_IMAGES_ROOT ?? 'uploads/product-images')
+const safeImageSegment = /^[A-Za-z0-9_-]{1,120}$/
+function productImagePath(tenantId: string, productId: string) {
+  if (!safeImageSegment.test(tenantId) || !safeImageSegment.test(productId)) return undefined
+  return path.join(productImagesRoot, tenantId, `${productId}.jpg`)
+}
+// Foto de perfil do estabelecimento: arquivo local no servidor, fora do
+// banco de dados: uploads/establishment-images/<tenantId>.jpg
+const establishmentImagesRoot = path.resolve(process.env.ESTABLISHMENT_IMAGES_ROOT ?? 'uploads/establishment-images')
+function establishmentImagePath(tenantId: string) {
+  if (!safeImageSegment.test(tenantId)) return undefined
+  return path.join(establishmentImagesRoot, `${tenantId}.jpg`)
+}
+async function establishmentImageVersion(tenantId: string) {
+  const filePath = establishmentImagePath(tenantId)
+  if (!filePath) return undefined
+  try {
+    const info = await stat(filePath)
+    return info.isFile() ? Math.floor(info.mtimeMs) : undefined
+  } catch {
+    return undefined
+  }
+}
+async function productImageVersion(tenantId: string, productId: string) {
+  const filePath = productImagePath(tenantId, productId)
+  if (!filePath) return undefined
+  try {
+    const info = await stat(filePath)
+    return info.isFile() ? Math.floor(info.mtimeMs) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 app.get('/api/public/:slug/menu', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
   const query = z.object({ mesa: z.string().trim().min(1).max(120).optional() }).parse(request.query)
@@ -1002,19 +1060,111 @@ app.get('/api/public/:slug/menu', async (request, reply) => {
   try {
     const [establishment, products, table] = await Promise.all([
       entry.client.establishment.findUnique({ where: { id: 'establishment' } }),
-      entry.client.product.findMany({ where: { establishmentId: 'establishment', active: true }, orderBy: [{ section: 'asc' }, { category: 'asc' }, { name: 'asc' }] }),
+      entry.client.product.findMany({ where: { establishmentId: 'establishment', active: true }, orderBy: [{ category: 'asc' }, { name: 'asc' }] }),
       query.mesa ? entry.client.venueTable.findUnique({ where: { id: query.mesa } }) : Promise.resolve(null),
     ])
     if (!establishment) return reply.code(404).send({ error: 'Cardápio não disponível.' })
     if (query.mesa && (!table || table.establishmentId !== 'establishment')) return reply.code(400).send({ error: 'QR de mesa inválido. Peça ajuda ao atendimento.' })
     return {
-      establishment: { name: establishment.name, phone: establishment.phone, address: establishment.address, serviceChargeRate: establishment.serviceChargeRate },
+      establishment: { name: establishment.name, phone: establishment.phone, address: establishment.address, serviceChargeRate: establishment.serviceChargeRate, imageUrl: await establishmentImageVersion(tenant.id).then((version) => version ? `/api/public/${params.slug}/image?v=${version}` : null) },
+      categories: ((establishment.appearance as { menuCategories?: unknown } | null)?.menuCategories as string[] | undefined) ?? [],
       table: table ? { id: table.id, name: table.name, sector: table.sector, status: table.status, openedAt: table.openedAt?.toISOString() ?? null } : null,
-      products: products.map(({ id, section, category, name, description, priceCents }) => ({ id, section, category, name, description, priceCents })),
+      products: await Promise.all(products.map(async ({ id, section, category, name, description, priceCents }) => {
+        const version = await productImageVersion(tenant.id, id)
+        return { id, section, category, name, description, priceCents, imageUrl: version ? `/api/public/${params.slug}/products/${id}/image?v=${version}` : null }
+      })),
     }
   } finally {
     releaseTenantClient(tenant.id)
   }
+})
+
+app.get('/api/public/:slug/products/:productId/image', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80), productId: z.string().min(1).max(120) }).parse(request.params)
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const filePath = productImagePath(tenant.id, params.productId)
+  if (!filePath) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
+  try {
+    const product = await entry.client.product.findUnique({ where: { id: params.productId } })
+    if (!product || !product.active || product.establishmentId !== 'establishment') return reply.code(404).send({ error: 'Foto não encontrada.' })
+    const image = await readFile(filePath).catch(() => undefined)
+    if (!image) return reply.code(404).send({ error: 'Foto não encontrada.' })
+    return reply.header('content-type', 'image/jpeg').header('cache-control', 'public, max-age=86400, immutable').send(image)
+  } finally {
+    releaseTenantClient(tenant.id)
+  }
+})
+
+app.put('/api/products/:productId/image', async (request, reply) => {
+  const params = z.object({ productId: z.string().min(1).max(120) }).parse(request.params)
+  const input = z.object({ imageBase64: z.string().min(100).max(900_000) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `product-image:${request.ip}`, 60, 10 * 60 * 1000)) return
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera fotos do cardápio.' })
+  const filePath = productImagePath(authenticated.tenant.id, params.productId)
+  if (!filePath) return reply.code(400).send({ error: 'Produto inválido.' })
+  const image = Buffer.from(input.imageBase64, 'base64')
+  // O painel sempre envia JPEG já reduzido; qualquer outra coisa é recusada.
+  if (image.length < 100 || image.length > 600_000 || image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) {
+    return reply.code(400).send({ error: 'Envie uma foto válida (JPEG de até 600 KB).' })
+  }
+  await mkdir(path.dirname(filePath), { recursive: true })
+  await writeFile(filePath, image)
+  const version = await productImageVersion(authenticated.tenant.id, params.productId)
+  return { imageUrl: version ? `/api/public/${authenticated.tenant.publicSlug}/products/${params.productId}/image?v=${version}` : null }
+})
+
+app.delete('/api/products/:productId/image', async (request, reply) => {
+  const params = z.object({ productId: z.string().min(1).max(120) }).parse(request.params)
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera fotos do cardápio.' })
+  const filePath = productImagePath(authenticated.tenant.id, params.productId)
+  if (!filePath) return reply.code(400).send({ error: 'Produto inválido.' })
+  await unlink(filePath).catch(() => undefined)
+  return { imageUrl: null }
+})
+
+app.get('/api/public/:slug/image', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const filePath = establishmentImagePath(tenant.id)
+  if (!filePath) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const image = await readFile(filePath).catch(() => undefined)
+  if (!image) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  return reply.header('content-type', 'image/jpeg').header('cache-control', 'public, max-age=86400, immutable').send(image)
+})
+
+app.put('/api/establishment/image', async (request, reply) => {
+  const input = z.object({ imageBase64: z.string().min(100).max(900_000) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `establishment-image:${request.ip}`, 60, 10 * 60 * 1000)) return
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera a foto de perfil.' })
+  const filePath = establishmentImagePath(authenticated.tenant.id)
+  if (!filePath) return reply.code(400).send({ error: 'Estabelecimento inválido.' })
+  const image = Buffer.from(input.imageBase64, 'base64')
+  if (image.length < 100 || image.length > 600_000 || image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) {
+    return reply.code(400).send({ error: 'Envie uma foto válida (JPEG de até 600 KB).' })
+  }
+  await mkdir(path.dirname(filePath), { recursive: true })
+  await writeFile(filePath, image)
+  const version = await establishmentImageVersion(authenticated.tenant.id)
+  return { version, imageUrl: version ? `/api/public/${authenticated.tenant.publicSlug}/image?v=${version}` : null }
+})
+
+app.delete('/api/establishment/image', async (request, reply) => {
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera a foto de perfil.' })
+  const filePath = establishmentImagePath(authenticated.tenant.id)
+  if (!filePath) return reply.code(400).send({ error: 'Estabelecimento inválido.' })
+  await unlink(filePath).catch(() => undefined)
+  return { imageUrl: null }
 })
 
 app.post('/api/public/:slug/orders', async (request, reply) => {
@@ -1090,11 +1240,14 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
       discountCents: openComanda?.discountCents ?? 0,
       serviceChargeRate: 0,
     }).totalCents
+    const registeredEmployees = (establishment.appearance as { employees?: Array<{ name?: unknown; active?: unknown }> } | null)?.employees ?? []
+    const tableServerName = table.attendantName && registeredEmployees.some((employee) => employee.active !== false && employee.name === table.attendantName) ? table.attendantName : undefined
     const order = {
       id: openComanda?.id ?? randomUUID(),
       publicRequestId: input.requestId,
       tableId: table.id,
       attendantName: openComanda?.attendantName ?? input.customerName,
+      serverName: tableServerName,
       items,
       openedAt: (openComanda?.openedAt ?? now).toISOString(),
       updatedAt: now.toISOString(),
@@ -1116,7 +1269,7 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
     await entry.client.$transaction(async (tx) => {
       await tx.order.upsert({
         where: { id: order.id },
-        create: { ...order, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt: new Date(order.openedAt) },
+        create: { id: order.id, publicRequestId: order.publicRequestId, tableId: order.tableId, attendantName: order.attendantName, discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate, status: order.status, productionStatus: order.productionStatus, totalCents: order.totalCents, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt: new Date(order.openedAt) },
         update: { publicRequestId: order.publicRequestId, tableId: order.tableId, attendantName: order.attendantName, items: toPrismaJsonValue(items), discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate, status: order.status, productionStatus: order.productionStatus, totalCents: order.totalCents, closedAt: null },
       })
       const openOrders = await tx.order.findMany({ where: { establishmentId: 'establishment', status: 'OPEN', tableId: { in: [table.id, legacyTableId] } } })
@@ -3376,6 +3529,13 @@ app.post('/api/auth/notifications/read-all', async (request, reply) => {
     data: { readAt: new Date() },
   })
   return { updatedCount: result.count }
+})
+
+app.delete('/api/auth/notifications', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const result = await prisma.crmNotification.deleteMany({ where: { tenantId: tenant.id } })
+  return { deletedCount: result.count }
 })
 
 app.post('/api/sync/push', async (request, reply) => {

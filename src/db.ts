@@ -2,19 +2,22 @@ import Dexie, { type Table } from 'dexie'
 
 export type TableStatus = 'FREE' | 'OCCUPIED' | 'WAITING_PAYMENT' | 'CLOSED'
 export type VenueTable = { id: string; name: string; sector: string; status: TableStatus; attendantName?: string; openedAt?: string; totalCents: number }
-export type Product = { id: string; section: 'FOOD' | 'DRINK'; category: string; name: string; description: string; priceCents: number; favorite: boolean; active: boolean; createdAt: string; updatedAt: string }
+export type Product = { id: string; section: 'FOOD' | 'DRINK'; category: string; name: string; description: string; priceCents: number; favorite: boolean; active: boolean; createdAt: string; updatedAt: string; imageUpdatedAt?: string }
 export type ProductionStatus = 'RECEIVED' | 'PREPARING' | 'READY' | 'COMPLETED' | 'CANCELED'
-export type Order = { id: string; publicRequestId?: string; tableId: string; attendantName: string; items: Array<Product & { quantity: number; notes?: string }>; openedAt: string; updatedAt?: string; discountCents: number; serviceChargeRate: number; status: 'OPEN' | 'PAID' | 'CANCELED'; productionStatus: ProductionStatus; totalCents?: number; closedAt?: string; paymentMethod?: string; kanbanHiddenAt?: string }
+export type Order = { id: string; publicRequestId?: string; tableId: string; attendantName: string; serverName?: string; items: Array<Product & { quantity: number; notes?: string }>; openedAt: string; updatedAt?: string; discountCents: number; serviceChargeRate: number; status: 'OPEN' | 'PAID' | 'CANCELED'; productionStatus: ProductionStatus; totalCents?: number; closedAt?: string; paymentMethod?: string; kanbanHiddenAt?: string }
 export type PaymentMethod = 'PIX' | 'CASH' | 'DEBIT' | 'CREDIT' | 'OTHER'
 export type Payment = { id: string; orderId: string; method: PaymentMethod; amountCents: number; receivedCents?: number; changeCents?: number; createdAt: string }
 export type Review = { id: string; orderId: string; attendantName: string; rating: number; comment?: string; createdAt: string }
 export type SyncQueueStatus = 'PENDING' | 'FAILED' | 'CONFLICT' | 'BLOCKED'
 export type SyncQueueItem = { id: string; groupId?: string; entityType: string; entityId: string; operation: 'CREATE' | 'UPDATE' | 'DELETE'; payload: string; attempts: number; createdAt: string; syncedAt?: string; nextRetryAt?: string; lastError?: string; status?: SyncQueueStatus; httpStatus?: number }
 export type SyncConflict = { id: string; entityType: string; entityId: string; localPayload: string; remotePayload: string; createdAt: string; resolvedAt?: string }
-export type AppearanceSettings = { theme: 'light' | 'dark'; contrast: 'standard' | 'high'; brightness: number; pixKey?: string; pixReceiverName?: string; pixCity?: string }
+export type Employee = { id: string; name: string; role?: string; active: boolean }
+export type AppearanceSettings = { theme: 'light' | 'dark'; contrast: 'standard' | 'high'; brightness: number; pixKey?: string; pixReceiverName?: string; pixCity?: string; employees?: Employee[]; menuCategories?: string[]; logoUpdatedAt?: string }
 export type RetentionPolicy = { establishmentId: string; operationalDays: number; archiveDays: number; financialDays: number; updatedAt: string }
 export type FinancialLedger = { id: string; orderId: string; establishmentId: string; closedAt: string; status: string; paymentMethod: string | null; subtotalCents: number; discountCents: number; serviceChargeCents: number; totalCents: number; itemCount: number; archivedAt: string }
 export type Establishment = { id: string; name: string; phone: string; address?: string; serviceChargeRate: number; currency: 'BRL'; appearance?: AppearanceSettings; retentionPolicy?: RetentionPolicy; createdAt: string }
+export type SystemLogLevel = 'INFO' | 'WARN' | 'ERROR'
+export type SystemLog = { id: string; createdAt: string; level: SystemLogLevel; category: string; message: string; details?: string }
 export type AdminUser = { id: string; establishmentId: string; name: string; email: string; passwordHash: string; role: 'ADMIN'; createdAt: string }
 
 class BrubarDatabase extends Dexie {
@@ -29,6 +32,7 @@ class BrubarDatabase extends Dexie {
   retentionPolicies!: Table<RetentionPolicy, string>
   financialLedger!: Table<FinancialLedger, string>
   syncConflicts!: Table<SyncConflict, string>
+  systemLogs!: Table<SystemLog, string>
 
   constructor(databaseName = 'brubar-local') {
     super(databaseName)
@@ -39,6 +43,7 @@ class BrubarDatabase extends Dexie {
     this.version(5).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt', settings: 'id', users: 'id, establishmentId, email' })
     this.version(6).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt', settings: 'id', users: 'id, establishmentId, email', retentionPolicies: 'establishmentId, updatedAt', financialLedger: 'id, orderId, establishmentId, closedAt, paymentMethod' })
     this.version(7).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt, status', settings: 'id', users: 'id, establishmentId, email', retentionPolicies: 'establishmentId, updatedAt', financialLedger: 'id, orderId, establishmentId, closedAt, paymentMethod', syncConflicts: 'id, entityType, entityId, createdAt, resolvedAt' })
+    this.version(8).stores({ venueTables: 'id, status, sector', products: 'id, section, category, active, favorite', orders: 'id, tableId, openedAt, status, productionStatus', payments: 'id, orderId, method, createdAt', reviews: 'id, orderId, attendantName, rating, createdAt', syncQueue: 'id, entityType, entityId, createdAt, syncedAt, nextRetryAt, status', settings: 'id', users: 'id, establishmentId, email', retentionPolicies: 'establishmentId, updatedAt', financialLedger: 'id, orderId, establishmentId, closedAt, paymentMethod', syncConflicts: 'id, entityType, entityId, createdAt, resolvedAt', systemLogs: 'id, createdAt, level, category' })
   }
 }
 
