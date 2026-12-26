@@ -1,4 +1,5 @@
 import { db, type SystemLog, type SystemLogLevel } from './db'
+import { hasTenantSession, isSyncConfigured, tenantAccountRequest } from './sync'
 
 // Log de acontecimentos do sistema neste dispositivo, para suporte.
 // Retenção: últimos 7 dias (o mais velho é apagado automaticamente).
@@ -58,6 +59,31 @@ export function installSystemLogCapture() {
   window.addEventListener('offline', () => logEvent('WARN', 'conexao', 'Dispositivo ficou sem internet'))
   window.addEventListener('online', () => logEvent('INFO', 'conexao', 'Internet voltou'))
   void pruneSystemLogs()
+}
+
+// Envia os logs dos últimos 7 dias para o servidor, para o suporte ver no CRM
+// sem depender do cliente mandar arquivo. O servidor ignora ids repetidos,
+// então reenviar o mesmo lote não duplica. Falha aqui nunca quebra a operação.
+let uploading = false
+export async function uploadSystemLogs() {
+  if (uploading || typeof window === 'undefined' || !isSyncConfigured() || !hasTenantSession()) return
+  uploading = true
+  try {
+    const logs = await db.systemLogs.where('createdAt').aboveOrEqual(systemLogCutoff()).sortBy('createdAt')
+    for (let index = 0; index < logs.length; index += 200) {
+      await tenantAccountRequest('/api/system-logs', {
+        method: 'POST',
+        body: JSON.stringify({ logs: logs.slice(index, index + 200) }),
+      })
+    }
+  } catch { /* sem internet ou sessão: tenta de novo no próximo ciclo */ } finally { uploading = false }
+}
+
+let uploadTimer: number | undefined
+export function startSystemLogUpload() {
+  if (typeof window === 'undefined' || uploadTimer !== undefined) return
+  void uploadSystemLogs()
+  uploadTimer = window.setInterval(() => void uploadSystemLogs(), 5 * 60 * 1000)
 }
 
 export function formatSystemLogs(logs: SystemLog[]) {

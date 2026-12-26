@@ -12,7 +12,7 @@ import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Employee
 import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
 import { getLanguage, getLocale, initI18n, setLanguage, type AppLanguage } from './i18n'
-import { formatSystemLogs, installSystemLogCapture, logEvent, SYSTEM_LOG_RETENTION_DAYS } from './system-log'
+import { formatSystemLogs, installSystemLogCapture, logEvent, startSystemLogUpload, SYSTEM_LOG_RETENTION_DAYS } from './system-log'
 import './App.css'
 import './kitchen-drag.css'
 import './settings.css'
@@ -295,7 +295,7 @@ function App() {
     return () => { active = false }
   }, [authenticatedUser])
   useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15000); return () => window.clearInterval(timer) }, [])
-  useEffect(() => { installSystemLogCapture(); logEvent('INFO', 'sistema', 'Brubar aberto neste dispositivo') }, [])
+  useEffect(() => { installSystemLogCapture(); logEvent('INFO', 'sistema', 'Brubar aberto neste dispositivo'); startSystemLogUpload() }, [])
   useEffect(() => {
     if (!isSyncConfigured() || !hasSyncSession) return
     const runSync = async () => { if (!navigator.onLine) { setSyncState('offline'); return }; setSyncState('syncing'); try { await synchronize(); setSyncState('synced'); if (syncFailureLoggedRef.current) { syncFailureLoggedRef.current = false; logEvent('INFO', 'sync', 'Sincronização voltou a funcionar') } } catch (cause) { setSyncState('offline'); if (!syncFailureLoggedRef.current) { syncFailureLoggedRef.current = true; logEvent('ERROR', 'sync', 'Falha ao sincronizar com o servidor', cause instanceof Error ? cause.message : undefined) } } }

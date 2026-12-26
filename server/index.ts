@@ -2141,6 +2141,21 @@ app.get('/api/crm/tenants/:id/audit', async (request, reply) => {
   return { events }
 })
 
+// Logs de acontecimentos do painel do cliente (últimos 7 dias), para suporte.
+app.get('/api/crm/tenants/:id/system-logs', async (request, reply) => {
+  if (!await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SUPPORT'])) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const tenant = await prisma.tenant.findUnique({ where: { id: params.id }, select: { id: true } })
+  if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
+  const logs = await prisma.tenantSystemLog.findMany({
+    where: { tenantId: tenant.id, createdAt: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } },
+    orderBy: { createdAt: 'desc' },
+    take: 500,
+    select: { id: true, level: true, category: true, message: true, details: true, createdAt: true },
+  })
+  return { logs }
+})
+
 app.post('/api/crm/tenants', async (request, reply) => {
   const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS'])
   if (!claims) return
@@ -3544,6 +3559,46 @@ app.delete('/api/auth/notifications', async (request, reply) => {
   if (!tenant) return
   const result = await prisma.crmNotification.deleteMany({ where: { tenantId: tenant.id } })
   return { deletedCount: result.count }
+})
+
+// Logs de acontecimentos do painel do cliente, para suporte (futura IA no CRM).
+// O cliente já mascara segredos; o servidor mascara de novo e corta o tamanho.
+// Retenção de 7 dias: o que passa disso é apagado a cada envio.
+const sanitizeSystemLogText = (text: string) => text
+  .replace(/(senha|password|token|secret|chave pix|pixkey|authorization)\s*[:=]\s*\S+/gi, '$1=[oculto]')
+  .replace(/\b\d{11}\b/g, '[documento oculto]')
+  .replace(/\b\d{14}\b/g, '[documento oculto]')
+  .slice(0, 600)
+
+app.post('/api/system-logs', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const input = z.object({
+    logs: z.array(z.object({
+      id: z.uuid(),
+      level: z.enum(['INFO', 'WARN', 'ERROR']),
+      category: z.string().trim().min(1).max(40),
+      message: z.string().trim().min(1).max(600),
+      details: z.string().max(600).optional(),
+      createdAt: z.iso.datetime(),
+    })).min(1).max(200),
+  }).parse(request.body)
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+  const fresh = input.logs.filter((log) => new Date(log.createdAt) >= cutoff)
+  const result = fresh.length ? await prisma.tenantSystemLog.createMany({
+    data: fresh.map((log) => ({
+      id: log.id,
+      tenantId: tenant.id,
+      level: log.level,
+      category: log.category,
+      message: sanitizeSystemLogText(log.message),
+      details: log.details ? sanitizeSystemLogText(log.details) : null,
+      createdAt: new Date(log.createdAt),
+    })),
+    skipDuplicates: true,
+  }) : { count: 0 }
+  await prisma.tenantSystemLog.deleteMany({ where: { tenantId: tenant.id, createdAt: { lt: cutoff } } })
+  return { received: result.count }
 })
 
 app.post('/api/sync/push', async (request, reply) => {

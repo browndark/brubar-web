@@ -14,6 +14,7 @@ const tokenKey = 'brubar-crm-token'
 type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'CANCELED'
 type TenantPayment = { id: string; amountCents: number; method: string; status?: string; provider?: string; providerPaymentId?: string | null; paymentKind?: string; prorationCents?: number; paidAt: string; periodStartsAt: string | null; periodEndsAt: string | null; reference: string | null; note: string | null }
 type TenantAuditEvent = { id: string; actorEmail: string; action: string; details: unknown; createdAt: string }
+type TenantSystemLog = { id: string; level: 'INFO' | 'WARN' | 'ERROR'; category: string; message: string; details: string | null; createdAt: string }
 type CrmSession = { email: string; role: 'MASTER' | 'OPERATIONS' | 'SUPPORT'; name: string; csrfToken?: string }
 type CrmProfile = { id: string; name: string; email: string; role: 'OPERATIONS' | 'SUPPORT'; active: boolean; setupTokenExpiresAt: string | null; createdAt: string }
 type OperationalTenant = { id: string; businessName: string; contactName: string; email: string; phone: string; createdAt: string }
@@ -152,6 +153,8 @@ export default function CrmApp() {
   const [profileInviteLink, setProfileInviteLink] = useState('')
   const [auditLogs, setAuditLogs] = useState<Record<string, TenantAuditEvent[]>>({})
   const [auditTenant, setAuditTenant] = useState<string>()
+  const [systemLogs, setSystemLogs] = useState<Record<string, TenantSystemLog[]>>({})
+  const [systemLogTenant, setSystemLogTenant] = useState<string>()
   const [expanded, setExpanded] = useState<string>()
   const [activeView, setActiveView] = useState<CrmView>('home')
   const [dashboard, setDashboard] = useState<CrmDashboard>()
@@ -544,6 +547,23 @@ export default function CrmApp() {
       setAuditTenant(tenant.id)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível carregar o histórico.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function loadSystemLogs(tenant: Tenant) {
+    if (systemLogTenant === tenant.id) {
+      setSystemLogTenant(undefined)
+      return
+    }
+    setBusy(true); setError('')
+    try {
+      const result = await request<{ logs: TenantSystemLog[] }>(`/api/crm/tenants/${tenant.id}/system-logs`, token)
+      setSystemLogs((current) => ({ ...current, [tenant.id]: result.logs }))
+      setSystemLogTenant(tenant.id)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível carregar os logs do cliente.')
     } finally {
       setBusy(false)
     }
@@ -982,6 +1002,7 @@ export default function CrmApp() {
                   <button className="secondary-action" disabled={busy || Boolean(tenant.archivedAt)} onClick={() => void resetPassword(tenant)}><UserRoundKey size={15} /> Resetar senha</button>
                   <p>O acesso temporário ao painel só pode ser iniciado pela conversa de um ticket autorizado pelo cliente.</p>
                   <button className="secondary-action" disabled={busy} onClick={() => void loadAudit(tenant)}><Activity size={15} /> {auditTenant === tenant.id ? 'Fechar histórico' : 'Histórico administrativo'}</button>
+                  <button className="secondary-action" disabled={busy} onClick={() => void loadSystemLogs(tenant)}><Activity size={15} /> {systemLogTenant === tenant.id ? 'Fechar logs' : 'Logs do sistema (7 dias)'}</button>
                   <button className="secondary-action" disabled={busy} onClick={() => void setArchived(tenant, !tenant.archivedAt)}>
                     {tenant.archivedAt ? <><RotateCcw size={15} /> Restaurar cadastro</> : <><Archive size={15} /> Arquivar e cancelar</>}
                   </button>
@@ -993,6 +1014,15 @@ export default function CrmApp() {
                     <strong>{event.action.replace(/\./g, ' · ')}</strong>
                     <span>{new Date(event.createdAt).toLocaleString('pt-BR')} · {event.actorEmail}</span>
                     {event.details !== null && event.details !== undefined && <small>{JSON.stringify(event.details)}</small>}
+                  </article>)}
+                </section>}
+                {systemLogTenant === tenant.id && <section className="crm-audit-list">
+                  <h4>Logs do sistema do cliente (últimos 7 dias)</h4>
+                  {!systemLogs[tenant.id]?.length && <p>Nenhum log recebido ainda. O painel do cliente envia automaticamente ao abrir e a cada 5 minutos.</p>}
+                  {systemLogs[tenant.id]?.map((log) => <article key={log.id}>
+                    <strong>{log.level === 'ERROR' ? 'Erro' : log.level === 'WARN' ? 'Aviso' : 'Info'} · {log.category} · {log.message}</strong>
+                    <span>{new Date(log.createdAt).toLocaleString('pt-BR')}</span>
+                    {log.details && <small>{log.details}</small>}
                   </article>)}
                 </section>}
                 <section className="crm-public-menu">

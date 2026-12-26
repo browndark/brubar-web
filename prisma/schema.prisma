@@ -201,6 +201,7 @@ model Tenant {
   payments                TenantPayment[]
   supportTickets          SupportTicket[]
   notifications           CrmNotification[]
+  systemLogs              TenantSystemLog[]
   planChangeRequests      PlanChangeRequest[]
   billingAlertMessage     String?
   billingAlertCreatedAt   DateTime?
@@ -349,6 +350,23 @@ model CrmNotification {
 
   @@index([tenantId, createdAt])
   @@index([tenantId, readAt])
+}
+
+// Logs de acontecimentos enviados pelo painel do cliente (7 dias), para suporte.
+// O id vem do dispositivo: reenvio do mesmo log não duplica.
+model TenantSystemLog {
+  id        String   @id
+  tenantId  String
+  level     String
+  category  String
+  message   String
+  details   String?
+  createdAt DateTime
+  receivedAt DateTime @default(now())
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, level, createdAt])
 }
 
 model PlanChangeRequest {
