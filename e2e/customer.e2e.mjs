@@ -105,9 +105,8 @@ test('operação local: produto, mesa, cozinha, pagamento e histórico', async (
   await expect(page.getByRole('button', { name: 'Marcar pronto' })).toBeVisible()
   await page.getByRole('navigation', { name: 'Navegação principal' }).getByRole('button', { name: /^Mesas/ }).click()
   await page.getByRole('button', { name: /Mesa teste/ }).first().click()
-  await page.getByRole('button', { name: 'Fechar conta' }).click()
+  await page.getByRole('button', { name: /^Fechar comanda/ }).click()
   await page.getByRole('button', { name: 'Confirmar pagamento' }).click()
-  await page.getByRole('button', { name: 'Agora não' }).click()
   await page.getByRole('button', { name: 'Histórico', exact: true }).click()
   // Fechamento começa sem a taxa opcional: histórico registra só o consumo.
   await expect(page.getByRole('row').filter({ hasText: 'Mesa teste' })).toContainText('10,00')
