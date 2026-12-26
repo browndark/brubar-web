@@ -1,5 +1,7 @@
 # Estratégia de backup e recuperação de desastres
 
+> **Pendente para produção:** os objetivos e procedimentos abaixo não são evidência de recuperação testada. A rotina da API grava JSON cifrado em `BACKUP_ROOT` local e não envia arquivos para armazenamento externo; `BACKUP_OBJECT_LABEL` é apenas um rótulo. O filesystem do Render Free é efêmero, e os snapshots da API não demonstram uma cópia PostgreSQL transacional completa. É necessário implementar armazenamento independente, cobrir todos os bancos e testar a restauração antes de aceitar dados reais. Consulte [DEPLOYMENT.md](DEPLOYMENT.md).
+
 ## Objetivos
 
 - RPO: até 24 horas para operações de produção.
@@ -55,13 +57,26 @@ A API executa backups quando `BACKUP_ENABLED=true`:
 - central administrativo no início da execução;
 - todos os tenants ativos com banco vinculado;
 - cada 24 horas;
-- verificação local de integridade antes do registro;
+- cálculo do hash do arquivo cifrado antes do registro, sem ensaio automático de restauração;
 - registros `SUCCESS` e `FAILURE` no `BackupRun`;
 - auditoria CRM por tenant e central.
 
 Pode ser agendado por Render Cron, GitHub Actions, cron Linux ou serviço externo. A aplicação não depende de Docker.
 
 ## Execução manual
+
+### Ciclo completo de PostgreSQL e réplica
+
+O comando `npm run backup:cycle` roda em processo separado da API. Ele usa os executáveis PostgreSQL no PATH e lê variáveis do ambiente do processo. Não carrega o arquivo .env automaticamente. O ciclo não depende da flag BACKUP_ENABLED dos snapshots JSON.
+
+1. Disponibilizar `ADMIN_DATABASE_URL` ou `DATABASE_URL` do banco central, `TENANT_DB_ENCRYPTION_KEY` do cadastro de bancos e `BACKUP_ENCRYPTION_KEY` independente, com pelo menos 32 bytes. Manter as duas chaves em cofre separado. Usar conexão direta e testar as permissões de leitura de todas as tabelas necessárias.
+2. Definir diretórios absolutos distintos `BACKUP_ROOT` e `BACKUP_REPLICA_ROOT`. Montar no segundo um volume externo independente com acesso restrito e histórico de versões. No volume correto, provisionar uma única vez o arquivo `.brubar-volume` cujo conteúdo é o identificador definido em `BACKUP_REPLICA_ID`. Não criar o marcador na inicialização do job. O marcador detecta erros de montagem comuns, mas não comprova independência física.
+3. Agendar `npm run backup:cycle` em executor confiável, por exemplo a cada 12 horas para uma meta de perda de até 24 horas. Evitar sobreposição. O inventário cobre o central e estabelecimentos ativos, não arquivados, com databaseStatus ACTIVE. Banco ativo sem URL interrompe o ciclo. Definir cobertura separada para lojas arquivadas e bancos inativos conforme retenção.
+4. O ciclo cria dumps individuais, cifra cada um, copia para uma pasta UUID no segundo volume, relê, valida e publica `latest.json` por renomeação depois da última validação. O arquivo contém o identificador da pasta e uma lista de hashes. O arquivo 0 é o central. Os demais seguem a ordem por ID de loja. Para recuperar, conferir a identidade dentro de cada arquivo com `npm run backup:verify -- <arquivo>` antes de restaurar. Preservar versões antigas do índice e dos arquivos. Falhas podem deixar pastas incompletas sem publicação.
+5. Agendar `npm run backup:check` separadamente e alertar em saída diferente de zero ou ausência de execução. O comando compara o último conjunto completo ao cadastro atual e verifica idade máxima de 24 h, tipo, identificação, hash e decifragem. Mudanças no inventário exigem novo ciclo. Usar o mesmo ambiente com acesso ao central. Se o central estiver indisponível, seguir a recuperação pelo índice e pelas cópias sem depender do monitor.
+6. Aplicar política de retenção e proteção contra exclusão no provedor. O novo ciclo não remove réplicas antigas. O comando de retenção local não substitui a política externa. Acompanhar capacidade e custo. Os dumps são processados em memória e o limite atual da saída de pg_dump é 512 MiB por banco. Validar consumo com o volume esperado antes de implantar.
+
+O teste de regressão usa duas pastas temporárias na mesma máquina. Comprova a lógica, mas não a capacidade de sobreviver à perda da máquina. Os dumps de bancos diferentes não compartilham uma única transação. Reconciliar o intervalo entre eles na recuperação.
 
 ```powershell
 npm run backup:administrative
@@ -89,7 +104,7 @@ A restauração de produção deve ser acionada somente pelo operador mestre, em
 2. Copiar o arquivo de armazenamento separado.
 3. Verificar SHA-256 e descriptografia.
 4. Criar banco novo ou banco restaurado com nome distinto.
-5. Executar `pg_restore --clean --if-exists --no-owner --no-acl`.
+5. Em destino vazio, executar `pg_restore --single-transaction --exit-on-error --no-owner --no-acl` com o dump previamente decifrado.
 6. Executar migrations pendentes sem apagar dados.
 7. Executar testes de integridade e contagem de registros.
 8. Trocar o `encryptedDatabaseUrl` do tenant somente depois da confirmação.
@@ -100,10 +115,9 @@ Nunca usar restauração diretamente sobre o banco de produção.
 
 ## Restauração de teste
 
-Para arquivos sintéticos:
+Para snapshots JSON da API, a ferramenta valida as coleções do formato e extrai uma cópia JSON em claro no diretório de teste. Restringir acesso e descartar a cópia após conferir. Essa extração não popula um banco. O CLI de backup exige URL PostgreSQL. Dados sintéticos ficam restritos aos testes.
 
 ```powershell
-npm run backup:tenant -- tenant-ficticio
 npm run backup:restore-test -- C:\caminho\arquivo.brubar-backup brubar_tenant_test
 ```
 
@@ -117,7 +131,9 @@ TEST_DATABASE_URL=postgresql://.../brubar_tenant_test
 npm run backup:restore-test -- C:\caminho\dump.brubar-backup brubar_tenant_test
 ```
 
-A ferramenta rejeita URLs ou nomes de banco que não contenham `test`.
+Usar banco vazio com nome idêntico ao argumento, contendo o segmento `test` entre sublinhados ou em uma das extremidades. A URL deve estar sem parâmetros de consulta. A restauração não limpa o banco de destino. A verificação de formato e cabeçalho não substitui a execução de pg_restore.
+
+Para repetir a regressão com dados fictícios, disponibilize Docker com imagem local `postgres:16-alpine`, Node 22, dependências instaladas, Prisma gerado e clientes pg_dump e pg_restore 16 ou superiores no PATH. Reserve as portas locais 15433 e 18788 e execute `node scripts/local-staging.mjs regression`. O processo cria um contêiner descartável, migra três bancos, testa o caixa e as assinaturas e restaura os três dumps em bancos vazios. Não usa o volume do staging habitual. Os dados e a chave temporária são descartados ao final. O teste não mede recuperação do provedor.
 
 ## Recuperação de desastres
 

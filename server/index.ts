@@ -1,15 +1,18 @@
+import { encryptionKey, encryptDatabaseUrl, decryptDatabaseUrl } from './database-crypto.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { releaseRevision, validateRemoteStage } from './release.ts'
 import 'dotenv/config'
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
-import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { createCipheriv, createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+import { bindDatabase, prepareTenant, verifyNeonRuntime } from './database-binding.ts'
+import { databaseResourceId, isNeon, neonUrl } from './database-url.ts'
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
+import { buildOverdueSuspensionFilter } from './subscription-lifecycle.ts'
 import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantDatabaseRole, normalizeTenantDatabaseUrl } from './database-url.ts'
 import { calculateCheckout } from '../src/domain/finance.ts'
 import { normalizeRetentionPolicy } from '../src/domain/order-history.ts'
@@ -19,22 +22,43 @@ import { InMemoryRateLimiter } from './rate-limit.ts'
 import { base32Encode, verifyTotp } from './totp.ts'
 import { MFA_SETUP_TOKEN_KIND, MFA_VERIFY_TOKEN_KIND, databaseFingerprint, hasForeignTenantData, isMfaEnrollmentOpen } from './p0-security.ts'
 
-const prisma = new PrismaClient()
+const centralUrl = process.env.DATABASE_URL ?? ''
+const prisma = new PrismaClient({ datasourceUrl: isNeon(centralUrl) ? neonUrl(centralUrl, true) : centralUrl })
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 })
+const maintenance = process.env.BRUBAR_MAINTENANCE === 'true'
+if (maintenance) {
+  app.addHook('onRequest', async (request, reply) => {
+    if (request.url !== '/live' && request.url !== '/health') {
+      return reply.header('retry-after', '60').header('cache-control', 'no-store')
+        .code(503).send({ error: 'Manutenção temporária. Sincronização pausada.' })
+    }
+  })
+}
 app.setErrorHandler((error, _request, reply) => {
   const fastifyError = error as { code?: string; validation?: unknown }
   if (fastifyError.code === 'FST_ERR_CTP_INVALID_JSON_BODY') return reply.code(400).send({ error: 'JSON inválido.' })
   if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Dados inválidos.', details: error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })) })
   const statusCode = (error as { statusCode?: number }).statusCode
+  if (statusCode === 403) return reply.code(403).send({ error: 'Feature unavailable.', code: 'FEATURE_NOT_AVAILABLE' })
   if (statusCode === 409) return reply.code(409).send({ error: 'Conflito entre alterações da comanda.', code: 'SYNC_CONFLICT' })
   app.log.warn({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Request handling failed')
   return reply.code(500).send({ error: 'Erro interno temporário.' })
 })
-const execFileAsync = promisify(execFile)
 const tokenSecret = process.env.AUTH_TOKEN_SECRET ?? ''
 const CRM_TOKEN_KIND = 'crm'
 const TENANT_TOKEN_KIND = 'tenant'
 const SUPPORT_TOKEN_KIND = 'support'
+const MFA_TOKEN_KIND = 'mfa'
+const PASSWORD_CHANGE_TOKEN_KIND = 'password-change'
+const TEMPORARY_PASSWORD_MARKER_PREFIX = 'temporary-password:'
+// Senha temporária aleatória por reset (nunca uma padrão conhecida):
+// mostrada uma única vez no CRM para o suporte repassar ao cliente.
+function generateTemporaryPassword() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+  const bytes = randomBytes(8)
+  const suffix = [...bytes].map((byte) => alphabet[byte % alphabet.length]).join('')
+  return `Brubar-${suffix}`
+}
 const CRM_SESSION_MS = 8 * 60 * 60 * 1000
 const TENANT_SESSION_MS = 30 * 24 * 60 * 60 * 1000
 const SUPPORT_SESSION_MS = 30 * 60 * 1000
@@ -57,7 +81,7 @@ const establishmentSchema = z.object({
   address: z.string().optional(),
   serviceChargeRate: z.number(),
   currency: z.literal('BRL'),
-  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number() }).optional(),
+  appearance: z.object({ theme: z.enum(['light', 'dark']), contrast: z.enum(['standard', 'high']), brightness: z.number().min(0).max(120), pixKey: z.string().max(77).optional(), pixReceiverName: z.string().max(60).optional(), pixCity: z.string().max(40).optional(), employees: z.array(z.object({ id: z.string().max(80), name: z.string().trim().min(1).max(80), role: z.string().trim().max(60).optional(), active: z.boolean() })).max(100).optional(), menuCategories: z.array(z.string().trim().min(1).max(60)).max(60).optional(), logoUpdatedAt: z.string().max(40).optional() }).optional(),
   createdAt: z.iso.datetime(),
 })
 const tableSchema = z.object({
@@ -86,6 +110,7 @@ const orderSchema = z.object({
   publicRequestId: z.string().uuid().optional(),
   tableId: z.string(),
   attendantName: z.string(),
+  serverName: z.string().trim().max(80).optional(),
   items: z.array(z.record(z.string(), z.unknown())),
   openedAt: z.iso.datetime(),
   discountCents: z.number(),
@@ -102,7 +127,7 @@ const paymentSchema = z.object({
   id: z.string(),
   orderId: z.string(),
   method: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']),
-  amountCents: z.number(),
+  amountCents: z.number().int().nonnegative(),
   receivedCents: z.number().optional(),
   changeCents: z.number().optional(),
   createdAt: z.iso.datetime(),
@@ -154,16 +179,17 @@ const planInputSchema = z.object({
 
 type CrmRole = 'MASTER' | 'OPERATIONS' | 'SUPPORT'
 type CrmIdentity = { crmEmail: string; crmRole: CrmRole; crmProfileId?: string }
-type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; mfaSecretEncrypted?: string; exp: number }
+type TokenClaims = { kind: string; sid: string; tenantId?: string; authVersion?: number; crmEmail?: string; crmRole?: CrmRole; crmProfileId?: string; supportTicketId?: string; supportTokenId?: string; pixDigest?: string; mfaSecretEncrypted?: string; exp: number }
 type TenantClient = InstanceType<typeof PrismaClient>
 type TenantClientEntry = { url: string; client: TenantClient; lastUsedAt: number; activeRequests: number }
 const tenantClients = new Map<string, TenantClientEntry>()
-const tenantMigrations = new Map<string, Promise<void>>()
+const tenantMigrations = new Map<string, { encryptedUrl: string; task: Promise<void> }>()
 const TENANT_CLIENT_LIMIT = 20
 const TENANT_CLIENT_IDLE_MS = 5 * 60 * 1000
 const crmMasterEmail = (process.env.CRM_ADMIN_EMAIL ?? 'browndarklive@gmail.com').trim().toLowerCase()
 
 function requireSecretConfiguration() {
+  validateRemoteStage(process.env)
   if (process.env.NODE_ENV === 'production' && (tokenSecret.length < 32 || !process.env.CRM_ADMIN_PASSWORD)) {
     throw new Error('Configure AUTH_TOKEN_SECRET (32+ chars) and CRM_ADMIN_PASSWORD.')
   }
@@ -174,7 +200,7 @@ function requireSecretConfiguration() {
 
 function createToken(kind: string, tenantId?: string, authVersion?: number, crmIdentity?: CrmIdentity, supportAccess?: { ticketId: string; tokenId: string }, extraClaims?: { mfaSecretEncrypted?: string }) {
   if (tokenSecret.length < 32) throw new Error('AUTH_TOKEN_SECRET must contain at least 32 characters.')
-  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_SETUP_TOKEN_KIND || kind === MFA_VERIFY_TOKEN_KIND ? MFA_SETUP_SESSION_MS : TENANT_SESSION_MS
+  const lifetime = kind === CRM_TOKEN_KIND ? CRM_SESSION_MS : kind === SUPPORT_TOKEN_KIND ? SUPPORT_SESSION_MS : kind === MFA_TOKEN_KIND || kind === MFA_SETUP_TOKEN_KIND || kind === MFA_VERIFY_TOKEN_KIND ? MFA_SETUP_SESSION_MS : kind === PASSWORD_CHANGE_TOKEN_KIND ? 15 * 60 * 1000 : TENANT_SESSION_MS
   const sid = randomUUID()
   const payload = Buffer.from(JSON.stringify({ kind, sid, ...(tenantId ? { tenantId } : {}), ...(authVersion !== undefined ? { authVersion } : {}), ...crmIdentity, ...(supportAccess ? { supportTicketId: supportAccess.ticketId, supportTokenId: supportAccess.tokenId } : {}), ...extraClaims, exp: Date.now() + lifetime })).toString('base64url')
   const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
@@ -199,6 +225,16 @@ function verifyToken(token: string): TokenClaims | undefined {
   } catch {
     return undefined
   }
+}
+
+const PIX_CHANGE_TOKEN_KIND = 'pix-change'
+function pixSettingsDigest(appearance: { pixKey?: string; pixReceiverName?: string; pixCity?: string } | null | undefined) {
+  return createHmac('sha256', tokenSecret).update(JSON.stringify([appearance?.pixKey ?? '', appearance?.pixReceiverName ?? '', appearance?.pixCity ?? ''])).digest('hex')
+}
+function createPixChangeToken(tenantId: string, pixDigest: string) {
+  const payload = Buffer.from(JSON.stringify({ kind: PIX_CHANGE_TOKEN_KIND, sid: randomUUID(), tenantId, pixDigest, exp: Date.now() + 12 * 60 * 60 * 1000 })).toString('base64url')
+  const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url')
+  return `${payload}.${signature}`
 }
 
 function sessionHash(claims: TokenClaims) {
@@ -239,11 +275,20 @@ function readCookie(cookieHeader: string | undefined, name: string) {
   return undefined
 }
 
-function bearerClaims(request: { headers: { authorization?: string; cookie?: string } }) {
+function bearerClaims(request: { headers: { authorization?: string; cookie?: string }; url?: string }) {
   const value = request.headers.authorization
   if (value?.startsWith('Bearer ')) return verifyToken(value.slice(7))
-  const cookieToken = readCookie(request.headers.cookie, TENANT_COOKIE) ?? readCookie(request.headers.cookie, CRM_COOKIE)
-  return cookieToken ? verifyToken(cookieToken) : undefined
+  // The shop and the CRM can be logged in at the same time in one browser.
+  // Pick the cookie that belongs to the route being called, otherwise the
+  // tenant cookie shadows the CRM session (and vice versa).
+  const cookieNames = request.url?.startsWith('/api/crm')
+    ? [CRM_COOKIE, TENANT_COOKIE]
+    : [TENANT_COOKIE, CRM_COOKIE]
+  for (const name of cookieNames) {
+    const cookieToken = readCookie(request.headers.cookie, name)
+    if (cookieToken) return verifyToken(cookieToken)
+  }
+  return undefined
 }
 
 function csrfForClaims(claims: TokenClaims) {
@@ -357,28 +402,6 @@ async function verifyPassword(password: string, stored: string) {
   return expected.length === actual.length && timingSafeEqual(expected, actual)
 }
 
-function encryptionKey() {
-  const key = Buffer.from(process.env.TENANT_DB_ENCRYPTION_KEY ?? '', 'base64')
-  if (key.length !== 32) throw new Error('TENANT_DB_ENCRYPTION_KEY must be a base64-encoded 32-byte key.')
-  return key
-}
-
-function encryptDatabaseUrl(value: string) {
-  const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', encryptionKey(), iv)
-  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()])
-  return `${iv.toString('base64url')}.${cipher.getAuthTag().toString('base64url')}.${encrypted.toString('base64url')}`
-}
-
-function decryptDatabaseUrl(value: string) {
-  const [iv, tag, encrypted] = value.split('.')
-  if (!iv || !tag || !encrypted) throw new Error('Stored database credential is invalid.')
-  const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(iv, 'base64url'))
-  decipher.setAuthTag(Buffer.from(tag, 'base64url'))
-  return Buffer.concat([decipher.update(Buffer.from(encrypted, 'base64url')), decipher.final()]).toString('utf8')
-}
-
-
 function tenantDatabaseUrl(tenantId: string, encryptedUrl: string) {
   const now = Date.now()
   const existing = tenantClients.get(tenantId)
@@ -423,6 +446,17 @@ function hasActiveSubscription(tenant: { subscriptionStatus: string; trialEndsAt
   if (tenant.subscriptionStatus === 'TRIAL') return Boolean(tenant.trialEndsAt && tenant.trialEndsAt > now)
   if (tenant.subscriptionStatus !== 'ACTIVE') return false
   return !tenant.nextDueAt || tenant.nextDueAt > now
+}
+
+function isAllowedSubscriptionTransition(from: string, to: string) {
+  const allowed: Record<string, string[]> = {
+    TRIAL: ['TRIAL', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'],
+    ACTIVE: ['ACTIVE', 'PAST_DUE', 'SUSPENDED', 'CANCELED'],
+    PAST_DUE: ['PAST_DUE', 'ACTIVE', 'SUSPENDED', 'CANCELED'],
+    SUSPENDED: ['SUSPENDED', 'ACTIVE', 'CANCELED'],
+    CANCELED: ['CANCELED', 'ACTIVE'],
+  }
+  return Boolean(allowed[from]?.includes(to))
 }
 
 type TenantEntitlements = {
@@ -648,36 +682,50 @@ async function copyLegacyData(client: TenantClient, tenant: { id: string; busine
   })
 }
 
-async function migrateTenantDatabase(url: string) {
-  const prismaCli = fileURLToPath(new URL('../node_modules/prisma/build/index.js', import.meta.url))
-  await execFileAsync(process.execPath, [prismaCli, 'migrate', 'deploy'], {
-    cwd: process.cwd(),
-    env: { ...process.env, DATABASE_URL: url },
-    timeout: 10 * 60 * 1000,
-    maxBuffer: 8 * 1024 * 1024,
-  })
-}
-
 function ensureTenantDatabaseMigrated(tenantId: string, encryptedUrl: string) {
   const existing = tenantMigrations.get(tenantId)
-  if (existing) return existing
-  const migration = migrateTenantDatabase(decryptDatabaseUrl(encryptedUrl)).catch((error: unknown) => {
-    tenantMigrations.delete(tenantId)
+  if (existing?.encryptedUrl === encryptedUrl) return existing.task
+  const migration = prepareTenant(decryptDatabaseUrl(encryptedUrl), tenantId).catch((error: unknown) => {
+    if (tenantMigrations.get(tenantId)?.task === migration) tenantMigrations.delete(tenantId)
     throw error
   })
-  tenantMigrations.set(tenantId, migration)
+  tenantMigrations.set(tenantId, { encryptedUrl, task: migration })
   return migration
 }
 
-async function recordExpiredDelete(client: TenantClient, tenantId: string, eventId: string, entityType: 'Order' | 'Payment', entityId: string) {
-  await client.$transaction(async (tx) => {
-    await tx.syncChange.upsert({
-      where: { eventId },
-      create: { eventId, establishmentId: tenantId, entityType, entityId, operation: 'DELETE', payload: toPrismaJsonValue({ id: entityId }) },
-      update: {},
-    })
-    if (entityType === 'Order') {
-      const order = await tx.order.findUnique({ where: { id: entityId } })
+function syncConflict(message: string): never {
+  throw Object.assign(new Error(message), { statusCode: 409 })
+}
+
+async function hasRecentDeleteTombstone(client: Prisma.TransactionClient, entityType: 'Order' | 'Payment', entityId: string) {
+  const tombstone = await client.syncChange.findFirst({
+    where: { entityType, entityId, operation: 'DELETE' },
+    select: { id: true },
+  })
+  return Boolean(tombstone)
+}
+
+async function applyChange(tx: Prisma.TransactionClient, tenantId: string, change: z.infer<typeof changeSchema>, kitchen: boolean, settlements: Set<string>, pixChangeToken?: string) {
+  if (change.entityType === 'AdminUser') syncConflict('Use account management for users.')
+  const payloadValue = typeof change.payload === 'string' ? JSON.parse(change.payload) as unknown : change.payload
+  const payload = toPrismaJsonValue(z.record(z.string(), z.unknown()).parse(payloadValue))
+  const prior = await tx.syncChange.findUnique({ where: { eventId: change.id } })
+  if (prior) {
+    if (prior.establishmentId !== tenantId || prior.entityType !== change.entityType || prior.entityId !== change.entityId ||
+        prior.operation !== change.operation || !isDeepStrictEqual(prior.payload, payload)) syncConflict('Conflicting event ID.')
+    return
+  }
+  if (change.operation !== 'DELETE' && (change.entityType === 'Order' || change.entityType === 'Payment')) {
+    if (await hasRecentDeleteTombstone(tx, change.entityType, change.entityId)) syncConflict('Deleted financial record.')
+  }
+  await tx.syncChange.create({
+    data: { eventId: change.id, establishmentId: tenantId, entityType: change.entityType, entityId: change.entityId, operation: change.operation, payload },
+  })
+  if (change.operation === 'DELETE') {
+    if (change.entityType === 'VenueTable') await tx.venueTable.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+    if (change.entityType === 'Product') await tx.product.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+    if (change.entityType === 'Order') {
+      const order = await tx.order.findUnique({ where: { id: change.entityId } })
       if (order) {
         const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
         const payment = payments[0]
@@ -690,118 +738,87 @@ async function recordExpiredDelete(client: TenantClient, tenantId: string, event
           create: { id: `ledger:${order.id}`, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: new Date() },
           update: { closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
         })
-        await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', items: [] } })
+        await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', closedAt: order.closedAt ?? new Date(), items: [] } })
       }
     }
-  })
-}
-
-async function hasRecentDeleteTombstone(client: TenantClient, entityType: 'Order' | 'Payment', entityId: string) {
-  const tombstone = await client.syncChange.findFirst({
-    where: { entityType, entityId, operation: 'DELETE' },
-    select: { id: true },
-  })
-  return Boolean(tombstone)
-}
-
-async function applyChange(client: TenantClient, tenantId: string, change: z.infer<typeof changeSchema>) {
-  if (change.entityType === 'AdminUser') return
-  const payloadValue = typeof change.payload === 'string' ? JSON.parse(change.payload) as unknown : change.payload
-  const payload = toPrismaJsonValue(z.record(z.string(), z.unknown()).parse(payloadValue))
-  if (change.operation !== 'DELETE' && change.entityType === 'Order') {
-    const order = orderSchema.parse(payload)
-    if (await hasRecentDeleteTombstone(client, 'Order', order.id)) {
-      await recordExpiredDelete(client, tenantId, change.id, 'Order', order.id)
-      return
+    if (change.entityType === 'Payment') {
+      const payment = await tx.payment.findUnique({ where: { id: change.entityId } })
+      if (payment) {
+        await tx.financialLedger.updateMany({ where: { establishmentId: 'establishment', orderId: payment.orderId }, data: { paymentMethod: payment.method, totalCents: payment.amountCents } })
+      }
     }
+    if (change.entityType === 'Review') await tx.review.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
+    return
   }
-  if (change.operation !== 'DELETE' && change.entityType === 'Payment') {
-    const payment = paymentSchema.parse(payload)
-    const order = await client.order.findUnique({ where: { id: payment.orderId }, select: { status: true, productionStatus: true, openedAt: true, closedAt: true, tableId: true } })
-    if (!order || await hasRecentDeleteTombstone(client, 'Payment', payment.id)) {
-      await recordExpiredDelete(client, tenantId, change.id, 'Payment', payment.id)
-      return
+  if (change.entityType === 'Establishment') {
+    const value = establishmentSchema.parse(payload)
+    const current = await tx.establishment.findUnique({ where: { id: 'establishment' }, select: { appearance: true } })
+    const currentAppearance = (current?.appearance ?? {}) as { pixKey?: string; pixReceiverName?: string; pixCity?: string }
+    if (pixSettingsDigest(currentAppearance) !== pixSettingsDigest(value.appearance)) {
+      const claims = pixChangeToken ? verifyToken(pixChangeToken) : undefined
+      if (!claims || claims.kind !== PIX_CHANGE_TOKEN_KIND || claims.tenantId !== tenantId || claims.pixDigest !== pixSettingsDigest(value.appearance)) {
+        throw Object.assign(new Error('Confirme a senha da conta para alterar os dados Pix.'), { statusCode: 403 })
+      }
     }
-  }
-  await client.$transaction(async (tx) => {
-    await tx.syncChange.upsert({
-      where: { eventId: change.id },
-      create: { eventId: change.id, establishmentId: tenantId, entityType: change.entityType, entityId: change.entityId, operation: change.operation, payload },
-      update: {},
+    await tx.establishment.upsert({
+      where: { id: 'establishment' },
+      create: { id: 'establishment', name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance, createdAt: new Date(value.createdAt) },
+      update: { name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance },
     })
-    if (change.operation === 'DELETE') {
-      if (change.entityType === 'VenueTable') await tx.venueTable.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      if (change.entityType === 'Product') await tx.product.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      if (change.entityType === 'Order') {
-        const order = await tx.order.findUnique({ where: { id: change.entityId } })
-        if (order) {
-          const payments = await tx.payment.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'desc' }, take: 1 })
-          const payment = payments[0]
-          const items = Array.isArray(order.items) ? order.items as Array<{ quantity?: number; priceCents?: number }> : []
-          const itemCount = items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
-          const subtotalCents = items.reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.priceCents) || 0), 0)
-          const totalCents = order.totalCents ?? subtotalCents
-          await tx.financialLedger.upsert({
-            where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
-            create: { id: `ledger:${order.id}`, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: new Date() },
-            update: { closedAt: order.closedAt ?? order.openedAt, status: 'CANCELED', paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
-          })
-          await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELED', productionStatus: 'CANCELED', attendantName: 'Cliente anonimizado', closedAt: order.closedAt ?? new Date(), items: [] } })
-        }
-      }
-      if (change.entityType === 'Payment') {
-        const payment = await tx.payment.findUnique({ where: { id: change.entityId } })
-        if (payment) {
-          await tx.financialLedger.updateMany({ where: { establishmentId: 'establishment', orderId: payment.orderId }, data: { paymentMethod: payment.method, totalCents: payment.amountCents } })
-        }
-      }
-      if (change.entityType === 'Review') await tx.review.deleteMany({ where: { id: change.entityId, establishmentId: 'establishment' } })
-      return
+  } else if (change.entityType === 'VenueTable') {
+    const value = tableSchema.parse(payload)
+    await tx.venueTable.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', openedAt: value.openedAt ? new Date(value.openedAt) : null }, update: { name: value.name, sector: value.sector, status: value.status, attendantName: value.attendantName, openedAt: value.openedAt ? new Date(value.openedAt) : null, totalCents: value.totalCents } })
+  } else if (change.entityType === 'Product') {
+    const value = productSchema.parse(payload)
+    await tx.product.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt), updatedAt: new Date(value.updatedAt) }, update: { section: value.section, category: value.category, name: value.name, description: value.description, priceCents: value.priceCents, favorite: value.favorite, active: value.active, updatedAt: new Date(value.updatedAt) } })
+  } else if (change.entityType === 'Order') {
+    const value = orderSchema.parse(payload)
+    if (value.id !== change.entityId) syncConflict('Order ID mismatch.')
+    if (value.status === 'PAID') settlements.add(value.id)
+    const existing = await tx.order.findUnique({ where: { id: value.id } })
+    const paidCompletion = value.status === 'PAID' && value.productionStatus === 'COMPLETED'
+    if (!kitchen && !paidCompletion && (value.productionStatus !== (existing?.productionStatus ?? 'RECEIVED') ||
+        (value.kanbanHiddenAt ?? null) !== (existing?.kanbanHiddenAt?.toISOString() ?? null))) {
+      throw Object.assign(new Error('Kitchen feature required.'), { statusCode: 403 })
     }
-    if (change.entityType === 'Establishment') {
-      const value = establishmentSchema.parse(payload)
-      await tx.establishment.upsert({
-        where: { id: 'establishment' },
-        create: { id: 'establishment', name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance, createdAt: new Date(value.createdAt) },
-        update: { name: value.name, phone: value.phone, address: value.address, serviceChargeRate: value.serviceChargeRate, currency: value.currency, appearance: value.appearance },
-      })
-    } else if (change.entityType === 'VenueTable') {
-      const value = tableSchema.parse(payload)
-      await tx.venueTable.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', openedAt: value.openedAt ? new Date(value.openedAt) : null }, update: { name: value.name, sector: value.sector, status: value.status, attendantName: value.attendantName, openedAt: value.openedAt ? new Date(value.openedAt) : null, totalCents: value.totalCents } })
-    } else if (change.entityType === 'Product') {
-      const value = productSchema.parse(payload)
-      await tx.product.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt), updatedAt: new Date(value.updatedAt) }, update: { section: value.section, category: value.category, name: value.name, description: value.description, priceCents: value.priceCents, favorite: value.favorite, active: value.active, updatedAt: new Date(value.updatedAt) } })
-    } else if (change.entityType === 'Order') {
-      const value = orderSchema.parse(payload)
-      const existing = await tx.order.findUnique({ where: { id: value.id }, select: { updatedAt: true } })
-      if (value.updatedAt && existing && existing.updatedAt.getTime() > Date.parse(value.updatedAt)) {
-        const conflict = new Error('Comanda foi alterada em outro dispositivo.') as Error & { statusCode: number }
-        conflict.statusCode = 409
-        throw conflict
-      }
-      await tx.order.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
-    } else if (change.entityType === 'Payment') {
-      const value = paymentSchema.parse(payload)
-      await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })
-    } else if (change.entityType === 'RetentionPolicy') {
-      const value = retentionPolicySchema.parse(payload)
-      await tx.retentionPolicy.upsert({
-        where: { establishmentId: 'establishment' },
-        create: { establishmentId: 'establishment', operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
-        update: { operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
-      })
-    } else if (change.entityType === 'FinancialLedger') {
-      const value = financialLedgerSchema.parse(payload)
-      await tx.financialLedger.upsert({
-        where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: value.orderId } },
-        create: { id: value.id, establishmentId: 'establishment', orderId: value.orderId, closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
-        update: { closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
-      })
-    } else if (change.entityType === 'Review') {
-      const value = reviewSchema.parse(payload)
-      await tx.review.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, attendantName: value.attendantName, rating: value.rating, comment: value.comment, createdAt: new Date(value.createdAt) } })
+    if (existing?.status === 'PAID' && (value.status !== 'PAID' || value.totalCents !== existing.totalCents ||
+        value.paymentMethod !== existing.paymentMethod || value.closedAt !== existing.closedAt?.toISOString() ||
+        !isDeepStrictEqual(value.items, existing.items) || value.discountCents !== existing.discountCents ||
+        value.serviceChargeRate !== existing.serviceChargeRate)) syncConflict('Order already settled.')
+    if (value.updatedAt && existing && existing.updatedAt.getTime() > Date.parse(value.updatedAt)) {
+      const conflict = new Error('Comanda foi alterada em outro dispositivo.') as Error & { statusCode: number }
+      conflict.statusCode = 409
+      throw conflict
     }
-  })
+    const { serverName: _serverName, ...orderValue } = value
+    await tx.order.upsert({ where: { id: value.id }, create: { ...orderValue, establishmentId: 'establishment', items: value.items as object, openedAt: new Date(value.openedAt), closedAt: value.closedAt ? new Date(value.closedAt) : null, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null }, update: { tableId: value.tableId, attendantName: value.attendantName, items: toPrismaJsonValue(value.items), openedAt: new Date(value.openedAt), discountCents: value.discountCents, serviceChargeRate: value.serviceChargeRate, status: value.status, productionStatus: value.productionStatus, totalCents: value.totalCents, closedAt: value.closedAt ? new Date(value.closedAt) : null, paymentMethod: value.paymentMethod, kanbanHiddenAt: value.kanbanHiddenAt ? new Date(value.kanbanHiddenAt) : null, updatedAt: value.updatedAt ? new Date(value.updatedAt) : undefined, ...(value.publicRequestId ? { publicRequestId: value.publicRequestId } : {}) } })
+  } else if (change.entityType === 'Payment') {
+    const value = paymentSchema.parse(payload)
+    if (value.id !== change.entityId) syncConflict('Payment ID mismatch.')
+    settlements.add(value.orderId)
+    const order = await tx.order.findUnique({ where: { id: value.orderId } })
+    if (!order || order.status === 'CANCELED') syncConflict('Order unavailable.')
+    const paid = await tx.payment.findFirst({ where: { OR: [{ orderId: value.orderId }, { id: value.id }] } })
+    if (paid) syncConflict('Payment already recorded.')
+    await tx.payment.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, method: value.method, amountCents: value.amountCents, receivedCents: value.receivedCents, changeCents: value.changeCents, createdAt: new Date(value.createdAt) } })
+  } else if (change.entityType === 'RetentionPolicy') {
+    const value = retentionPolicySchema.parse(payload)
+    await tx.retentionPolicy.upsert({
+      where: { establishmentId: 'establishment' },
+      create: { establishmentId: 'establishment', operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
+      update: { operationalDays: value.operationalDays, archiveDays: value.archiveDays, financialDays: value.financialDays, updatedAt: new Date(value.updatedAt) },
+    })
+  } else if (change.entityType === 'FinancialLedger') {
+    const value = financialLedgerSchema.parse(payload)
+    await tx.financialLedger.upsert({
+      where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: value.orderId } },
+      create: { id: value.id, establishmentId: 'establishment', orderId: value.orderId, closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
+      update: { closedAt: new Date(value.closedAt), status: value.status, paymentMethod: value.paymentMethod, subtotalCents: value.subtotalCents, discountCents: value.discountCents, serviceChargeCents: value.serviceChargeCents, totalCents: value.totalCents, itemCount: value.itemCount, archivedAt: new Date(value.archivedAt) },
+    })
+  } else if (change.entityType === 'Review') {
+    const value = reviewSchema.parse(payload)
+    await tx.review.upsert({ where: { id: value.id }, create: { ...value, establishmentId: 'establishment', createdAt: new Date(value.createdAt) }, update: { orderId: value.orderId, attendantName: value.attendantName, rating: value.rating, comment: value.comment, createdAt: new Date(value.createdAt) } })
+  }
 }
 
 async function purgeTenantHistory(client: TenantClient, now = new Date()) {
@@ -830,11 +847,11 @@ async function purgeTenantHistory(client: TenantClient, now = new Date()) {
       await tx.financialLedger.upsert({
         where: { establishmentId_orderId: { establishmentId: 'establishment', orderId: order.id } },
         create: { id: ledgerId, establishmentId: 'establishment', orderId: order.id, closedAt: order.closedAt ?? order.openedAt, status: order.status, paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount, archivedAt: now },
-        update: { closedAt: order.closedAt ?? order.openedAt, status: order.status, paymentMethod: order.paymentMethod ?? payment?.method ?? null, subtotalCents, discountCents: order.discountCents, serviceChargeCents: Math.max(0, totalCents - subtotalCents + order.discountCents), totalCents, itemCount },
+        update: {},
       })
       await tx.order.update({
         where: { id: order.id },
-        data: { attendantName: 'Cliente anonimizado', items: [], kanbanHiddenAt: order.kanbanHiddenAt ?? now },
+        data: { attendantName: 'Cliente anonimizado', kanbanHiddenAt: order.kanbanHiddenAt ?? now },
       })
       await tx.review.updateMany({
         where: { orderId: order.id },
@@ -857,6 +874,7 @@ function runTenantHistoryRetention() {
     for (const tenant of tenants) {
       if (!tenant.encryptedDatabaseUrl) continue
       try {
+        await ensureTenantDatabaseMigrated(tenant.id, tenant.encryptedDatabaseUrl)
         const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
         try {
           const removed = await purgeTenantHistory(entry.client)
@@ -892,13 +910,25 @@ app.addHook('onSend', async (_request, reply, payload) => {
 })
 app.addHook('preHandler', async (request, reply) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return
-  const cookieToken = readCookie(request.headers.cookie, TENANT_COOKIE) ?? readCookie(request.headers.cookie, CRM_COOKIE)
+  const cookieNames = request.url.startsWith('/api/crm')
+    ? [CRM_COOKIE, TENANT_COOKIE]
+    : [TENANT_COOKIE, CRM_COOKIE]
+  const cookieToken = cookieNames
+    .map((name) => readCookie(request.headers.cookie, name))
+    .find(Boolean)
   if (!cookieToken) return
   const exempt = [
     '/api/crm/login',
+    // MFA challenge endpoints authenticate with the mfaToken in the body,
+    // before any CRM cookie exists; a shop cookie in the same browser must
+    // not make them demand a CSRF token they cannot have yet.
+    '/api/crm/mfa/verify',
+    '/api/crm/mfa/setup-confirm',
     '/api/crm/profiles/setup-password',
     '/api/auth/login',
     '/api/auth/setup-password',
+    '/api/auth/password-reset-request',
+    '/api/auth/change-temporary-password',
   ].some((path) => request.url.startsWith(path))
   if (exempt) return
   const claims = verifyToken(cookieToken)
@@ -961,12 +991,21 @@ function rateLimit(
 const tenantClientReaper = setInterval(evictTenantClients, 60_000)
 tenantClientReaper.unref()
 requireSecretConfiguration()
+if (!maintenance) {
+  if (isNeon(centralUrl)) await verifyNeonRuntime(prisma, 'master')
+  else await bindDatabase(prisma, 'master')
+}
+
+app.get('/live', async (_request, reply) => {
+  reply.header('cache-control', 'no-store')
+  return { ok: true, maintenance, revision: releaseRevision(process.env) }
+})
 
 app.get('/health', async (_request, reply) => {
   reply.header('cache-control', 'no-store')
   try {
     await prisma.$queryRaw`SELECT 1`
-    return { ok: true, service: 'brubar-api', database: 'connected' }
+    return { ok: true, service: 'brubar-api', database: 'connected', revision: releaseRevision(process.env) }
   } catch (error) {
     app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Central database health check failed')
     return reply.code(503).send({ ok: false, service: 'brubar-api', database: 'unavailable' })
@@ -980,27 +1019,160 @@ async function findPublicTenant(slug: string) {
   return tenant
 }
 
+// Fotos dos produtos ficam em arquivo local no servidor, fora do banco de
+// dados: uploads/product-images/<tenantId>/<productId>.jpg (raiz configurável
+// por PRODUCT_IMAGES_ROOT, para apontar para um disco persistente em produção).
+const productImagesRoot = path.resolve(process.env.PRODUCT_IMAGES_ROOT ?? 'uploads/product-images')
+const safeImageSegment = /^[A-Za-z0-9_-]{1,120}$/
+function productImagePath(tenantId: string, productId: string) {
+  if (!safeImageSegment.test(tenantId) || !safeImageSegment.test(productId)) return undefined
+  return path.join(productImagesRoot, tenantId, `${productId}.jpg`)
+}
+// Foto de perfil do estabelecimento: arquivo local no servidor, fora do
+// banco de dados: uploads/establishment-images/<tenantId>.jpg
+const establishmentImagesRoot = path.resolve(process.env.ESTABLISHMENT_IMAGES_ROOT ?? 'uploads/establishment-images')
+function establishmentImagePath(tenantId: string) {
+  if (!safeImageSegment.test(tenantId)) return undefined
+  return path.join(establishmentImagesRoot, `${tenantId}.jpg`)
+}
+async function establishmentImageVersion(tenantId: string) {
+  const filePath = establishmentImagePath(tenantId)
+  if (!filePath) return undefined
+  try {
+    const info = await stat(filePath)
+    return info.isFile() ? Math.floor(info.mtimeMs) : undefined
+  } catch {
+    return undefined
+  }
+}
+async function productImageVersion(tenantId: string, productId: string) {
+  const filePath = productImagePath(tenantId, productId)
+  if (!filePath) return undefined
+  try {
+    const info = await stat(filePath)
+    return info.isFile() ? Math.floor(info.mtimeMs) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 app.get('/api/public/:slug/menu', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
-  reply.header('cache-control', 'public, max-age=60, stale-while-revalidate=300')
+  const query = z.object({ mesa: z.string().trim().min(1).max(120).optional() }).parse(request.query)
+  reply.header('cache-control', 'no-store')
   const tenant = await findPublicTenant(params.slug)
   if (!tenant) return reply.code(404).send({ error: 'Cardápio não disponível.' })
   const entitlements = await resolveTenantEntitlements(tenant)
   if (entitlements.features.qr_menu !== 'AVAILABLE') return entitlementDenied(reply, 'qr_menu')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
-    const [establishment, products] = await Promise.all([
+    const [establishment, products, table] = await Promise.all([
       entry.client.establishment.findUnique({ where: { id: 'establishment' } }),
-      entry.client.product.findMany({ where: { establishmentId: 'establishment', active: true }, orderBy: [{ section: 'asc' }, { category: 'asc' }, { name: 'asc' }] }),
+      entry.client.product.findMany({ where: { establishmentId: 'establishment', active: true }, orderBy: [{ category: 'asc' }, { name: 'asc' }] }),
+      query.mesa ? entry.client.venueTable.findUnique({ where: { id: query.mesa } }) : Promise.resolve(null),
     ])
     if (!establishment) return reply.code(404).send({ error: 'Cardápio não disponível.' })
+    if (query.mesa && (!table || table.establishmentId !== 'establishment')) return reply.code(400).send({ error: 'QR de mesa inválido. Peça ajuda ao atendimento.' })
     return {
-      establishment: { name: establishment.name, phone: establishment.phone, address: establishment.address, serviceChargeRate: establishment.serviceChargeRate },
-      products: products.map(({ id, section, category, name, description, priceCents }) => ({ id, section, category, name, description, priceCents })),
+      establishment: { name: establishment.name, phone: establishment.phone, address: establishment.address, serviceChargeRate: establishment.serviceChargeRate, imageUrl: await establishmentImageVersion(tenant.id).then((version) => version ? `/api/public/${params.slug}/image?v=${version}` : null) },
+      categories: ((establishment.appearance as { menuCategories?: unknown } | null)?.menuCategories as string[] | undefined) ?? [],
+      table: table ? { id: table.id, name: table.name, sector: table.sector, status: table.status, openedAt: table.openedAt?.toISOString() ?? null } : null,
+      products: await Promise.all(products.map(async ({ id, section, category, name, description, priceCents }) => {
+        const version = await productImageVersion(tenant.id, id)
+        return { id, section, category, name, description, priceCents, imageUrl: version ? `/api/public/${params.slug}/products/${id}/image?v=${version}` : null }
+      })),
     }
   } finally {
     releaseTenantClient(tenant.id)
   }
+})
+
+app.get('/api/public/:slug/products/:productId/image', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80), productId: z.string().min(1).max(120) }).parse(request.params)
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const filePath = productImagePath(tenant.id, params.productId)
+  if (!filePath) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
+  try {
+    const product = await entry.client.product.findUnique({ where: { id: params.productId } })
+    if (!product || !product.active || product.establishmentId !== 'establishment') return reply.code(404).send({ error: 'Foto não encontrada.' })
+    const image = await readFile(filePath).catch(() => undefined)
+    if (!image) return reply.code(404).send({ error: 'Foto não encontrada.' })
+    return reply.header('content-type', 'image/jpeg').header('cache-control', 'public, max-age=86400, immutable').send(image)
+  } finally {
+    releaseTenantClient(tenant.id)
+  }
+})
+
+app.put('/api/products/:productId/image', async (request, reply) => {
+  const params = z.object({ productId: z.string().min(1).max(120) }).parse(request.params)
+  const input = z.object({ imageBase64: z.string().min(100).max(900_000) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `product-image:${request.ip}`, 60, 10 * 60 * 1000)) return
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera fotos do cardápio.' })
+  const filePath = productImagePath(authenticated.tenant.id, params.productId)
+  if (!filePath) return reply.code(400).send({ error: 'Produto inválido.' })
+  const image = Buffer.from(input.imageBase64, 'base64')
+  // O painel sempre envia JPEG já reduzido; qualquer outra coisa é recusada.
+  if (image.length < 100 || image.length > 600_000 || image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) {
+    return reply.code(400).send({ error: 'Envie uma foto válida (JPEG de até 600 KB).' })
+  }
+  await mkdir(path.dirname(filePath), { recursive: true })
+  await writeFile(filePath, image)
+  const version = await productImageVersion(authenticated.tenant.id, params.productId)
+  return { imageUrl: version ? `/api/public/${authenticated.tenant.publicSlug}/products/${params.productId}/image?v=${version}` : null }
+})
+
+app.delete('/api/products/:productId/image', async (request, reply) => {
+  const params = z.object({ productId: z.string().min(1).max(120) }).parse(request.params)
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera fotos do cardápio.' })
+  const filePath = productImagePath(authenticated.tenant.id, params.productId)
+  if (!filePath) return reply.code(400).send({ error: 'Produto inválido.' })
+  await unlink(filePath).catch(() => undefined)
+  return { imageUrl: null }
+})
+
+app.get('/api/public/:slug/image', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80) }).parse(request.params)
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const filePath = establishmentImagePath(tenant.id)
+  if (!filePath) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  const image = await readFile(filePath).catch(() => undefined)
+  if (!image) return reply.code(404).send({ error: 'Foto não encontrada.' })
+  return reply.header('content-type', 'image/jpeg').header('cache-control', 'public, max-age=86400, immutable').send(image)
+})
+
+app.put('/api/establishment/image', async (request, reply) => {
+  const input = z.object({ imageBase64: z.string().min(100).max(900_000) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `establishment-image:${request.ip}`, 60, 10 * 60 * 1000)) return
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera a foto de perfil.' })
+  const filePath = establishmentImagePath(authenticated.tenant.id)
+  if (!filePath) return reply.code(400).send({ error: 'Estabelecimento inválido.' })
+  const image = Buffer.from(input.imageBase64, 'base64')
+  if (image.length < 100 || image.length > 600_000 || image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) {
+    return reply.code(400).send({ error: 'Envie uma foto válida (JPEG de até 600 KB).' })
+  }
+  await mkdir(path.dirname(filePath), { recursive: true })
+  await writeFile(filePath, image)
+  const version = await establishmentImageVersion(authenticated.tenant.id)
+  return { version, imageUrl: version ? `/api/public/${authenticated.tenant.publicSlug}/image?v=${version}` : null }
+})
+
+app.delete('/api/establishment/image', async (request, reply) => {
+  const authenticated = await authenticatedTenant(request, reply)
+  if (!authenticated) return
+  if (authenticated.support) return reply.code(403).send({ error: 'Sessão de suporte não altera a foto de perfil.' })
+  const filePath = establishmentImagePath(authenticated.tenant.id)
+  if (!filePath) return reply.code(400).send({ error: 'Estabelecimento inválido.' })
+  await unlink(filePath).catch(() => undefined)
+  return { imageUrl: null }
 })
 
 app.post('/api/public/:slug/orders', async (request, reply) => {
@@ -1013,7 +1185,7 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
   const input = z.object({
     requestId: z.uuid(),
     customerName: z.string().trim().min(1).max(120),
-    tableId: z.string().trim().min(1).max(120).optional(),
+    tableId: z.string().trim().min(1).max(120),
     items: z.array(z.object({ productId: z.string().min(1).max(120), quantity: z.number().int().min(1).max(30) })).min(1).max(40),
   }).parse(request.body)
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
@@ -1027,57 +1199,128 @@ app.post('/api/public/:slug/orders', async (request, reply) => {
         duplicated: true,
       })
     }
-    const products = await entry.client.product.findMany({
-      where: { id: { in: input.items.map((item) => item.productId) }, establishmentId: 'establishment', active: true },
-    })
+    const [products, table, establishment] = await Promise.all([
+      entry.client.product.findMany({
+        where: { id: { in: input.items.map((item) => item.productId) }, establishmentId: 'establishment', active: true },
+      }),
+      entry.client.venueTable.findUnique({ where: { id: input.tableId } }),
+      entry.client.establishment.findUnique({ where: { id: 'establishment' } }),
+    ])
     const productById = new Map(products.map((product) => [product.id, product]))
     if (input.items.some((item) => !productById.has(item.productId))) return reply.code(400).send({ error: 'Um ou mais produtos não estão disponíveis. Atualize o cardápio.' })
-    if (input.tableId) {
-      const table = await entry.client.venueTable.findUnique({ where: { id: input.tableId } })
-      if (!table || table.establishmentId !== 'establishment') return reply.code(400).send({ error: 'Mesa inválida para este estabelecimento.' })
-    }
-    const establishment = await entry.client.establishment.findUnique({ where: { id: 'establishment' } })
+    if (!table || table.establishmentId !== 'establishment') return reply.code(400).send({ error: 'QR de mesa inválido. Peça ajuda ao atendimento.' })
     if (!establishment) return reply.code(404).send({ error: 'Cardápio não disponível.' })
-    const items = input.items.map(({ productId, quantity }) => {
+
+    const now = new Date()
+    // Sessão de atendimento da mesa: começa na abertura ou no primeiro pedido pelo QR
+    // e só termina quando a última comanda da mesa é paga no painel.
+    const sessionInProgress = (table.status === 'OCCUPIED' || table.status === 'WAITING_PAYMENT') && table.openedAt
+    const sessionOpenedAt: Date = sessionInProgress && table.openedAt ? table.openedAt : now
+    const legacyTableId = `qr:${tenant.publicSlug}:${table.id}`
+
+    // Comanda separada por cliente dentro da mesma sessão da mesa.
+    const openComanda = sessionInProgress ? await entry.client.order.findFirst({
+      where: {
+        establishmentId: 'establishment',
+        status: 'OPEN',
+        publicRequestId: { not: null },
+        tableId: { in: [table.id, legacyTableId] },
+        attendantName: { equals: input.customerName, mode: 'insensitive' },
+        openedAt: { gte: sessionOpenedAt },
+      },
+      orderBy: { openedAt: 'asc' },
+    }) : null
+
+    const incoming = input.items.map(({ productId, quantity }) => {
       const product = productById.get(productId)!
       return { id: product.id, section: product.section, category: product.category, name: product.name, description: product.description, priceCents: product.priceCents, favorite: product.favorite, active: product.active, createdAt: product.createdAt.toISOString(), updatedAt: product.updatedAt.toISOString(), quantity }
     })
+    const previousItems = openComanda && Array.isArray(openComanda.items) ? openComanda.items as Array<Record<string, unknown> & { id: string; quantity: number; priceCents: number }> : []
+    const items = [...previousItems]
+    for (const item of incoming) {
+      const found = items.find((current) => current.id === item.id)
+      if (found) found.quantity += item.quantity
+      else items.push(item)
+    }
+    // Total da comanda sem taxa: a taxa de serviço é opcional e decidida no pagamento.
     const totalCents = calculateCheckout({
       lines: items.map((item) => ({ quantity: item.quantity, unitPriceCents: item.priceCents })),
-      discountCents: 0,
-      serviceChargeRate: establishment.serviceChargeRate,
+      discountCents: openComanda?.discountCents ?? 0,
+      serviceChargeRate: 0,
     }).totalCents
-    const openedAt = new Date()
+    const registeredEmployees = (establishment.appearance as { employees?: Array<{ name?: unknown; active?: unknown }> } | null)?.employees ?? []
+    const tableServerName = table.attendantName && registeredEmployees.some((employee) => employee.active !== false && employee.name === table.attendantName) ? table.attendantName : undefined
     const order = {
-      id: randomUUID(),
+      id: openComanda?.id ?? randomUUID(),
       publicRequestId: input.requestId,
-      tableId: input.tableId ? `qr:${tenant.publicSlug}:${input.tableId}` : `qr:${tenant.publicSlug}`,
-      attendantName: input.customerName,
+      tableId: table.id,
+      attendantName: openComanda?.attendantName ?? input.customerName,
+      serverName: tableServerName,
       items,
-      openedAt: openedAt.toISOString(),
-      discountCents: 0,
+      openedAt: (openComanda?.openedAt ?? now).toISOString(),
+      updatedAt: now.toISOString(),
+      discountCents: openComanda?.discountCents ?? 0,
       serviceChargeRate: establishment.serviceChargeRate,
       status: 'OPEN' as const,
       productionStatus: 'RECEIVED' as const,
       totalCents,
     }
+    const tablePayload = {
+      id: table.id,
+      name: table.name,
+      sector: table.sector,
+      status: 'OCCUPIED' as const,
+      attendantName: table.attendantName ?? input.customerName,
+      openedAt: sessionOpenedAt.toISOString(),
+      totalCents: 0,
+    }
     await entry.client.$transaction(async (tx) => {
       await tx.order.upsert({
-        where: { publicRequestId: input.requestId },
-        create: { ...order, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt },
-        update: {},
+        where: { id: order.id },
+        create: { id: order.id, publicRequestId: order.publicRequestId, tableId: order.tableId, attendantName: order.attendantName, discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate, status: order.status, productionStatus: order.productionStatus, totalCents: order.totalCents, establishmentId: 'establishment', items: toPrismaJsonValue(items), openedAt: new Date(order.openedAt) },
+        update: { publicRequestId: order.publicRequestId, tableId: order.tableId, attendantName: order.attendantName, items: toPrismaJsonValue(items), discountCents: order.discountCents, serviceChargeRate: order.serviceChargeRate, status: order.status, productionStatus: order.productionStatus, totalCents: order.totalCents, closedAt: null },
+      })
+      const openOrders = await tx.order.findMany({ where: { establishmentId: 'establishment', status: 'OPEN', tableId: { in: [table.id, legacyTableId] } } })
+      tablePayload.totalCents = openOrders.reduce((sum, current) => {
+        const lines = Array.isArray(current.items) ? current.items as Array<{ quantity?: number; priceCents?: number }> : []
+        return sum + Math.max(0, lines.reduce((lineSum, line) => lineSum + (line.quantity ?? 0) * (line.priceCents ?? 0), 0) - current.discountCents)
+      }, 0)
+      await tx.venueTable.update({
+        where: { id: table.id },
+        data: { status: tablePayload.status, attendantName: tablePayload.attendantName, openedAt: sessionOpenedAt, totalCents: tablePayload.totalCents },
       })
       await tx.syncChange.upsert({
         where: { eventId: input.requestId },
-        create: { establishmentId: tenant.id, eventId: input.requestId, entityType: 'Order', entityId: order.id, operation: 'CREATE', payload: toPrismaJsonValue(order) },
+        create: { establishmentId: tenant.id, eventId: input.requestId, entityType: 'Order', entityId: order.id, operation: openComanda ? 'UPDATE' : 'CREATE', payload: toPrismaJsonValue(order) },
+        update: {},
+      })
+      await tx.syncChange.upsert({
+        where: { eventId: `${input.requestId}:table` },
+        create: { establishmentId: tenant.id, eventId: `${input.requestId}:table`, entityType: 'VenueTable', entityId: table.id, operation: 'UPDATE', payload: toPrismaJsonValue(tablePayload) },
         update: {},
       })
     })
-    return reply.code(201).send({ orderId: order.id, totalCents, status: order.productionStatus })
+    return reply.code(openComanda ? 200 : 201).send({
+      orderId: order.id,
+      totalCents,
+      status: order.productionStatus,
+      customerName: order.attendantName,
+      table: { id: table.id, name: table.name, sector: table.sector, openedAt: sessionOpenedAt.toISOString() },
+    })
   } finally {
     releaseTenantClient(tenant.id)
   }
 })
+
+async function findPublicOrder(client: PrismaClient, slug: string, orderId: string) {
+  return client.order.findFirst({
+    where: {
+      id: orderId,
+      establishmentId: 'establishment',
+      OR: [{ publicRequestId: { not: null } }, { tableId: { startsWith: `qr:${slug}` } }],
+    },
+  })
+}
 
 app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
@@ -1088,16 +1331,106 @@ app.get('/api/public/:slug/orders/:orderId', async (request, reply) => {
   if (entitlements.features.digital_orders !== 'AVAILABLE') return entitlementDenied(reply, 'digital_orders')
   const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
   try {
-    const order = await entry.client.order.findFirst({ where: { id: params.orderId, tableId: { startsWith: `qr:${tenant.publicSlug}` } } })
+    const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
     if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
-    return { orderId: order.id, customerName: order.attendantName, status: order.productionStatus, totalCents: order.totalCents, openedAt: order.openedAt, items: order.items }
+    const tableId = order.tableId.startsWith('qr:') ? order.tableId.split(':').slice(2).join(':') : order.tableId
+    const [table, review] = await Promise.all([
+      entry.client.venueTable.findUnique({ where: { id: tableId } }),
+      entry.client.review.findFirst({ where: { establishmentId: 'establishment', orderId: order.id }, orderBy: { createdAt: 'desc' } }),
+    ])
+    return {
+      orderId: order.id,
+      customerName: order.attendantName,
+      status: order.productionStatus,
+      paymentStatus: order.status,
+      totalCents: order.totalCents,
+      serviceChargeRate: order.serviceChargeRate,
+      openedAt: order.openedAt,
+      closedAt: order.closedAt,
+      items: order.items,
+      table: table ? { id: table.id, name: table.name, sector: table.sector, openedAt: table.openedAt?.toISOString() ?? null } : null,
+      review: review ? { rating: review.rating, comment: review.comment, createdAt: review.createdAt.toISOString() } : null,
+    }
   } finally {
     releaseTenantClient(tenant.id)
   }
 })
 
-// A conclusão de um pedido do QR é ação do estabelecimento (cozinha/caixa autenticados).
-// Não existe rota pública de conclusão: o consumidor só acompanha o status.
+app.post('/api/public/:slug/orders/:orderId/complete', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
+  if (!await persistentRateLimit(request, reply, `public-complete:${request.ip}:${params.orderId}`, 20, 10 * 60 * 1000)) return
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
+  try {
+    const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
+    if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+    if (order.status === 'PAID' || order.productionStatus === 'COMPLETED') return { orderId: order.id, status: order.productionStatus, paymentStatus: order.status }
+    if (order.productionStatus !== 'READY') return reply.code(409).send({ error: 'O pedido ainda não está pronto para confirmação de recebimento.' })
+    const now = new Date()
+    const completed = await entry.client.order.update({ where: { id: order.id }, data: { productionStatus: 'COMPLETED' } })
+    const payload = {
+      id: completed.id,
+      publicRequestId: completed.publicRequestId ?? undefined,
+      tableId: completed.tableId.startsWith('qr:') ? completed.tableId.split(':').slice(2).join(':') : completed.tableId,
+      attendantName: completed.attendantName,
+      items: completed.items,
+      openedAt: completed.openedAt.toISOString(),
+      updatedAt: now.toISOString(),
+      discountCents: completed.discountCents,
+      serviceChargeRate: completed.serviceChargeRate,
+      status: completed.status,
+      productionStatus: completed.productionStatus,
+      totalCents: completed.totalCents ?? undefined,
+    }
+    await entry.client.syncChange.upsert({
+      where: { eventId: `${completed.id}:completed:${now.getTime()}` },
+      create: { establishmentId: tenant.id, eventId: `${completed.id}:completed:${now.getTime()}`, entityType: 'Order', entityId: completed.id, operation: 'UPDATE', payload: toPrismaJsonValue(payload) },
+      update: {},
+    })
+    return { orderId: completed.id, status: 'COMPLETED', paymentStatus: completed.status }
+  } finally {
+    releaseTenantClient(tenant.id)
+  }
+})
+
+app.post('/api/public/:slug/orders/:orderId/review', async (request, reply) => {
+  const params = z.object({ slug: z.string().min(3).max(80), orderId: z.uuid() }).parse(request.params)
+  if (!await persistentRateLimit(request, reply, `public-review:${request.ip}:${params.orderId}`, 10, 60 * 60 * 1000)) return
+  const input = z.object({
+    rating: z.number().int().min(1).max(5),
+    comment: z.string().trim().max(1000).optional(),
+  }).parse(request.body)
+  const tenant = await findPublicTenant(params.slug)
+  if (!tenant) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+  const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl!)
+  try {
+    const order = await findPublicOrder(entry.client, tenant.publicSlug, params.orderId)
+    if (!order) return reply.code(404).send({ error: 'Pedido não encontrado.' })
+    if (order.status !== 'PAID') return reply.code(409).send({ error: 'A avaliação abre depois do pagamento da comanda.' })
+    const existing = await entry.client.review.findFirst({ where: { establishmentId: 'establishment', orderId: order.id }, orderBy: { createdAt: 'desc' } })
+    if (existing) return { review: { rating: existing.rating, comment: existing.comment, createdAt: existing.createdAt.toISOString() }, duplicated: true }
+    const review = {
+      id: randomUUID(),
+      orderId: order.id,
+      attendantName: order.attendantName,
+      rating: input.rating,
+      comment: input.comment?.trim() || undefined,
+      createdAt: new Date().toISOString(),
+    }
+    await entry.client.$transaction(async (tx) => {
+      await tx.review.create({ data: { ...review, establishmentId: 'establishment', createdAt: new Date(review.createdAt) } })
+      await tx.syncChange.upsert({
+        where: { eventId: `${review.id}:review` },
+        create: { establishmentId: tenant.id, eventId: `${review.id}:review`, entityType: 'Review', entityId: review.id, operation: 'CREATE', payload: toPrismaJsonValue(review) },
+        update: {},
+      })
+    })
+    return reply.code(201).send({ review: { rating: review.rating, comment: review.comment ?? null, createdAt: review.createdAt } })
+  } finally {
+    releaseTenantClient(tenant.id)
+  }
+})
 
 app.get('/api/crm/backups', async (request, reply) => {
   const claims = bearerClaims(request)
@@ -1838,6 +2171,21 @@ app.get('/api/crm/tenants/:id/audit', async (request, reply) => {
   return { events }
 })
 
+// Logs de acontecimentos do painel do cliente (últimos 7 dias), para suporte.
+app.get('/api/crm/tenants/:id/system-logs', async (request, reply) => {
+  if (!await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS', 'SUPPORT'])) return
+  const params = z.object({ id: z.uuid() }).parse(request.params)
+  const tenant = await prisma.tenant.findUnique({ where: { id: params.id }, select: { id: true } })
+  if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
+  const logs = await prisma.tenantSystemLog.findMany({
+    where: { tenantId: tenant.id, createdAt: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } },
+    orderBy: { createdAt: 'desc' },
+    take: 500,
+    select: { id: true, level: true, category: true, message: true, details: true, createdAt: true },
+  })
+  return { logs }
+})
+
 app.post('/api/crm/tenants', async (request, reply) => {
   const claims = await requireCrmRole(request, reply, ['MASTER', 'OPERATIONS'])
   if (!claims) return
@@ -1941,28 +2289,33 @@ app.post('/api/crm/tenants/:id/reset-password', async (request, reply) => {
   const claims = await requireCrmRole(request, reply, ['MASTER'])
   if (!claims) return
   const params = z.object({ id: z.uuid() }).parse(request.params)
-  const setupToken = randomBytes(32).toString('base64url')
-  const setupTokenHash = createHmac('sha256', tokenSecret).update(setupToken).digest('hex')
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
+  const temporaryPassword = generateTemporaryPassword()
   const updated = await prisma.$transaction(async (client) => {
     const result = await client.tenant.updateMany({
       where: { id: params.id, archivedAt: null },
       data: {
-        passwordSetupTokenHash: setupTokenHash,
-        passwordSetupExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        passwordHash: await hashPassword(temporaryPassword),
+        passwordSetupTokenHash: `${TEMPORARY_PASSWORD_MARKER_PREFIX}${params.id}`,
+        passwordSetupExpiresAt: expiresAt,
         authVersion: { increment: 1 },
-        onboardingStatus: 'INVITE_PENDING',
-        onboardingStep: 4,
         onboardingError: null,
       },
     })
-    if (result.count) await recordCrmAudit(params.id, 'password.setup-link-issued', undefined, client, claims.crmEmail)
+    if (result.count) {
+      await client.supportTicket.updateMany({
+        where: { tenantId: params.id, category: 'PASSWORD_RESET', status: { in: ['OPEN', 'IN_PROGRESS', 'WAITING_CUSTOMER'] } },
+        data: { status: 'RESOLVED', resolvedAt: new Date() },
+      })
+      await recordCrmAudit(params.id, 'password.temporary-reset', { expiresAt: expiresAt.toISOString() }, client, claims.crmEmail)
+    }
     return result
   })
   if (!updated.count) {
     const tenant = await prisma.tenant.findUnique({ where: { id: params.id }, select: { id: true } })
-    return reply.code(tenant ? 409 : 404).send({ error: tenant ? 'Restore this client before resetting access.' : 'Client not found.' })
+    return reply.code(tenant ? 409 : 404).send({ error: tenant ? 'Restaure este cliente antes de resetar a senha.' : 'Cliente não encontrado.' })
   }
-  return { setupToken }
+  return { temporaryPassword, expiresAt: expiresAt.toISOString() }
 })
 
 app.get('/api/auth/session', async (request, reply) => {
@@ -1990,6 +2343,26 @@ app.get('/api/auth/session', async (request, reply) => {
     csrfToken: csrfForClaims(claims),
     user: { id: `user-${tenant.id}`, establishmentId: 'establishment', name: tenant.contactName, email: tenant.email, role: 'ADMIN' as const, createdAt: tenant.createdAt.toISOString() },
   }
+})
+
+app.post('/api/auth/verify-password', async (request, reply) => {
+  const claims = bearerClaims(request)
+  if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
+    return reply.code(401).send({ error: 'Authentication required.' })
+  }
+  if (await isSessionRevoked(claims)) return reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
+  const input = z.object({
+    password: z.string().min(1).max(200),
+    pixKey: z.string().max(77).optional(),
+    pixReceiverName: z.string().max(60).optional(),
+    pixCity: z.string().max(40).optional(),
+  }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `pix-password:${claims.tenantId}:${request.ip}`, 5, 15 * 60 * 1000)) return
+  const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
+  if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion || !await verifyPassword(input.password, tenant.passwordHash)) {
+    return reply.code(401).send({ error: 'Senha incorreta. A chave Pix não foi alterada.' })
+  }
+  return { ok: true, pixChangeToken: createPixChangeToken(tenant.id, pixSettingsDigest(input)) }
 })
 
 app.post('/api/auth/logout', async (request, reply) => {
@@ -2042,6 +2415,9 @@ app.patch('/api/crm/tenants/:id/subscription', async (request, reply) => {
   }).parse(request.body)
   const currentTenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!currentTenant) return reply.code(404).send({ error: 'Client not found.' })
+  if (!isAllowedSubscriptionTransition(currentTenant.subscriptionStatus, input.subscriptionStatus)) {
+    return reply.code(409).send({ error: `Transição de assinatura inválida: ${currentTenant.subscriptionStatus} -> ${input.subscriptionStatus}.` })
+  }
   const configuredPlan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
   if (!configuredPlan && input.planName !== currentTenant.planName) {
     return reply.code(400).send({ error: 'Select a plan available in the subscription catalog.' })
@@ -2088,14 +2464,28 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
   const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before registering a payment.' })
-  if (input.idempotencyKey) {
-    const existing = await prisma.tenantPayment.findUnique({ where: { idempotencyKey: input.idempotencyKey } })
+  const idempotencyKey = input.idempotencyKey ?? 'manual:' + createHash('sha256').update(JSON.stringify([
+    tenant.id, input.amountCents, input.method, Date.parse(input.paidAt), Date.parse(input.periodEndsAt), input.paymentKind,
+  ])).digest('hex')
+  const result = await prisma.$transaction(async (client) => {
+    await client.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'manual:' + idempotencyKey}))`
+    const existing = await client.tenantPayment.findUnique({ where: { idempotencyKey } })
     if (existing) {
-      if (existing.tenantId !== tenant.id) return reply.code(409).send({ error: 'This idempotency key belongs to another client.' })
-      return { payment: existing, duplicated: true }
+      if (existing.tenantId !== tenant.id || existing.provider !== 'MANUAL' || existing.amountCents !== input.amountCents ||
+          existing.method !== input.method || existing.paymentKind !== input.paymentKind || existing.prorationCents !== input.prorationCents ||
+          existing.paidAt.getTime() !== Date.parse(input.paidAt) || existing.periodEndsAt?.getTime() !== Date.parse(input.periodEndsAt) ||
+          existing.periodStartsAt?.getTime() !== (input.periodStartsAt ? Date.parse(input.periodStartsAt) : undefined) ||
+          existing.reference !== (input.reference ?? null) || existing.note !== (input.note ?? null)) {
+        return { conflict: true } as const
+      }
+      return { payment: existing, duplicated: true } as const
     }
-  }
-  const payment = await prisma.$transaction(async (client) => {
+    const updated = await client.tenant.updateMany({
+      where: { id: tenant.id, archivedAt: null, subscriptionStatus: { not: 'CANCELED' },
+        OR: [{ nextDueAt: null }, { nextDueAt: { lte: new Date(input.periodEndsAt) } }] },
+      data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
+    })
+    if (!updated.count) return { conflict: true } as const
     const created = await client.tenantPayment.create({
       data: {
         tenantId: tenant.id,
@@ -2103,7 +2493,7 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
         method: input.method,
         status: 'CONFIRMED',
         provider: 'MANUAL',
-        idempotencyKey: input.idempotencyKey ?? null,
+        idempotencyKey,
         paymentKind: input.paymentKind,
         prorationCents: input.prorationCents,
         confirmedAt: new Date(input.paidAt),
@@ -2114,18 +2504,19 @@ app.post('/api/crm/tenants/:id/payments', async (request, reply) => {
         note: input.note,
       },
     })
-    await client.tenant.update({
-      where: { id: tenant.id },
-      data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
-    })
     await recordCrmAudit(tenant.id, 'payment.recorded', { amountCents: input.amountCents, method: input.method, periodEndsAt: input.periodEndsAt }, client, claims.crmEmail)
-    return created
+    return { payment: created, duplicated: false } as const
   })
-  return reply.code(201).send({ payment })
+  if ('conflict' in result) return reply.code(409).send({ error: 'Confira a chave, os dados do pagamento e o vencimento da assinatura.' })
+  return reply.code(result.duplicated ? 200 : 201).send(result)
 })
 
 app.post('/api/webhooks/:provider/payments', async (request, reply) => {
   const params = z.object({ provider: z.enum(['TEST', 'ASAAS', 'MERCADO_PAGO']) }).parse(request.params)
+  if (params.provider !== process.env.PAYMENT_WEBHOOK_PROVIDER ||
+      (params.provider === 'TEST' && process.env.NODE_ENV === 'production')) {
+    return reply.code(503).send({ error: 'Automatic billing disabled for this provider.' })
+  }
   const signature = request.headers['x-webhook-signature']
   const secret = process.env.PAYMENT_WEBHOOK_SECRET ?? ''
   if (!secret) return reply.code(503).send({ error: 'Payment webhook authentication is not configured.' })
@@ -2158,83 +2549,73 @@ app.post('/api/webhooks/:provider/payments', async (request, reply) => {
         ? 'REFUNDED'
         : 'FAILED'
   const outcome = await prisma.$transaction(async (client) => {
-    const event = await client.paymentWebhookEvent.create({
-      data: {
-        provider: params.provider,
-        eventId: input.eventId,
-        tenantId: tenant.id,
-        eventType: input.eventType,
-      },
-    }).catch((error: unknown) => {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2002') return null
-      throw error
+    // Serialize provider transitions before looking up either payment identifier.
+    await client.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${'billing:' + params.provider}))`
+    const provider = params.provider
+    const eventId = input.eventId
+    const seen = await client.paymentWebhookEvent.findUnique({ where: { provider_eventId: { provider, eventId } } })
+    if (seen) {
+      if (seen.tenantId !== tenant.id || seen.eventType !== input.eventType) syncConflict('Conflicting billing event.')
+      return 'duplicate' as const
+    }
+    const matches = await client.tenantPayment.findMany({
+      where: { OR: [{ idempotencyKey: input.idempotencyKey }, { provider, providerPaymentId: input.providerPaymentId }] },
+      take: 2,
     })
-    if (!event) return 'duplicate' as const
-    if (status === 'CONFIRMED') {
-      const existing = await client.tenantPayment.findFirst({
-        where: {
-          OR: [
-            { idempotencyKey: input.idempotencyKey },
-            { provider: params.provider, providerPaymentId: input.providerPaymentId },
-          ],
-        },
-      })
-      if (existing) {
-        await client.paymentWebhookEvent.update({
-          where: { id: event.id },
-          data: { processedAt: new Date() },
-        })
-        return 'duplicate' as const
-      }
+    const existing = matches[0]
+    if (matches.length > 1 || (existing && (existing.tenantId !== tenant.id || existing.provider !== provider ||
+        existing.providerPaymentId !== input.providerPaymentId || existing.amountCents !== input.amountCents ||
+        existing.paymentKind !== input.paymentKind || existing.periodEndsAt?.getTime() !== Date.parse(input.periodEndsAt)))) {
+      syncConflict('Conflicting payment reference.')
+    }
+    const event = await client.paymentWebhookEvent.create({
+      data: { provider, eventId, tenantId: tenant.id, eventType: input.eventType },
+    })
+    if (existing && (existing.status === status || existing.status === 'REFUNDED' ||
+        (existing.status === 'CONFIRMED' && status !== 'REFUNDED') ||
+        (existing.status === 'FAILED' && status === 'PENDING'))) {
+      await client.paymentWebhookEvent.update({ where: { id: event.id }, data: { processedAt: new Date() } })
+      return 'duplicate' as const
+    }
+    const now = new Date()
+    const transition = {
+      status, gatewayEventId: eventId,
+      ...(status === 'CONFIRMED' ? { confirmedAt: now, paidAt: now } : {}),
+    }
+    if (existing) {
+      await client.tenantPayment.update({ where: { id: existing.id }, data: transition })
+    } else {
       await client.tenantPayment.create({
         data: {
-          tenantId: tenant.id,
-          amountCents: input.amountCents,
-          method: params.provider === 'ASAAS' ? 'PIX' : params.provider === 'MERCADO_PAGO' ? 'PIX' : 'OTHER',
-          status,
-          provider: params.provider,
-          providerPaymentId: input.providerPaymentId,
-          idempotencyKey: input.idempotencyKey,
-          gatewayEventId: input.eventId,
-          paymentKind: input.paymentKind,
-          confirmedAt: new Date(),
-          paidAt: new Date(),
+          ...transition, tenantId: tenant.id, provider, providerPaymentId: input.providerPaymentId,
+          amountCents: input.amountCents, method: 'OTHER', idempotencyKey: input.idempotencyKey,
+          paymentKind: input.paymentKind, periodEndsAt: new Date(input.periodEndsAt),
           periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
-          periodEndsAt: new Date(input.periodEndsAt),
         },
       })
-      await client.tenant.update({
-        where: { id: tenant.id },
-        data: { subscriptionStatus: 'ACTIVE', nextDueAt: new Date(input.periodEndsAt), billingAlertMessage: null, billingAlertCreatedAt: null },
+    }
+    if (status === 'CONFIRMED') {
+      const due = new Date(input.periodEndsAt)
+      if (due > now) await client.tenant.updateMany({
+        where: { id: tenant.id, subscriptionStatus: { not: 'CANCELED' }, OR: [{ nextDueAt: null }, { nextDueAt: { lte: due } }] },
+        data: { subscriptionStatus: 'ACTIVE', nextDueAt: due, billingAlertMessage: null, billingAlertCreatedAt: null },
       })
-    } else {
-      await client.tenantPayment.upsert({
-        where: { idempotencyKey: input.idempotencyKey },
-        create: {
-          tenantId: tenant.id,
-          amountCents: input.amountCents,
-          method: 'OTHER',
-          status,
-          provider: params.provider,
-          providerPaymentId: input.providerPaymentId,
-          idempotencyKey: input.idempotencyKey,
-          gatewayEventId: input.eventId,
-          paymentKind: input.paymentKind,
-          paidAt: new Date(),
-          periodStartsAt: input.periodStartsAt ? new Date(input.periodStartsAt) : null,
-          periodEndsAt: new Date(input.periodEndsAt),
-        },
-        update: { status, gatewayEventId: input.eventId, providerPaymentId: input.providerPaymentId },
+    } else if (status === 'REFUNDED') {
+      await client.tenant.updateMany({
+        where: { id: tenant.id, billingAlertMessage: null },
+        data: { billingAlertMessage: 'Estorno registrado. Revise o periodo da assinatura com o suporte.', billingAlertCreatedAt: now },
       })
-      if (status === 'FAILED') {
-        await client.tenant.update({ where: { id: tenant.id }, data: { subscriptionStatus: 'PAST_DUE' } })
-      }
+    } else if (status === 'FAILED') {
+      await client.tenant.updateMany({
+        where: { id: tenant.id, subscriptionStatus: 'ACTIVE', nextDueAt: { lte: now } },
+        data: { subscriptionStatus: 'PAST_DUE' },
+      })
     }
     await client.paymentWebhookEvent.update({
       where: { id: event.id },
       data: { processedAt: new Date() },
     })
-    await recordCrmAudit(tenant.id, 'payment.webhook-confirmed', {
+    await recordCrmAudit(tenant.id, `payment.webhook-${status.toLowerCase()}`, {
       provider: params.provider,
       eventId: input.eventId,
       status,
@@ -2365,11 +2746,11 @@ app.patch('/api/crm/plan-requests/:id', async (request, reply) => {
     }
     const message = input.decision === 'APPROVE'
       ? `Sua solicitação foi aprovada. Seu plano agora é ${plan.name}.`
-      : `Sua solicitação de upgrade para ${plan.name} não foi aprovada. Fale com a equipe Brubar se precisar de ajuda.`
+      : `Sua solicitação de plano para ${plan.name} não foi aprovada. Fale com a equipe Brubar se precisar de ajuda.`
     await client.crmNotification.create({
-      data: { tenantId: planRequest.tenantId, title: 'Solicitação de upgrade atualizada', message, senderEmail: claims.crmEmail ?? crmMasterEmail },
+      data: { tenantId: planRequest.tenantId, title: 'Solicitação de plano atualizada', message, senderEmail: claims.crmEmail ?? crmMasterEmail },
     })
-    await recordCrmAudit(planRequest.tenantId, `subscription.upgrade-${input.decision.toLowerCase()}`, { requestId: planRequest.id, planName: plan.name }, client, claims.crmEmail)
+    await recordCrmAudit(planRequest.tenantId, `subscription.plan-${input.decision.toLowerCase()}`, { requestId: planRequest.id, planName: plan.name }, client, claims.crmEmail)
     return { tenantId: planRequest.tenantId, requestedPlanName: plan.name, decision: input.decision }
   })
   if (outcome === 'missing') return reply.code(404).send({ error: 'Upgrade request not found.' })
@@ -2506,7 +2887,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
       throw new Error('Could not generate the tenant database credential URL.')
     }
     await admin.$disconnect()
-    await migrateTenantDatabase(tenantCredentialUrl)
+    await prepareTenant(tenantCredentialUrl, tenant.id, true)
     const client = new PrismaClient({ datasourceUrl: tenantCredentialUrl })
     try {
       await client.$connect()
@@ -2561,7 +2942,7 @@ app.post('/api/crm/tenants/:id/provision-staging', async (request, reply) => {
         databaseResourceId: null,
         onboardingStatus: 'FAILED',
         onboardingStep: 3,
-        onboardingError: error instanceof Error ? error.message : 'Provisionamento compartilhado falhou.',
+        onboardingError: 'Provisionamento compartilhado falhou.',
       },
     })
     await recordCrmAudit(tenant.id, 'database.shared-staging-failed', undefined, prisma, claims.crmEmail)
@@ -2578,7 +2959,12 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   const params = z.object({ id: z.uuid() }).parse(request.params)
   const input = z.object({ databaseUrl: z.string().trim().min(30).max(2000), copyLegacyData: z.boolean() }).parse(request.body)
   const url = normalizeTenantDatabaseUrl(input.databaseUrl)
-  if (!url) return reply.code(400).send({ error: 'Informe uma URL interna PostgreSQL do Render. Em desenvolvimento local, somente localhost pode ser usado.' })
+  if (!url) return reply.code(400).send({ error: 'Informe uma conexão PostgreSQL válida do Render ou da Neon.' })
+  const resource = databaseResourceId(url)
+  if (resource === databaseResourceId(centralUrl) ||
+      await prisma.tenant.findFirst({ where: { databaseResourceId: resource, id: { not: params.id } } })) {
+    return reply.code(409).send({ error: 'Banco reservado para outro uso.' })
+  }
   const tenant = await prisma.tenant.findUnique({ where: { id: params.id } })
   if (!tenant) return reply.code(404).send({ error: 'Client not found.' })
   if (tenant.archivedAt) return reply.code(409).send({ error: 'Restore this client before linking a database.' })
@@ -2636,7 +3022,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
   }
   if (claim.count !== 1) return reply.code(409).send({ error: 'This client is already being linked or has an active database.' })
   try {
-    await migrateTenantDatabase(url)
+    await prepareTenant(url, tenant.id, true)
     const client = new PrismaClient({ datasourceUrl: url })
     try {
       await client.$connect()
@@ -2692,7 +3078,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
         databaseResourceId: null,
         onboardingStatus: 'FAILED',
         onboardingStep: 3,
-        onboardingError: error instanceof Error ? error.message : 'Provisionamento falhou.',
+        onboardingError: 'Falha ao validar ou preparar o banco. Confira a identidade e as permissões.',
       },
     })
     await recordCrmAudit(tenant.id, 'database.link-failed', undefined, prisma, claims.crmEmail)
@@ -2700,7 +3086,7 @@ app.post('/api/crm/tenants/:id/link-database', async (request, reply) => {
     if (error instanceof Error && error.message.startsWith('DATABASE_ALREADY_POPULATED')) {
       return reply.code(409).send({ error: 'Este banco já contém dados de outro estabelecimento e não foi vinculado.' })
     }
-    return reply.code(502).send({ error: 'Database linking failed. Check the Render resource and server logs, then retry.' })
+    return reply.code(502).send({ error: 'Falha ao vincular o banco. Confira identidade, migrations e permissões.' })
   }
 })
 
@@ -2708,7 +3094,19 @@ app.post('/api/auth/login', async (request, reply) => {
   const input = z.object({ email: z.string().trim().pipe(z.email()), password: z.string().min(1) }).parse(request.body)
   if (!await persistentRateLimit(request, reply, `tenant-login:${request.ip}:${input.email.toLowerCase()}`, 5, 15 * 60 * 1000)) return
   const tenant = await prisma.tenant.findUnique({ where: { email: input.email.toLowerCase() } })
-  if (!tenant || tenant.archivedAt || tenant.passwordSetupTokenHash || !await verifyPassword(input.password, tenant.passwordHash)) return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
+  const temporaryPasswordActive = Boolean(tenant?.passwordSetupTokenHash?.startsWith(TEMPORARY_PASSWORD_MARKER_PREFIX))
+  if (!tenant || tenant.archivedAt || (tenant.passwordSetupTokenHash && !temporaryPasswordActive) || !await verifyPassword(input.password, tenant.passwordHash)) return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
+  if (temporaryPasswordActive) {
+    if (!tenant.passwordSetupExpiresAt || tenant.passwordSetupExpiresAt <= new Date()) {
+      return reply.code(403).send({ error: 'A senha temporária expirou. Solicite uma nova redefinição ao administrador do Brubar.' })
+    }
+    return {
+      passwordChangeRequired: true,
+      passwordChangeToken: createToken(PASSWORD_CHANGE_TOKEN_KIND, tenant.id, tenant.authVersion),
+      tenantId: tenant.id,
+      publicSlug: tenant.publicSlug,
+    }
+  }
   if (tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) return reply.code(403).send({ error: 'A conta ainda aguarda a configuração do banco de dados.' })
   const entitlements = await resolveTenantEntitlements(tenant)
   if (entitlements.maxUsers > 0) {
@@ -2725,12 +3123,18 @@ app.post('/api/auth/login', async (request, reply) => {
   }
   const subscriptionActive = hasActiveSubscription(tenant)
   if (!subscriptionActive && !tenant.billingAlertMessage) return reply.code(402).send({ error: 'Assinatura vencida ou suspensa. Entre em contato com o suporte.' })
-  if (isMfaEnrollmentOpen(tenant.mfaEnabled, tenant.mfaSecretEncrypted)) {
-    const secret = base32Encode(randomBytes(20))
-    const mfaSetupToken = createToken(MFA_SETUP_TOKEN_KIND, tenant.id, tenant.authVersion, undefined, undefined, { mfaSecretEncrypted: encryptDatabaseUrl(secret) })
-    return { mfaSetupRequired: true, mfaSetupToken, mfaSecret: secret, tenantId: tenant.id, publicSlug: tenant.publicSlug }
+  // MFA is only for the CRM control panel. Shop clients log in with password only.
+  const token = createToken(TENANT_TOKEN_KIND, tenant.id, tenant.authVersion)
+  const sessionClaims = verifyToken(token)!
+  reply.header('set-cookie', sessionCookie(TENANT_COOKIE, token, TENANT_SESSION_MS / 1000))
+  return {
+    token,
+    csrfToken: csrfForClaims(sessionClaims),
+    tenantId: tenant.id,
+    publicSlug: tenant.publicSlug,
+    subscriptionActive,
+    user: { id: `user-${tenant.id}`, establishmentId: 'establishment', name: tenant.contactName, email: tenant.email, role: 'ADMIN' as const, createdAt: tenant.createdAt.toISOString() },
   }
-  return { mfaRequired: true, mfaToken: createToken(MFA_VERIFY_TOKEN_KIND, tenant.id, tenant.authVersion), tenantId: tenant.id, publicSlug: tenant.publicSlug }
 
 })
 
@@ -2829,6 +3233,79 @@ app.post('/api/auth/setup-password', async (request, reply) => {
     },
   })
   if (updated.count !== 1) return reply.code(400).send({ error: 'O convite já foi utilizado ou expirou. Solicite um novo link ao administrador.' })
+  return { ok: true }
+})
+
+app.post('/api/auth/password-reset-request', async (request, reply) => {
+  const input = z.object({ email: z.string().trim().pipe(z.email()) }).parse(request.body)
+  const email = input.email.toLowerCase()
+  if (!await persistentRateLimit(request, reply, `password-reset-request:${request.ip}:${email}`, 3, 60 * 60 * 1000)) return
+  const tenant = await prisma.tenant.findUnique({ where: { email } })
+  if (tenant && !tenant.archivedAt) {
+    const existing = await prisma.supportTicket.findFirst({
+      where: { tenantId: tenant.id, category: 'PASSWORD_RESET', status: { in: ['OPEN', 'IN_PROGRESS', 'WAITING_CUSTOMER'] } },
+      select: { id: true },
+    })
+    if (!existing) {
+      await prisma.$transaction(async (client) => {
+        const ticket = await client.supportTicket.create({
+          data: {
+            tenantId: tenant.id,
+            subject: `Redefinição de senha solicitada — ${tenant.businessName}`,
+            category: 'PASSWORD_RESET',
+            messages: {
+              create: {
+                authorType: 'TENANT',
+                authorName: tenant.contactName,
+                authorEmail: tenant.email,
+                body: 'O cliente informou que esqueceu a senha e confirmou a solicitação de redefinição na tela de login. Pesquise o cliente em Clientes e use a opção de resetar a senha.',
+              },
+            },
+          },
+        })
+        await recordCrmAudit(tenant.id, 'password.reset-requested', { ticketId: ticket.id }, client, tenant.email)
+      })
+    }
+  }
+  return { ok: true }
+})
+
+app.post('/api/auth/change-temporary-password', async (request, reply) => {
+  const input = z.object({ token: z.string().min(20), password: z.string().max(128) }).parse(request.body)
+  if (!await persistentRateLimit(request, reply, `temporary-password-change:${request.ip}`, 10, 60 * 60 * 1000)) return
+  const claims = verifyToken(input.token)
+  if (!claims || claims.kind !== PASSWORD_CHANGE_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
+    return reply.code(401).send({ error: 'A sessão de troca de senha expirou. Entre novamente com a senha temporária.' })
+  }
+  if (/^Brubar-[A-Z2-9]{8}$/.test(input.password)) return reply.code(400).send({ error: 'Escolha uma senha diferente da senha temporária.' })
+  const passwordFailures = getPasswordPolicyFailures(input.password)
+  if (passwordFailures.length) return reply.code(400).send({ error: `A senha precisa atender a estes requisitos: ${passwordFailures.join(', ')}.` })
+  const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
+  if (!tenant || tenant.archivedAt || tenant.authVersion !== claims.authVersion
+    || tenant.passwordSetupTokenHash !== `${TEMPORARY_PASSWORD_MARKER_PREFIX}${tenant.id}`
+    || !tenant.passwordSetupExpiresAt || tenant.passwordSetupExpiresAt <= new Date()) {
+    return reply.code(403).send({ error: 'A senha temporária não é mais válida. Solicite uma nova redefinição ao administrador do Brubar.' })
+  }
+  const updated = await prisma.$transaction(async (client) => {
+    const result = await client.tenant.updateMany({
+      where: {
+        id: tenant.id,
+        authVersion: claims.authVersion,
+        passwordSetupTokenHash: `${TEMPORARY_PASSWORD_MARKER_PREFIX}${tenant.id}`,
+        passwordSetupExpiresAt: { gt: new Date() },
+      },
+      data: {
+        passwordHash: await hashPassword(input.password),
+        passwordSetupTokenHash: null,
+        passwordSetupExpiresAt: null,
+        authVersion: { increment: 1 },
+        onboardingError: null,
+      },
+    })
+    if (result.count) await recordCrmAudit(tenant.id, 'password.temporary-changed', undefined, client, tenant.email)
+    return result
+  })
+  if (updated.count !== 1) return reply.code(409).send({ error: 'A senha já foi alterada. Entre com a nova senha.' })
   return { ok: true }
 })
 
@@ -3027,6 +3504,9 @@ app.post('/api/auth/subscription/upgrade-request', async (request, reply) => {
 app.post('/api/auth/subscription/change-request', async (request, reply) => {
   const tenant = await authenticatedTenantAccount(request, reply)
   if (!tenant) return
+  if (tenant.subscriptionStatus === 'SUSPENDED' || tenant.subscriptionStatus === 'CANCELED') {
+    return reply.code(409).send({ error: 'A assinatura suspensa ou cancelada precisa ser regularizada antes de alterar o plano.' })
+  }
   const input = z.object({ planName: z.string().trim().min(2).max(80) }).parse(request.body)
   const plan = await prisma.subscriptionPlan.findFirst({ where: { name: input.planName, active: true } })
   const currentPlan = tenant.planId
@@ -3034,51 +3514,27 @@ app.post('/api/auth/subscription/change-request', async (request, reply) => {
     : await prisma.subscriptionPlan.findUnique({ where: { name: tenant.planName } })
   if (!plan || !currentPlan) return reply.code(400).send({ error: 'O plano solicitado não está disponível.' })
   if (plan.sortOrder === currentPlan.sortOrder) return reply.code(400).send({ error: 'Selecione um plano diferente do plano atual.' })
-  const outcome = await prisma.$transaction(async (client) => {
-    const planRequest = await client.planChangeRequest.create({
+  const existingRequest = await prisma.planChangeRequest.findFirst({ where: { tenantId: tenant.id, status: 'PENDING' }, select: { id: true } })
+  if (existingRequest) return reply.code(409).send({ error: 'Já existe uma solicitação de plano aguardando aprovação.' })
+  const planRequest = await prisma.$transaction(async (client) => {
+    const created = await client.planChangeRequest.create({
       data: {
         tenantId: tenant.id,
         requestedPlanName: plan.name,
         requestedMonthlyAmountCents: plan.monthlyAmountCents,
-        status: 'APPROVED',
-        resolvedAt: new Date(),
-        resolvedBy: 'AUTOMATIC',
+        status: 'PENDING',
       },
     })
-    await client.tenant.update({
-      where: { id: tenant.id },
-      data: {
-        planName: plan.name,
-        planId: plan.id,
-        monthlyAmountCents: plan.monthlyAmountCents,
-      },
-    })
-    await client.crmNotification.create({
-      data: {
-        tenantId: tenant.id,
-        title: 'Plano atualizado',
-        message: plan.sortOrder > currentPlan.sortOrder
-          ? `Seu plano foi atualizado automaticamente para ${plan.name}. Os recursos Premium já estão disponíveis.`
-          : `Seu plano foi alterado automaticamente para ${plan.name}.`,
-        senderEmail: 'sistema',
-      },
-    })
-    await recordCrmAudit(
-      tenant.id,
-      plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-approved-auto' : 'subscription.downgrade-approved-auto',
-      { requestId: planRequest.id, planName: plan.name, previousPlanName: tenant.planName },
-      client,
-      tenant.email,
-    )
-    return planRequest
+    await recordCrmAudit(tenant.id, plan.sortOrder > currentPlan.sortOrder ? 'subscription.upgrade-requested' : 'subscription.downgrade-requested', { requestId: created.id, planName: plan.name, previousPlanName: tenant.planName }, client, tenant.email)
+    return created
   })
-  return reply.code(200).send({
+  return reply.code(201).send({
     request: {
-      id: outcome.id,
-      requestedPlanName: outcome.requestedPlanName,
-      requestedAt: outcome.requestedAt,
-      status: outcome.status,
-      appliedAutomatically: true,
+      id: planRequest.id,
+      requestedPlanName: planRequest.requestedPlanName,
+      requestedAt: planRequest.requestedAt,
+      status: planRequest.status,
+      appliedAutomatically: false,
     },
   })
 })
@@ -3175,43 +3631,77 @@ app.post('/api/auth/notifications/read-all', async (request, reply) => {
   return { updatedCount: result.count }
 })
 
+app.delete('/api/auth/notifications', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const result = await prisma.crmNotification.deleteMany({ where: { tenantId: tenant.id } })
+  return { deletedCount: result.count }
+})
+
+// Logs de acontecimentos do painel do cliente, para suporte (futura IA no CRM).
+// O cliente já mascara segredos; o servidor mascara de novo e corta o tamanho.
+// Retenção de 7 dias: o que passa disso é apagado a cada envio.
+const sanitizeSystemLogText = (text: string) => text
+  .replace(/(senha|password|token|secret|chave pix|pixkey|authorization)\s*[:=]\s*\S+/gi, '$1=[oculto]')
+  .replace(/\b\d{11}\b/g, '[documento oculto]')
+  .replace(/\b\d{14}\b/g, '[documento oculto]')
+  .slice(0, 600)
+
+app.post('/api/system-logs', async (request, reply) => {
+  const tenant = await authenticatedTenantAccount(request, reply)
+  if (!tenant) return
+  const input = z.object({
+    logs: z.array(z.object({
+      id: z.uuid(),
+      level: z.enum(['INFO', 'WARN', 'ERROR']),
+      category: z.string().trim().min(1).max(40),
+      message: z.string().trim().min(1).max(600),
+      details: z.string().max(600).optional(),
+      createdAt: z.iso.datetime(),
+    })).min(1).max(200),
+  }).parse(request.body)
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+  const fresh = input.logs.filter((log) => new Date(log.createdAt) >= cutoff)
+  const result = fresh.length ? await prisma.tenantSystemLog.createMany({
+    data: fresh.map((log) => ({
+      id: log.id,
+      tenantId: tenant.id,
+      level: log.level,
+      category: log.category,
+      message: sanitizeSystemLogText(log.message),
+      details: log.details ? sanitizeSystemLogText(log.details) : null,
+      createdAt: new Date(log.createdAt),
+    })),
+    skipDuplicates: true,
+  }) : { count: 0 }
+  await prisma.tenantSystemLog.deleteMany({ where: { tenantId: tenant.id, createdAt: { lt: cutoff } } })
+  return { received: result.count }
+})
+
 app.post('/api/sync/push', async (request, reply) => {
   const context = await authenticatedTenant(request, reply)
   if (!context) return
   try {
     const input = pushSchema.parse(request.body)
-    if (context.entitlements.features.kitchen !== 'AVAILABLE') {
-      const hasKitchenChange = input.changes.some((change) => {
-        if (change.entityType !== 'Order') return false
-        try {
-          const payload = typeof change.payload === 'string' ? JSON.parse(change.payload) : change.payload
-          return typeof payload === 'object' && payload !== null && 'productionStatus' in payload
-        } catch {
-          return false
-        }
-      })
-      if (hasKitchenChange) return entitlementDenied(reply, 'kitchen')
-    }
-    if (context.entitlements.features.team_permissions !== 'AVAILABLE') {
-      const addsUser = input.changes.some((change) => change.entityType === 'AdminUser' && change.operation !== 'DELETE')
-      if (addsUser) return entitlementDenied(reply, 'team_permissions')
-    }
-    if (context.entitlements.maxUsers > 0) {
-      const createsUser = input.changes.filter((change) => change.entityType === 'AdminUser' && change.operation === 'CREATE')
-      if (createsUser.length) {
-        const currentUsers = await context.client.adminUser.count({ where: { establishmentId: 'establishment' } })
-        if (currentUsers + createsUser.length > context.entitlements.maxUsers) {
-          return reply.code(403).send({
-            error: 'O limite de usuários deste plano foi atingido.',
-            code: 'USER_LIMIT_REACHED',
-            maxUsers: context.entitlements.maxUsers,
-          })
+    if (input.changes.some(change => change.entityType === 'AdminUser')) return entitlementDenied(reply, 'team_permissions')
+    if (new Set(input.changes.map(change => change.id)).size !== input.changes.length) syncConflict('Duplicate event ID in batch.')
+    await context.client.$transaction(async tx => {
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${context.tenant.id}))`
+      const settlements = new Set<string>()
+      for (const change of input.changes) {
+        await applyChange(tx, context.tenant.id, change, context.entitlements.features.kitchen === 'AVAILABLE', settlements, typeof request.headers['x-pix-change-token'] === 'string' ? request.headers['x-pix-change-token'] : undefined)
+      }
+      for (const orderId of settlements) {
+        const order = await tx.order.findUnique({ where: { id: orderId } })
+        const payments = await tx.payment.findMany({ where: { orderId }, take: 2 })
+        if (order?.status !== 'PAID' || !order.closedAt || payments.length !== 1 ||
+            payments[0].method !== order.paymentMethod || payments[0].amountCents !== order.totalCents) {
+          syncConflict('Inconsistent checkout.')
         }
       }
-    }
-    for (const change of input.changes) await applyChange(context.client, context.tenant.id, change)
+    }, { timeout: 30000 })
     if (context.support) await recordCrmAudit(context.tenant.id, 'support-session.data-changed', { changeCount: input.changes.length, entities: [...new Set(input.changes.map((change) => change.entityType))] }, prisma, context.supportActorEmail ?? crmMasterEmail)
-    return reply.send({ accepted: input.changes.length })
+    return reply.send({ accepted: input.changes.length, acceptedIds: input.changes.map(change => change.id) })
   } finally {
     releaseTenantClient(context.tenant.id)
   }
@@ -3377,10 +3867,16 @@ async function runSubscriptionLifecycle() {
       where: { archivedAt: null, subscriptionStatus: 'ACTIVE', nextDueAt: { lte: now } },
       data: { subscriptionStatus: 'PAST_DUE' },
     })
-    if (expiredTrials.count || expiredActive.count) {
+    const graceCutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
+    const overdueSuspended = await client.tenant.updateMany({
+      where: buildOverdueSuspensionFilter(graceCutoff),
+      data: { subscriptionStatus: 'SUSPENDED', authVersion: { increment: 1 } },
+    })
+    if (expiredTrials.count || expiredActive.count || overdueSuspended.count) {
       await recordCrmAudit(null, 'subscription.lifecycle-overdue', {
         expiredTrials: expiredTrials.count,
         expiredActive: expiredActive.count,
+        overdueSuspended: overdueSuspended.count,
       }, client, 'system')
     }
   })
@@ -3389,37 +3885,39 @@ async function runSubscriptionLifecycle() {
 const port = Number(process.env.PORT ?? 8787)
 const host = process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'
 await app.listen({ port, host })
-const historyRetentionTimer = setInterval(() => {
-  void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Scheduled history retention failed'))
-}, 24 * 60 * 60 * 1000)
-historyRetentionTimer.unref()
-const backupTimer = setInterval(() => {
-  if (process.env.BACKUP_ENABLED !== 'true') return
-  void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Scheduled backup run failed'))
-}, 24 * 60 * 60 * 1000)
-backupTimer.unref()
-const subscriptionLifecycleTimer = setInterval(() => {
-  void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Subscription lifecycle update failed'))
-}, 60 * 60 * 1000)
-subscriptionLifecycleTimer.unref()
-const revokedSessionCleanupTimer = setInterval(() => {
-  void purgeExpiredRevokedSessions().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Revoked-session cleanup failed'))
-}, 60 * 60 * 1000)
-revokedSessionCleanupTimer.unref()
-void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup history retention failed'))
-void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup subscription lifecycle update failed'))
-if (process.env.BACKUP_ENABLED === 'true') void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Startup backup run failed'))
+if (!maintenance) {
+  const historyRetentionTimer = setInterval(() => {
+    void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Scheduled history retention failed'))
+  }, 24 * 60 * 60 * 1000)
+  historyRetentionTimer.unref()
+  const backupTimer = setInterval(() => {
+    if (process.env.BACKUP_ENABLED !== 'true') return
+    void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Scheduled backup run failed'))
+  }, 24 * 60 * 60 * 1000)
+  backupTimer.unref()
+  const subscriptionLifecycleTimer = setInterval(() => {
+    void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Subscription lifecycle update failed'))
+  }, 60 * 60 * 1000)
+  subscriptionLifecycleTimer.unref()
+  const revokedSessionCleanupTimer = setInterval(() => {
+    void purgeExpiredRevokedSessions().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Revoked-session cleanup failed'))
+  }, 60 * 60 * 1000)
+  revokedSessionCleanupTimer.unref()
+  void runTenantHistoryRetention().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup history retention failed'))
+  void runSubscriptionLifecycle().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Startup subscription lifecycle update failed'))
+  if (process.env.BACKUP_ENABLED === 'true') void runAllBackups().catch((error: unknown) => app.log.error({ errorName: error instanceof Error ? error.message : 'UnknownError' }, 'Startup backup run failed'))
 
-async function shutdown() {
-  clearInterval(tenantClientReaper)
-  clearInterval(historyRetentionTimer)
-  clearInterval(subscriptionLifecycleTimer)
-  clearInterval(backupTimer)
-  clearInterval(revokedSessionCleanupTimer)
-  await app.close()
-  await Promise.all([...tenantClients.values()].map(({ client }) => client.$disconnect()))
-  await prisma.$disconnect()
+  async function shutdown() {
+    clearInterval(tenantClientReaper)
+    clearInterval(historyRetentionTimer)
+    clearInterval(subscriptionLifecycleTimer)
+    clearInterval(backupTimer)
+    clearInterval(revokedSessionCleanupTimer)
+    await app.close()
+    await Promise.all([...tenantClients.values()].map(({ client }) => client.$disconnect()))
+    await prisma.$disconnect()
+  }
+
+  process.on('SIGTERM', () => { void shutdown() })
+  process.on('SIGINT', () => { void shutdown() })
 }
-
-process.on('SIGTERM', () => { void shutdown() })
-process.on('SIGINT', () => { void shutdown() })

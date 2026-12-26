@@ -46,3 +46,13 @@ export function classifySyncHttpStatus(status: number): SyncHttpFailure {
 export function getSyncRetryDelay(attempts: number) {
   return Math.min(60 * 60 * 1000, 5000 * (2 ** Math.min(Math.max(attempts - 1, 0), 7)))
 }
+
+export function nextSyncBatch<T extends { createdAt: string; id: string; groupId?: string; nextRetryAt?: string }>(items: T[], now: number) {
+  const ordered = orderSyncChanges(items)
+  const waiting = ordered.findIndex(item => item.nextRetryAt && Date.parse(item.nextRetryAt) > now)
+  let end = Math.min(500, waiting < 0 ? ordered.length : waiting)
+  // Checkout entries are appended together in one IndexedDB transaction.
+  const group = ordered[end]?.groupId
+  if (group) while (end > 0 && ordered[end - 1].groupId === group) end--
+  return ordered.slice(0, end)
+}

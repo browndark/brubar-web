@@ -1,7 +1,7 @@
 import { activateTenantLocalDatabase, deactivateTenantLocalDatabase, db, type SyncQueueItem } from './db'
-import { getSyncRetryDelay, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
+import { getSyncRetryDelay, nextSyncBatch, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 const accessTokenKey = 'brubar-access-token'
 const tenantIdKey = 'brubar-tenant-id'
 const publicSlugKey = 'brubar-public-slug'
@@ -79,14 +79,16 @@ export async function logoutTenant() {
   localStorage.removeItem(restrictedAccountKey)
   localStorage.removeItem('brubar-support-mode')
   localStorage.removeItem('brubar-authenticated-user')
+  localStorage.removeItem('brubar-app-entered')
   await deactivateTenantLocalDatabase()
   tenantCsrfToken = ''
   window.dispatchEvent(new Event('brubar-tenant-session'))
 }
 
 export type TenantMfaChallenge = { mfaRequired: true; mfaSetupRequired: boolean; mfaToken: string; mfaSecret?: string }
+export type TenantPasswordChangeChallenge = { passwordChangeRequired: true; passwordChangeToken: string }
 
-export async function authenticateTenant(email: string, password: string): Promise<{ user: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string }; databaseSwitched: boolean; publicSlug: string; subscriptionActive: boolean } | TenantMfaChallenge> {
+export async function authenticateTenant(email: string, password: string): Promise<{ user: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string }; databaseSwitched: boolean; publicSlug: string; subscriptionActive: boolean } | TenantMfaChallenge | TenantPasswordChangeChallenge> {
   if (!apiUrl) throw new Error('A API online não está configurada.')
   const response = await fetch(`${apiUrl}/api/auth/login`, {
     method: 'POST',
@@ -94,9 +96,10 @@ export async function authenticateTenant(email: string, password: string): Promi
     body: JSON.stringify({ email, password }),
     credentials: 'include',
   })
-  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; mfaRequired?: boolean; mfaSetupRequired?: boolean; mfaToken?: string; mfaSetupToken?: string; mfaSecret?: string; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
-  const mfaChallengeToken = data.mfaToken ?? data.mfaSetupToken
-  if (response.ok && (data.mfaRequired || data.mfaSetupRequired) && mfaChallengeToken) return { mfaRequired: true, mfaSetupRequired: Boolean(data.mfaSetupRequired), mfaToken: mfaChallengeToken, mfaSecret: data.mfaSecret }
+  const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; mfaRequired?: boolean; mfaSetupRequired?: boolean; mfaToken?: string; mfaSetupToken?: string; mfaSecret?: string; passwordChangeRequired?: boolean; passwordChangeToken?: string; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
+  if (response.ok && data.passwordChangeRequired && data.passwordChangeToken) return { passwordChangeRequired: true, passwordChangeToken: data.passwordChangeToken }
+  const mfaToken = data.mfaSetupRequired ? data.mfaSetupToken : data.mfaToken
+  if (response.ok && (data.mfaRequired || data.mfaSetupRequired) && mfaToken) return { mfaRequired: true, mfaSetupRequired: Boolean(data.mfaSetupRequired), mfaToken, mfaSecret: data.mfaSecret }
   if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
   tenantCsrfToken = data.csrfToken ?? ''
@@ -126,6 +129,30 @@ export async function confirmTenantMfa(mfaToken: string, code: string, setup: bo
   localStorage.setItem(restrictedAccountKey, String(!data.subscriptionActive))
   window.dispatchEvent(new Event('brubar-tenant-session'))
   return { user: data.user, databaseSwitched, publicSlug: data.publicSlug, subscriptionActive: data.subscriptionActive, recoveryCodes: data.recoveryCodes }
+}
+
+export async function requestPasswordReset(email: string) {
+  if (!apiUrl) throw new Error('A API online não está configurada.')
+  const response = await fetch(`${apiUrl}/api/auth/password-reset-request`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ email }),
+  })
+  const data = await response.json().catch(() => ({})) as { error?: string }
+  if (!response.ok) throw new Error(data.error ?? 'Não foi possível enviar a solicitação agora.')
+}
+
+export async function changeTemporaryPassword(token: string, password: string) {
+  if (!apiUrl) throw new Error('A API online não está configurada.')
+  const response = await fetch(`${apiUrl}/api/auth/change-temporary-password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ token, password }),
+  })
+  const data = await response.json().catch(() => ({})) as { error?: string }
+  if (!response.ok) throw new Error(data.error ?? 'Não foi possível redefinir a senha.')
 }
 
 export type SyncHttpFailure = 'RETRY' | 'CONFLICT' | 'BLOCKED' | 'AUTH'
@@ -168,16 +195,17 @@ async function pushPending() {
   if (!apiUrl || !hasTenantSession()) return
   await ensureTenantCsrfToken()
   const now = Date.now()
-  const pending = await db.syncQueue.orderBy('createdAt').filter((item) =>
-    !item.syncedAt
-    && (!item.nextRetryAt || Date.parse(item.nextRetryAt) <= now)
-  ).limit(500).toArray()
-  if (!pending.length) return
-  const orderedPending = orderSyncChanges(pending)
+  await db.syncQueue.where('entityType').equals('AdminUser').filter(item => !item.syncedAt && item.status !== 'BLOCKED')
+    .modify({ status: 'BLOCKED', lastError: 'Conta local. Use a gestao de contas.' })
+  const pending = await db.syncQueue.orderBy('createdAt').filter(item => !item.syncedAt && item.entityType !== 'AdminUser').limit(501).toArray()
+  const orderedPending = nextSyncBatch(pending, now)
+  if (!orderedPending.length) return
   const headers = new Headers({ 'content-type': 'application/json' })
   if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
   const fallbackToken = sessionStorage.getItem(accessTokenKey)
   if (fallbackToken) headers.set('authorization', `Bearer ${fallbackToken}`)
+  const pixChangeToken = sessionStorage.getItem('brubar-pix-change-token')
+  if (pixChangeToken) headers.set('x-pix-change-token', pixChangeToken)
   let response: Response
   try {
     response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers, credentials: 'include', body: JSON.stringify({ changes: orderedPending }) })
@@ -190,8 +218,9 @@ async function pushPending() {
     await markSyncFailure(orderedPending, cause, response.status)
     throw cause
   }
-  const result = await response.json() as { accepted?: number }
-  if (result.accepted !== orderedPending.length) throw new Error('Sync push acknowledgement did not match the submitted changes.')
+  const result = await response.json() as { accepted?: number; acceptedIds?: string[] }
+  if (result.accepted !== orderedPending.length || !Array.isArray(result.acceptedIds) ||
+      result.acceptedIds.length !== orderedPending.length || orderedPending.some((item, index) => result.acceptedIds?.[index] !== item.id)) throw new Error('Sync push acknowledgement did not match the submitted changes.')
   await db.transaction('rw', db.syncQueue, async () => { await db.syncQueue.bulkDelete(orderedPending.map((item) => item.id)) })
 }
 

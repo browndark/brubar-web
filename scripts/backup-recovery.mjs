@@ -1,30 +1,29 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 
 const execFileAsync = promisify(execFile)
 const root = process.cwd()
-const backupRoot = process.env.BACKUP_ROOT ? path.resolve(process.env.BACKUP_ROOT) : path.join(root, 'backups')
-const auditPath = path.join(backupRoot, 'backup-audit.jsonl')
-const key = process.env.BACKUP_ENCRYPTION_KEY
+const backupRoot = () => path.resolve(process.env.BACKUP_ROOT || path.join(root, 'backups'))
 
 function requireKey() {
+  const key = process.env.BACKUP_ENCRYPTION_KEY
   if (!key) throw new Error('Set BACKUP_ENCRYPTION_KEY with at least 32 characters.')
   if (Buffer.from(key).length < 32) throw new Error('BACKUP_ENCRYPTION_KEY must contain at least 32 bytes.')
 }
 
 function deriveKey() {
   requireKey()
-  return createHash('sha256').update(key).digest()
+  return createHash('sha256').update(process.env.BACKUP_ENCRYPTION_KEY).digest()
 }
 
 async function audit(entry) {
-  await mkdir(backupRoot, { recursive: true })
-  await writeFile(auditPath, `${JSON.stringify({ recordedAt: new Date().toISOString(), ...entry })}\n`, { encoding: 'utf8', flag: 'a' })
+  await mkdir(backupRoot(), { recursive: true })
+  await writeFile(path.join(backupRoot(), 'backup-audit.jsonl'), `${JSON.stringify({ recordedAt: new Date().toISOString(), ...entry })}\n`, { encoding: 'utf8', flag: 'a' })
 }
 
 function sha256(buffer) {
@@ -51,7 +50,7 @@ export function decryptBackup(buffer) {
 async function createBackup(scope, tenantId, sourceBuffer) {
   const now = new Date()
   const runId = crypto.randomUUID()
-  const directory = path.join(backupRoot, scope, tenantId ?? 'administrative')
+  const directory = path.join(backupRoot(), scope, tenantId ?? 'administrative')
   await mkdir(directory, { recursive: true })
   const encrypted = encryptBackup(sourceBuffer)
   const sha256 = sha256Artifact(encrypted)
@@ -67,23 +66,55 @@ function sha256Artifact(buffer) {
   return sha256(buffer)
 }
 
-async function verifyBackup(artifactPath) {
-  const encrypted = await readFile(artifactPath)
+function recordCount(manifest) {
+  const formats = new Map([
+    ['brubar-backup-v1', ['records']],
+    ['brubar-tenant-backup-v1', ['establishment','users','tables','products','orders','payments','reviews','retentionPolicies','financialLedger']],
+    ['brubar-administrative-backup-v1', ['tenants','plans','couponRedemptions','tenantPayments','crmProfiles','supportTickets','auditLogs']],
+  ])
+  if (manifest?.format === 'brubar-pg-backup-v1') {
+    const dump = Buffer.from(manifest.pgDumpCustom ?? '', 'base64')
+    if (dump.length < 16 || dump.toString('ascii', 0, 5) !== 'PGDMP' || dump.toString('base64') !== manifest.pgDumpCustom) throw new Error('Invalid PostgreSQL archive.')
+    return null
+  }
+  const fields = formats.get(manifest?.format)
+  if (!fields || fields.some(field => !Array.isArray(manifest[field]))) throw new Error('Backup manifest is invalid.')
+  return fields.reduce((sum, field) => sum + manifest[field].length, 0)
+}
+
+function inspectBackup(encrypted) {
   const plaintext = decryptBackup(encrypted)
   const manifest = JSON.parse(plaintext.toString('utf8'))
-  if (!manifest || !Array.isArray(manifest.records)) throw new Error('Backup manifest is invalid.')
   const plaintextSha256 = sha256(plaintext)
   const encryptedSha256 = sha256(encrypted)
-  return { valid: true, plaintextSha256, encryptedSha256, recordCount: manifest.records.length }
+  return { manifest, verification: { valid: true, format: manifest.format, scope: manifest.scope, tenantId: manifest.tenantId ?? null, createdAt: manifest.createdAt, plaintextSha256, encryptedSha256, recordCount: recordCount(manifest) } }
+}
+
+export async function verifyBackup(artifactPath) {
+  return inspectBackup(await readFile(artifactPath)).verification
+}
+
+function pgConnection(databaseUrl) {
+  const url = new URL(databaseUrl)
+  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error('PostgreSQL URL required.')
+  if (url.hostname.endsWith('.neon.tech')) {
+    url.hostname = url.hostname.replace(/-pooler\./, '.')
+    url.searchParams.set('sslmode', 'require')
+  }
+  for (const option of ['schema','connection_limit','pool_timeout','pgbouncer','statement_cache_size','sslaccept']) url.searchParams.delete(option)
+  const env = { ...process.env, PGPASSWORD: decodeURIComponent(url.password) }
+  url.password = ''
+  return { url: url.href, env }
 }
 
 async function pgDumpDatabase(databaseUrl) {
   if (!databaseUrl) throw new Error('Database URL is required.')
   try {
-    const { stdout } = await execFileAsync('pg_dump', ['--format=custom', '--no-owner', '--no-acl', databaseUrl], { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 })
+    const connection = pgConnection(databaseUrl)
+    const { stdout } = await execFileAsync('pg_dump', ['--format=custom', '--no-owner', '--no-acl', connection.url], { env: connection.env, encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 })
     return Buffer.from(stdout)
-  } catch (error) {
-    throw new Error(`Unable to execute pg_dump. Install PostgreSQL client tools and set the database URL. ${error instanceof Error ? error.message : ''}`)
+  } catch {
+    throw new Error('Unable to execute pg_dump. Check client tools and connection settings.')
   }
 }
 
@@ -111,33 +142,58 @@ export async function administrativeBackup(fixtureSource) {
   return createBackup('administrative', null, Buffer.from(JSON.stringify(manifest, null, 2)))
 }
 
-export async function restoreTest(artifactPath, targetDatabase) {
-  if (!targetDatabase || !targetDatabase.toLowerCase().includes('test')) throw new Error('Restore is allowed only to a database name containing test.')
-  const verification = await verifyBackup(artifactPath)
+export async function restoreArchive(artifactPath, destination, subject, expectedHash) {
   const encrypted = await readFile(artifactPath)
-  const manifest = JSON.parse(decryptBackup(encrypted).toString('utf8'))
-  if (manifest.format === 'brubar-pg-backup-v1' || manifest.pgDumpCustom) {
+  if (sha256(encrypted) !== expectedHash) throw Error('Backup digest mismatch')
+  const { manifest } = inspectBackup(encrypted)
+  if (manifest.format !== 'brubar-pg-backup-v1' ||
+      (subject === 'master' ? manifest.scope !== 'administrative' : manifest.scope !== 'tenant' || manifest.tenantId !== subject)) {
+    throw Error('Backup scope mismatch')
+  }
+  await restoreDump(manifest, destination)
+}
+
+async function restoreDump(manifest, destination) {
+  const connection = pgConnection(destination)
+  // Keep the decrypted archive off disk, including on Windows.
+  await new Promise((resolve, reject) => {
+    const child = spawn('pg_restore', ['--single-transaction', '--exit-on-error', '--no-owner', '--no-acl', '--dbname', connection.url], {
+      env: connection.env, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2000) })
+    child.once('error', error => reject(new Error(`PostgreSQL restore failed to start pg_restore: ${error.message}`)))
+    child.once('close', code => code === 0 ? resolve() : reject(new Error(`PostgreSQL restore failed (exit ${code}): ${stderr.trim() || 'no stderr'}`)))
+    child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error) })
+    child.stdin.end(Buffer.from(manifest.pgDumpCustom, 'base64'))
+  })
+}
+
+export async function restoreTest(artifactPath, targetDatabase) {
+  if (!/^[a-z0-9_]{1,63}$/i.test(targetDatabase ?? '') || !/(^|_)test(_|$)/i.test(targetDatabase)) throw new Error('Dedicated test database required.')
+  const encrypted = await readFile(artifactPath)
+  const { manifest, verification } = inspectBackup(encrypted)
+  if (manifest.format === 'brubar-pg-backup-v1') {
     const testDatabaseUrl = process.env.TEST_DATABASE_URL
     if (!testDatabaseUrl) throw new Error('Set TEST_DATABASE_URL for PostgreSQL restore test.')
     let testUrl
     try { testUrl = new URL(testDatabaseUrl) } catch { throw new Error('TEST_DATABASE_URL is invalid.') }
-    if (!testUrl.pathname.toLowerCase().includes('test')) throw new Error('TEST_DATABASE_URL must point to a database name containing test.')
-    const tempDump = path.join(process.env.TEMP ?? '/tmp', `${targetDatabase}-restore.dump`)
-    await writeFile(tempDump, Buffer.from(manifest.pgDumpCustom, 'base64'))
-    await execFileAsync('pg_restore', ['--clean', '--if-exists', '--no-owner', '--no-acl', '--dbname', testDatabaseUrl, tempDump], { maxBuffer: 512 * 1024 * 1024 })
+    if (!['postgres:', 'postgresql:'].includes(testUrl.protocol) || testUrl.pathname !== '/' + targetDatabase ||
+        [...testUrl.searchParams.keys()].some(key => !['sslmode','channel_binding','connect_timeout'].includes(key))) throw new Error('Exact test database URL required.')
+    await restoreDump(manifest, testDatabaseUrl)
     await audit({ runId: crypto.randomUUID(), scope: 'restore-test-postgresql', tenantId: manifest.tenantId ?? null, status: 'SUCCESS', storageLocation: artifactPath, encrypted: true, artifactSha256: sha256(encrypted), sizeBytes: encrypted.length, targetDatabase, recordCount: manifest.records?.length ?? null, verification })
     return { ...verification, targetDatabase, recordCount: manifest.records?.length ?? null, pgRestore: true }
   }
 
-  const testRoot = path.resolve(process.env.BACKUP_TEST_ROOT ?? path.join(backupRoot, 'test-restores'))
+  const testRoot = path.resolve(process.env.BACKUP_TEST_ROOT ?? path.join(backupRoot(), 'test-restores'))
   await mkdir(testRoot, { recursive: true })
-  const restorePath = path.join(testRoot, `${targetDatabase}-restored.json`)
-  await writeFile(restorePath, JSON.stringify({ ...manifest, restoredAt: new Date().toISOString(), sourceArtifact: artifactPath, targetDatabase }, null, 2))
+  const restorePath = path.join(testRoot, `${targetDatabase}-${crypto.randomUUID()}-restored.json`)
+  await writeFile(restorePath, JSON.stringify({ ...manifest, restoredAt: new Date().toISOString(), sourceArtifact: artifactPath, targetDatabase }, null, 2), { flag: 'wx', mode: 0o600 })
   const restored = await readFile(restorePath)
   const restoredManifest = JSON.parse(restored.toString('utf8'))
-  if (restoredManifest.format !== 'brubar-backup-v1' || !Array.isArray(restoredManifest.records)) throw new Error('Test restore integrity check failed.')
-  await audit({ runId: crypto.randomUUID(), scope: 'restore-test', tenantId: manifest.tenantId ?? null, status: 'SUCCESS', storageLocation: artifactPath, encrypted: true, artifactSha256: sha256(encrypted), sizeBytes: encrypted.length, targetDatabase, restorePath, recordCount: manifest.records.length, verification })
-  return { ...verification, targetDatabase, restorePath, recordCount: manifest.records.length }
+  if (restoredManifest.format !== manifest.format || recordCount(restoredManifest) !== verification.recordCount) throw new Error('Test restore integrity check failed.')
+  await audit({ runId: crypto.randomUUID(), scope: 'restore-test', tenantId: manifest.tenantId ?? null, status: 'SUCCESS', storageLocation: artifactPath, encrypted: true, artifactSha256: sha256(encrypted), sizeBytes: encrypted.length, targetDatabase, restorePath, recordCount: verification.recordCount, verification })
+  return { ...verification, targetDatabase, restorePath, recordCount: verification.recordCount }
 }
 
 export async function applyRetention() {
@@ -145,7 +201,7 @@ export async function applyRetention() {
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000
   let removed = 0
   for (const scope of ['tenant', 'administrative']) {
-    const scopePath = path.join(backupRoot, scope)
+    const scopePath = path.join(backupRoot(), scope)
     if (!existsSync(scopePath)) continue
     const entries = await readdir(scopePath)
     for (const tenantFolder of entries) {
@@ -172,10 +228,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     if (command === 'tenant') {
       const tenantId = process.argv[3] ?? 'tenant-ficticio'
       const databaseUrl = process.env.TENANT_DATABASE_URL
-      console.log(JSON.stringify(databaseUrl ? await tenantPgBackup(tenantId, databaseUrl) : await tenantBackup(tenantId)))
+      if (!databaseUrl || !process.argv[3]) throw new Error('Tenant ID and TENANT_DATABASE_URL required.')
+      console.log(JSON.stringify(await tenantPgBackup(tenantId, databaseUrl)))
     } else if (command === 'administrative') {
       const databaseUrl = process.env.ADMIN_DATABASE_URL ?? process.env.DATABASE_URL
-      console.log(JSON.stringify(databaseUrl ? await administrativePgBackup(databaseUrl) : await administrativeBackup()))
+      console.log(JSON.stringify(await administrativePgBackup(databaseUrl)))
     } else if (command === 'verify') {
       console.log(JSON.stringify(await verifyBackup(process.argv[3])))
     } else if (command === 'restore-test') {

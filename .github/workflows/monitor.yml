@@ -1,0 +1,28 @@
+name: Brubar availability
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.BRUBAR_MONITOR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check published API and web
+        env:
+          BRUBAR_MONITOR_ORIGIN: ${{ vars.BRUBAR_MONITOR_ORIGIN }}
+          BRUBAR_WEB_ORIGIN: ${{ vars.BRUBAR_WEB_ORIGIN }}
+          BRUBAR_EXPECTED_SHA: ${{ vars.BRUBAR_EXPECTED_SHA }}
+        run: |
+          test -n "$BRUBAR_WEB_ORIGIN"
+          test -n "$BRUBAR_EXPECTED_SHA"
+          node scripts/monitor.mjs

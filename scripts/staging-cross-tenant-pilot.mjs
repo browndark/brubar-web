@@ -23,30 +23,13 @@ try {
     'SELECT current_database() AS database, current_user AS current_user',
   )
 
-  await first.$executeRawUnsafe(
-    'CREATE TEMP TABLE brubar_cross_tenant_probe (tenant_marker TEXT)',
-  )
-  await first.$executeRawUnsafe(
-    "INSERT INTO brubar_cross_tenant_probe (tenant_marker) VALUES ('tenant-a-only')",
-  )
-
-  let secondSawProbe = true
-  try {
-    await second.$queryRawUnsafe(
-      'SELECT tenant_marker FROM brubar_cross_tenant_probe LIMIT 1',
-    )
-  } catch {
-    secondSawProbe = false
-  }
-
-  const passes = !secondSawProbe
   console.log(JSON.stringify({
-    status: passes ? 'PASSED' : 'FAILED',
+    status: 'INCONCLUSIVE',
+    reason: 'Connection identities alone do not verify cross-tenant access or database permissions.',
     firstIdentity,
     secondIdentity,
-    secondSawProbe,
   }))
-  if (!passes) process.exitCode = 1
+  process.exitCode = 1
 } finally {
   await first.$disconnect()
   await second.$disconnect()

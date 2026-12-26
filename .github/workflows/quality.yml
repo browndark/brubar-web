@@ -1,0 +1,48 @@
+name: Quality
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    env:
+      # Só para o prisma generate validar o schema; nenhum banco real é acessado.
+      DATABASE_URL: postgresql://brubar:brubar@localhost:5432/brubar_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run db:generate
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - name: Prepare isolated PostgreSQL regression
+        run: |
+          docker pull postgres:16-alpine
+          # Cliente precisa casar com o servidor 16: pg_dump 17+ emite
+          # transaction_timeout, que o Postgres 16 não reconhece no restore.
+          # Shim: pg_dump/pg_restore rodam dentro da imagem postgres:16.
+          mkdir -p "$RUNNER_TEMP/pg16"
+          for tool in pg_dump pg_restore; do
+            printf '#!/bin/sh\nexec docker run --rm -i --network host -e PGPASSWORD postgres:16-alpine %s "$@"\n' "$tool" > "$RUNNER_TEMP/pg16/$tool"
+            chmod +x "$RUNNER_TEMP/pg16/$tool"
+          done
+          echo "$RUNNER_TEMP/pg16" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/pg16/pg_dump" --version
+          "$RUNNER_TEMP/pg16/pg_restore" --version
+      - name: Verify checkout, billing, tenant permissions and recovery
+        timeout-minutes: 8
+        run: node scripts/local-staging.mjs regression
+      - run: npm run build
+      - run: npm run test:e2e

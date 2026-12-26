@@ -1,73 +1,17 @@
-# Política de retenção e integridade financeira
+# Minuta de política de retenção e preservação
 
-## Comportamento anterior
+**MINUTA INTERNA, PENDENTE DE REVISÃO JURÍDICA E APROVAÇÃO. Não publicar como definitiva.** Os números abaixo descrevem configuração técnica, não são prazos legais aprovados. A configuração efetiva deve ser conferida em cada ambiente.
 
-A primeira implementação de retenção considerava pedidos pagos, cancelados e finalizados com mais de 20 dias como históricos expirados. Ela apagava os pedidos e pagamentos associados no IndexedDB local e no banco PostgreSQL do estabelecimento.
+| Categoria | Comportamento observado | Ação pendente |
+| --- | --- | --- |
+| Pedidos elegíveis antigos | Padrão 90 dias; operação configurável de 30 a 365 dias. Na tabela principal, a rotina substitui o nome e remove comentários de avaliações vinculadas; preserva itens, pagamento e ledger. Pode executar novamente. | Definir prazo por finalidade, distinguir pedidos efetivamente encerrados e avaliar risco de reidentificação e dados livres. |
+| Itens e dados financeiros | A rotina de retenção preserva itens, pagamento e primeiro snapshot financeiro existente. Padrão configurado de arquivo/financeiro é 2.555 dias; não há exclusão automática ao término desses campos. | Identificar obrigações fiscais, comerciais e contábeis específicas, prazos, início da contagem e exceções com assessoria jurídica. Não apagar registros legalmente exigidos. |
+| Eventos de sincronização | `SyncChange` pode guardar cópias anteriores do pedido ou avaliação; não é sanitizado pela rotina de retenção. | Projetar sanitização com sincronização offline, tombstones, controle de concorrência e trilha de decisão; evitar ressurgimento de dados. |
+| IndexedDB, filas e conflitos | Cada dispositivo pode conter dados, versões anteriores e operações pendentes; dispositivos offline não são alcançados imediatamente. | Inventariar dispositivos, propagação e expiração; validar exclusões sem perda de operações ou dados financeiros. |
+| CRM, suporte, auditoria, assinaturas e pagamentos | Não foi identificada exclusão automática geral; tickets permanecem para revisão manual. Sessões revogadas expiradas têm limpeza programada. | Definir e aplicar prazos por categoria, legal hold, direitos e revisão periódica; proteger acesso. |
+| Backups | Quando habilitados, o padrão configurado é 30 dias, limitado de 7 a 365 dias. Ativação, destino e descarte reais não foram confirmados. | Verificar operador, destino, chave, testes de restauração e eliminação. Reaplicar solicitações após restaurar backup. |
+| Logs de infraestrutura e exportações | Dependem do provedor, configuração e usuário; não há prazo universal verificado. | Inventariar, minimizar e aprovar prazos; considerar registros cuja guarda seja legalmente exigida. |
 
-Esse comportamento foi descontinuado. Itens pessoais e operacionais não devem substituir registros financeiros.
+Substituir um nome por `Cliente anonimizado` não demonstra anonimização jurídica: IDs, itens, observações e cópias podem permitir identificação. Não se pode prometer eliminação integral. A aplicação também contém outros caminhos de exclusão/sincronização; a preservação no agendamento de retenção não comprova integridade de todos eles. Avaliar o snapshot existente contra documentos de origem antes de reparar qualquer dado já alterado: o ajuste não restaura valores perdidos anteriormente.
 
-## Comportamento atual
-
-O Brubar usa três ciclos separados:
-
-- Operação detalhada: padrão de 90 dias.
-- Arquivo operacional: configurável até 2555 dias.
-- Registro financeiro: padrão de 2555 dias, preservado em ledger independente.
-
-Na localidade e no servidor:
-
-- pedidos e pagamentos não são apagados pela retenção;
-- pedidos antigos recebem `Cliente anonimizado`;
-- itens detalhados podem ser removidos após o ciclo operacional;
-- comentários de avaliação são anonimizados quando aplicável;
-- totais, método de pagamento, data de fechamento, status e quantidade de itens são preservados no `FinancialLedger`;
-- tombstones de sincronização não podem apagar uma venda ou pagamento.
-
-## Dados pessoais
-
-Os dados pessoais são tratados pelo princípio de minimização:
-
-- nomes de cliente em pedidos QR são apagados ou substituídos por valor anonimizado;
-- comentários de avaliação são removidos após anonimização;
-- dados necessários ao atendimento ficam disponíveis somente pelo período operacional configurado;
-- a retirada de dados pessoais não altera o ledger financeiro.
-
-## Histórico e relatórios
-
-O histórico oferece:
-
-- filtro por data inicial e final;
-- pesquisa por mesa, cliente ou pedido;
-- filtro por status e forma de pagamento;
-- paginação em lotes;
-- comparação mensal e anual;
-- exportação CSV;
-- geração de PDF pela impressão do navegador;
-- relatório diário com vendas, ticket médio e cancelamentos.
-
-## Migração e segurança
-
-A migration `20261212140000_safe_financial_history` é exclusivamente aditiva:
-
-- cria `RetentionPolicy`;
-- cria `FinancialLedger`;
-- não exclui registros existentes;
-- não altera valores financeiros existentes;
-- não altera pedidos pagos;
-- não adiciona exclusão automática por essa migration.
-
-A migration não foi executada automaticamente nesta análise. Nenhuma exclusão ou migração destrutiva foi realizada.
-
-## Testes
-
-Os testes cobrem:
-
-- retenção configurável;
-- preservação de pedidos ativos;
-- resumo diário;
-- comparação mensal e anual;
-- periodos e filtros;
-- paginação;
-- CSV seguro;
-- criação de snapshot financeiro;
-- integridade de pedidos arquivados.
+Para cada solicitação de exclusão, confirmar identidade, controlador, finalidade, cópias e fundamento da guarda; preservar obrigações e ordens aplicáveis, registrar a decisão, propagar a providência, verificar dispositivos e programar acompanhamento de backup. Não executar exclusões em lote sem teste, autorização e plano de restauração. O roteiro de atendimento e incidentes está em [PRIVACY.md](PRIVACY.md).
