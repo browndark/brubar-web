@@ -46,19 +46,20 @@ test('login: falha de senha e MFA inválido não abrem sessão', async ({ page }
 })
 
 test('QR: adiciona produtos, envia pedido e acompanha status', async ({ page }) => {
-  const menu = { establishment: { name: 'Bar de teste', phone: '00000000', serviceChargeRate: 0.1 }, products: [{ id: 'produto-1', section: 'DRINK', category: 'Bebidas', name: 'Suco', description: '', priceCents: 1000 }] }
+  const menu = { establishment: { name: 'Bar de teste', phone: '00000000', serviceChargeRate: 0.1 }, categories: ['Bebidas'], products: [{ id: 'produto-1', section: 'DRINK', category: 'Bebidas', name: 'Suco', description: '', priceCents: 1000 }] }
   let submitted
   await page.route('**/api/public/bar-teste/menu', (route) => route.fulfill({ status: 200, json: menu }))
   await page.route('**/api/public/bar-teste/orders', async (route) => {
     submitted = route.request().postDataJSON()
     await route.fulfill({ status: 201, json: { orderId: 'pedido-teste' } })
   })
-  await page.route('**/api/public/bar-teste/orders/pedido-teste', (route) => route.fulfill({ status: 200, json: { status: 'READY', totalCents: 2200, items: [{ id: 'produto-1', name: 'Suco', quantity: 2, priceCents: 1000 }] } }))
+  await page.route('**/api/public/bar-teste/orders/pedido-teste', (route) => route.fulfill({ status: 200, json: { status: 'READY', totalCents: 2000, items: [{ id: 'produto-1', name: 'Suco', quantity: 2, priceCents: 1000 }] } }))
   await page.goto('/menu/bar-teste?mesa=mesa-1')
   await expect(page.getByRole('heading', { name: 'Bar de teste' })).toBeVisible()
   await page.getByRole('button', { name: 'Adicionar Suco' }).click({ clickCount: 2 })
   await page.getByLabel('Seu nome').fill('Cliente teste')
-  await expect(page.getByText('R$ 22,00')).toBeVisible()
+  // QR não mostra taxa: total é só o consumo (taxa é opcional no caixa).
+  await expect(page.getByText('R$ 20,00')).toBeVisible()
   await page.getByRole('button', { name: 'Enviar pedido' }).click()
   await expect(page).toHaveURL(/\/pedido\/bar-teste\/pedido-teste$/)
   await expect(page.getByText('Pronto', { exact: true })).toBeVisible()
@@ -80,8 +81,11 @@ test('operação local: produto, mesa, cozinha, pagamento e histórico', async (
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Mapa de mesas' })).toBeVisible()
   await page.getByRole('button', { name: 'Cardápio', exact: true }).click()
+  // Categorias são criadas pelo dono; o produto escolhe uma delas.
+  await page.getByLabel('Nome da nova categoria').fill('Refeições')
+  await page.getByRole('button', { name: 'Criar categoria' }).click()
   await page.getByRole('button', { name: 'Novo produto' }).click()
-  await page.getByLabel('Categoria').fill('Refeições')
+  await page.getByLabel('Categoria do cardápio').selectOption('Refeições')
   await page.getByLabel('Nome do produto').fill('Prato teste')
   await page.getByLabel('Preço (R$)').fill('10,00')
   await page.getByRole('button', { name: 'Salvar produto' }).click()
@@ -102,12 +106,13 @@ test('operação local: produto, mesa, cozinha, pagamento e histórico', async (
   await page.getByRole('button', { name: 'Confirmar pagamento' }).click()
   await page.getByRole('button', { name: 'Agora não' }).click()
   await page.getByRole('button', { name: 'Histórico', exact: true }).click()
-  await expect(page.getByRole('row').filter({ hasText: 'Mesa teste' })).toContainText('11,00')
+  // Fechamento começa sem a taxa opcional: histórico registra só o consumo.
+  await expect(page.getByRole('row').filter({ hasText: 'Mesa teste' })).toContainText('10,00')
   const persisted = await page.evaluate(async () => {
     const { db } = await import('/src/db.ts')
     return { payments: await db.payments.toArray(), queue: await db.syncQueue.toArray() }
   })
   expect(persisted.payments).toHaveLength(1)
-  expect(persisted.payments[0]).toMatchObject({ amountCents: 1100, method: 'PIX' })
+  expect(persisted.payments[0]).toMatchObject({ amountCents: 1000, method: 'PIX' })
   expect(persisted.queue.some((change) => change.entityType === 'Payment')).toBe(true)
 })
