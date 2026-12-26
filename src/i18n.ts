@@ -126,7 +126,7 @@ const dictionary: Record<string, string> = {
   'Resumo diário e histórico': 'Daily summary and history', 'Produtos': 'Products',
   'Suporte Brubar': 'Brubar support', 'Abra um ticket pela aba Suporte.': 'Open a ticket in the Support tab.',
   'Central de notificações': 'Notification center', 'Notificações': 'Notifications',
-  'Você não tem notificações.': 'You have no notifications.', 'Marcar como lida': 'Mark as read',
+  'Marcar como lida': 'Mark as read',
   'Marcar todas como lidas': 'Mark all as read', 'Aviso de cobrança': 'Billing notice',
   'Não foi possível carregar as notificações.': 'Could not load notifications.',
   'Não foi possível atualizar a notificação.': 'Could not update the notification.',

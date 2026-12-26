@@ -12,6 +12,9 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    env:
+      # Só para o prisma generate validar o schema; nenhum banco real é acessado.
+      DATABASE_URL: postgresql://brubar:brubar@localhost:5432/brubar_ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
