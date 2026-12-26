@@ -30,8 +30,13 @@ jobs:
       - name: Prepare isolated PostgreSQL regression
         run: |
           docker pull postgres:16-alpine
-          pg_dump --version
-          pg_restore --version
+          # Cliente precisa casar com o servidor 16: pg_dump 17+ emite
+          # transaction_timeout, que o Postgres 16 não reconhece no restore.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
+          /usr/lib/postgresql/16/bin/pg_restore --version
       - name: Verify checkout, billing, tenant permissions and recovery
         timeout-minutes: 8
         run: node scripts/local-staging.mjs regression
