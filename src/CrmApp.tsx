@@ -519,11 +519,11 @@ export default function CrmApp() {
   }
 
   async function resetPassword(tenant: Tenant) {
-    if (!window.confirm(`Resetar a senha de ${tenant.contactName} (${tenant.businessName})? A senha atual para de valer, as sessões são encerradas e o cliente entra com a senha padrão adm123, válida por 24 horas, para definir a própria senha.`)) return
+    if (!window.confirm(`Resetar a senha de ${tenant.contactName} (${tenant.businessName})? A senha atual para de valer, as sessões são encerradas e será gerada uma senha temporária aleatória, válida por 24 horas, para o cliente definir a própria senha.`)) return
     setBusy(true); setError(''); setNotice('')
     try {
       const result = await request<{ temporaryPassword: string; expiresAt: string }>(`/api/crm/tenants/${tenant.id}/reset-password`, token, { method: 'POST', body: '{}' })
-      setNotice(`Senha resetada. Informe ao cliente a senha padrão ${result.temporaryPassword} — válida até ${new Date(result.expiresAt).toLocaleString('pt-BR')}. Ao entrar, ele define a própria senha.`)
+      setNotice(`Senha resetada. Anote agora a senha temporária ${result.temporaryPassword} — ela só aparece desta vez e vale até ${new Date(result.expiresAt).toLocaleString('pt-BR')}. Informe ao cliente; ao entrar, ele define a própria senha.`)
       await loadTenants()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível resetar a senha.')
@@ -978,7 +978,7 @@ export default function CrmApp() {
                 </form>
                 <section className="crm-admin-actions">
                   <h4><UserRoundKey size={16} /> Acesso do cliente</h4>
-                  <p>O reset encerra as sessões atuais e coloca a senha padrão <strong>adm123</strong>, válida por 24 horas. Ao entrar com ela, o cliente define a própria senha. O Brubar nunca mostra a senha existente.</p>
+                  <p>O reset encerra as sessões atuais e gera uma <strong>senha temporária aleatória</strong>, válida por 24 horas e mostrada uma única vez aqui. Ao entrar com ela, o cliente define a própria senha. O Brubar nunca mostra a senha existente.</p>
                   <button className="secondary-action" disabled={busy || Boolean(tenant.archivedAt)} onClick={() => void resetPassword(tenant)}><UserRoundKey size={15} /> Resetar senha</button>
                   <p>O acesso temporário ao painel só pode ser iniciado pela conversa de um ticket autorizado pelo cliente.</p>
                   <button className="secondary-action" disabled={busy} onClick={() => void loadAudit(tenant)}><Activity size={15} /> {auditTenant === tenant.id ? 'Fechar histórico' : 'Histórico administrativo'}</button>

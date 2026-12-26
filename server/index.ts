@@ -49,8 +49,15 @@ const TENANT_TOKEN_KIND = 'tenant'
 const SUPPORT_TOKEN_KIND = 'support'
 const MFA_TOKEN_KIND = 'mfa'
 const PASSWORD_CHANGE_TOKEN_KIND = 'password-change'
-const TEMPORARY_PASSWORD = 'adm123'
 const TEMPORARY_PASSWORD_MARKER_PREFIX = 'temporary-password:'
+// Senha temporária aleatória por reset (nunca uma padrão conhecida):
+// mostrada uma única vez no CRM para o suporte repassar ao cliente.
+function generateTemporaryPassword() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+  const bytes = randomBytes(8)
+  const suffix = [...bytes].map((byte) => alphabet[byte % alphabet.length]).join('')
+  return `Brubar-${suffix}`
+}
 const CRM_SESSION_MS = 8 * 60 * 60 * 1000
 const TENANT_SESSION_MS = 30 * 24 * 60 * 60 * 1000
 const SUPPORT_SESSION_MS = 30 * 60 * 1000
@@ -2238,11 +2245,12 @@ app.post('/api/crm/tenants/:id/reset-password', async (request, reply) => {
   if (!claims) return
   const params = z.object({ id: z.uuid() }).parse(request.params)
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
+  const temporaryPassword = generateTemporaryPassword()
   const updated = await prisma.$transaction(async (client) => {
     const result = await client.tenant.updateMany({
       where: { id: params.id, archivedAt: null },
       data: {
-        passwordHash: await hashPassword(TEMPORARY_PASSWORD),
+        passwordHash: await hashPassword(temporaryPassword),
         passwordSetupTokenHash: `${TEMPORARY_PASSWORD_MARKER_PREFIX}${params.id}`,
         passwordSetupExpiresAt: expiresAt,
         authVersion: { increment: 1 },
@@ -2262,7 +2270,7 @@ app.post('/api/crm/tenants/:id/reset-password', async (request, reply) => {
     const tenant = await prisma.tenant.findUnique({ where: { id: params.id }, select: { id: true } })
     return reply.code(tenant ? 409 : 404).send({ error: tenant ? 'Restaure este cliente antes de resetar a senha.' : 'Cliente não encontrado.' })
   }
-  return { temporaryPassword: TEMPORARY_PASSWORD, expiresAt: expiresAt.toISOString() }
+  return { temporaryPassword, expiresAt: expiresAt.toISOString() }
 })
 
 app.get('/api/auth/session', async (request, reply) => {
@@ -3177,7 +3185,7 @@ app.post('/api/auth/change-temporary-password', async (request, reply) => {
   if (!claims || claims.kind !== PASSWORD_CHANGE_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
     return reply.code(401).send({ error: 'A sessão de troca de senha expirou. Entre novamente com a senha temporária.' })
   }
-  if (input.password === TEMPORARY_PASSWORD) return reply.code(400).send({ error: 'Escolha uma senha diferente da senha temporária.' })
+  if (/^Brubar-[A-Z2-9]{8}$/.test(input.password)) return reply.code(400).send({ error: 'Escolha uma senha diferente da senha temporária.' })
   const passwordFailures = getPasswordPolicyFailures(input.password)
   if (passwordFailures.length) return reply.code(400).send({ error: `A senha precisa atender a estes requisitos: ${passwordFailures.join(', ')}.` })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
