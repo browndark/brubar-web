@@ -8,12 +8,13 @@ import './crm-lifecycle.css'
 import './crm-workspace.css'
 import './crm-communications.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 const sharedProvisioningEnabled = import.meta.env.VITE_SHARED_PROVISIONING === 'true'
 const tokenKey = 'brubar-crm-token'
 type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'CANCELED'
 type TenantPayment = { id: string; amountCents: number; method: string; status?: string; provider?: string; providerPaymentId?: string | null; paymentKind?: string; prorationCents?: number; paidAt: string; periodStartsAt: string | null; periodEndsAt: string | null; reference: string | null; note: string | null }
 type TenantAuditEvent = { id: string; actorEmail: string; action: string; details: unknown; createdAt: string }
+type TenantSystemLog = { id: string; level: 'INFO' | 'WARN' | 'ERROR'; category: string; message: string; details: string | null; createdAt: string }
 type CrmSession = { email: string; role: 'MASTER' | 'OPERATIONS' | 'SUPPORT'; name: string; csrfToken?: string }
 type CrmProfile = { id: string; name: string; email: string; role: 'OPERATIONS' | 'SUPPORT'; active: boolean; setupTokenExpiresAt: string | null; createdAt: string }
 type OperationalTenant = { id: string; businessName: string; contactName: string; email: string; phone: string; createdAt: string }
@@ -152,6 +153,8 @@ export default function CrmApp() {
   const [profileInviteLink, setProfileInviteLink] = useState('')
   const [auditLogs, setAuditLogs] = useState<Record<string, TenantAuditEvent[]>>({})
   const [auditTenant, setAuditTenant] = useState<string>()
+  const [systemLogs, setSystemLogs] = useState<Record<string, TenantSystemLog[]>>({})
+  const [systemLogTenant, setSystemLogTenant] = useState<string>()
   const [expanded, setExpanded] = useState<string>()
   const [activeView, setActiveView] = useState<CrmView>('home')
   const [dashboard, setDashboard] = useState<CrmDashboard>()
@@ -366,7 +369,7 @@ export default function CrmApp() {
   }, [activeView, crmSession?.role, token])
 
   useEffect(() => {
-    if (!token || crmSession?.role !== 'MASTER' || activeView !== 'communications') return
+    if (!token || crmSession?.role !== 'MASTER') return
     let active = true
     const refresh = async () => {
       try {
@@ -519,14 +522,14 @@ export default function CrmApp() {
   }
 
   async function resetPassword(tenant: Tenant) {
-    if (!window.confirm(`Gerar um convite de troca de senha para ${tenant.contactName}? Os acessos atuais serão encerrados.`)) return
+    if (!window.confirm(`Resetar a senha de ${tenant.contactName} (${tenant.businessName})? A senha atual para de valer, as sessões são encerradas e será gerada uma senha temporária aleatória, válida por 24 horas, para o cliente definir a própria senha.`)) return
     setBusy(true); setError(''); setNotice('')
     try {
-      const result = await request<{ setupToken: string }>(`/api/crm/tenants/${tenant.id}/reset-password`, token, { method: 'POST', body: '{}' })
-      setSetupLink(invitationUrl(result.setupToken))
-      setNotice('Convite de redefinição gerado. Ele será exibido somente agora e expira em 24 horas.')
+      const result = await request<{ temporaryPassword: string; expiresAt: string }>(`/api/crm/tenants/${tenant.id}/reset-password`, token, { method: 'POST', body: '{}' })
+      setNotice(`Senha resetada. Anote agora a senha temporária ${result.temporaryPassword} — ela só aparece desta vez e vale até ${new Date(result.expiresAt).toLocaleString('pt-BR')}. Informe ao cliente; ao entrar, ele define a própria senha.`)
+      await loadTenants()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Não foi possível gerar o convite de redefinição.')
+      setError(cause instanceof Error ? cause.message : 'Não foi possível resetar a senha.')
     } finally {
       setBusy(false)
     }
@@ -544,6 +547,23 @@ export default function CrmApp() {
       setAuditTenant(tenant.id)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível carregar o histórico.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function loadSystemLogs(tenant: Tenant) {
+    if (systemLogTenant === tenant.id) {
+      setSystemLogTenant(undefined)
+      return
+    }
+    setBusy(true); setError('')
+    try {
+      const result = await request<{ logs: TenantSystemLog[] }>(`/api/crm/tenants/${tenant.id}/system-logs`, token)
+      setSystemLogs((current) => ({ ...current, [tenant.id]: result.logs }))
+      setSystemLogTenant(tenant.id)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível carregar os logs do cliente.')
     } finally {
       setBusy(false)
     }
@@ -699,7 +719,7 @@ export default function CrmApp() {
     const data = new FormData(event.currentTarget)
     setBusy(true); setError(''); setNotice('')
     try {
-      await request(`/api/crm/tenants/${tenant.id}/payments`, token, { method: 'POST', body: JSON.stringify({
+      const result = await request<{ duplicated: boolean }>(`/api/crm/tenants/${tenant.id}/payments`, token, { method: 'POST', body: JSON.stringify({
         amountCents: Math.round(Number(data.get('amount') ?? 0) * 100),
         method: String(data.get('method') ?? 'PIX'),
         paidAt: new Date(String(data.get('paidAt'))).toISOString(),
@@ -711,7 +731,7 @@ export default function CrmApp() {
         paymentKind: String(data.get('paymentKind') ?? 'SUBSCRIPTION'),
         prorationCents: Math.round(Number(data.get('prorationAmount') ?? 0) * 100),
       }) })
-      setNotice('Pagamento registrado e vencimento atualizado.')
+      setNotice(result.duplicated ? 'Esse pagamento já foi registrado. Nenhum valor foi adicionado.' : 'Pagamento registrado e vencimento atualizado.')
       await Promise.all([loadTenants(), loadDashboard()])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível registrar o pagamento.')
@@ -841,7 +861,7 @@ export default function CrmApp() {
   if (crmSession.role !== 'MASTER') return <CrmStaffWorkspace token={token} session={crmSession} onLogout={logout} darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />
 
   return <main className={`crm-page crm-dashboard crm-shell ${darkMode ? 'crm-theme-dark' : ''} ${compactMode ? 'crm-compact' : ''} ${highContrast ? 'crm-high-contrast' : ''}`}>
-    <CrmSidebar session={crmSession} activeView={activeView} onNavigate={setActiveView} onLogout={logout} />
+    <CrmSidebar session={crmSession} activeView={activeView} onNavigate={setActiveView} onLogout={logout} planRequestCount={planRequests.length} />
     <div className="crm-main">
       <header className="crm-header crm-topbar">
         <div><p className="eyebrow">ADMINISTRAÇÃO BRUBAR</p><h1>{viewDetails[activeView].title}</h1><p className="crm-muted">{viewDetails[activeView].description}</p></div>
@@ -849,6 +869,11 @@ export default function CrmApp() {
       </header>
       {error && <p className="crm-banner error">{error}</p>}
       {notice && <p className="crm-banner success">{notice}</p>}
+      {planRequests.length > 0 && activeView !== 'communications' && <section className="crm-plan-request-alert" role="alert">
+        <Bell size={18} />
+        <div><strong>{planRequests.length === 1 ? 'Um cliente solicitou mudança de plano' : `${planRequests.length} clientes solicitaram mudança de plano`}</strong><span>{planRequests.map((planRequest) => `${planRequest.tenant.businessName}: ${planRequest.tenant.planName} → ${planRequest.requestedPlanName}`).join(' · ')}</span></div>
+        <button type="button" className="confirm-button" onClick={() => setActiveView('communications')}>Ver solicitação</button>
+      </section>}
       {setupLink && <section className="crm-invitation">
         <div><strong>Convite de senha — disponível somente nesta sessão</strong><span>Não enviamos este link por e-mail. Copie-o e envie manualmente ao responsável por um canal seguro. Expira em 24 horas e só pode ser usado uma vez.</span></div>
         <input aria-label="Link seguro de definição de senha" readOnly value={setupLink} onFocus={(event) => event.currentTarget.select()} />
@@ -931,7 +956,7 @@ export default function CrmApp() {
       </section>}
       {activeView === 'clients' && <>
         <section className="crm-panel">
-          <div className="crm-section-title"><div><h2><Plus size={18} /> Novo cliente</h2><p>Crie o acesso do estabelecimento. O responsável define a senha pelo convite; o banco é vinculado após a criação manual no Render.</p></div></div>
+          <div className="crm-section-title"><div><h2><Plus size={18} /> Novo cliente</h2><p>Crie o acesso do estabelecimento. O responsável define a senha pelo convite; o banco é vinculado após a preparação de um projeto Neon exclusivo para a loja.</p></div></div>
           <form className="crm-form" onSubmit={(event) => void createTenant(event)}>
             <label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label>
             <label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label>
@@ -973,10 +998,11 @@ export default function CrmApp() {
                 </form>
                 <section className="crm-admin-actions">
                   <h4><UserRoundKey size={16} /> Acesso do cliente</h4>
-                  <p>A redefinição encerra as sessões atuais e cria um link de uso único. O Brubar nunca mostra a senha existente.</p>
-                  <button className="secondary-action" disabled={busy || Boolean(tenant.archivedAt)} onClick={() => void resetPassword(tenant)}><UserRoundKey size={15} /> Gerar link de redefinição</button>
+                  <p>O reset encerra as sessões atuais e gera uma <strong>senha temporária aleatória</strong>, válida por 24 horas e mostrada uma única vez aqui. Ao entrar com ela, o cliente define a própria senha. O Brubar nunca mostra a senha existente.</p>
+                  <button className="secondary-action" disabled={busy || Boolean(tenant.archivedAt)} onClick={() => void resetPassword(tenant)}><UserRoundKey size={15} /> Resetar senha</button>
                   <p>O acesso temporário ao painel só pode ser iniciado pela conversa de um ticket autorizado pelo cliente.</p>
                   <button className="secondary-action" disabled={busy} onClick={() => void loadAudit(tenant)}><Activity size={15} /> {auditTenant === tenant.id ? 'Fechar histórico' : 'Histórico administrativo'}</button>
+                  <button className="secondary-action" disabled={busy} onClick={() => void loadSystemLogs(tenant)}><Activity size={15} /> {systemLogTenant === tenant.id ? 'Fechar logs' : 'Logs do sistema (7 dias)'}</button>
                   <button className="secondary-action" disabled={busy} onClick={() => void setArchived(tenant, !tenant.archivedAt)}>
                     {tenant.archivedAt ? <><RotateCcw size={15} /> Restaurar cadastro</> : <><Archive size={15} /> Arquivar e cancelar</>}
                   </button>
@@ -988,6 +1014,15 @@ export default function CrmApp() {
                     <strong>{event.action.replace(/\./g, ' · ')}</strong>
                     <span>{new Date(event.createdAt).toLocaleString('pt-BR')} · {event.actorEmail}</span>
                     {event.details !== null && event.details !== undefined && <small>{JSON.stringify(event.details)}</small>}
+                  </article>)}
+                </section>}
+                {systemLogTenant === tenant.id && <section className="crm-audit-list">
+                  <h4>Logs do sistema do cliente (últimos 7 dias)</h4>
+                  {!systemLogs[tenant.id]?.length && <p>Nenhum log recebido ainda. O painel do cliente envia automaticamente ao abrir e a cada 5 minutos.</p>}
+                  {systemLogs[tenant.id]?.map((log) => <article key={log.id}>
+                    <strong>{log.level === 'ERROR' ? 'Erro' : log.level === 'WARN' ? 'Aviso' : 'Info'} · {log.category} · {log.message}</strong>
+                    <span>{new Date(log.createdAt).toLocaleString('pt-BR')}</span>
+                    {log.details && <small>{log.details}</small>}
                   </article>)}
                 </section>}
                 <section className="crm-public-menu">
@@ -1024,9 +1059,9 @@ export default function CrmApp() {
                 </section>
                 <form className="crm-database-form" onSubmit={(event) => void linkDatabase(tenant, event)}>
                   <h4><Database size={16} /> Banco PostgreSQL do cliente</h4>
-                  <p>{import.meta.env.DEV ? <>Em desenvolvimento, use somente a URL de um PostgreSQL local em <strong>localhost</strong>. Em produção, crie o banco no Render na mesma região da API e use a <strong>Internal Database URL</strong>. A URL é enviada à API, criptografada no cadastro e nunca exibida novamente.</> : <>Crie um PostgreSQL no Render na mesma região da API. Em Connect, copie a <strong>Internal Database URL</strong> e cole aqui. Ela será enviada à API por HTTPS, criptografada no cadastro e nunca exibida novamente.</>}</p>
-                  <label>URL interna do PostgreSQL<input name="databaseUrl" type="password" autoComplete="new-password" placeholder="postgresql://..." minLength={30} maxLength={2000} required /></label>
-                  {tenant.databaseStatus === 'FAILED' && <p>O vínculo falhou. Corrija a causa no Render e tente novamente com o mesmo ID reservado.</p>}
+                  <p>No Neon, prepare o banco com as migrations e a identidade deste estabelecimento. Informe apenas a conexão de aplicação com permissões restritas. A API armazena a conexão criptografada. Bancos existentes no Render também são aceitos.</p>
+                  <label>Conexão PostgreSQL da loja<input name="databaseUrl" type="password" autoComplete="new-password" placeholder="Conexão de aplicação" minLength={30} maxLength={2000} required /></label>
+                  {tenant.databaseStatus === 'FAILED' && <p>O vínculo falhou. Confira a identidade, as migrations e as permissões do banco antes de tentar novamente.</p>}
                   {canLinkDatabase && canImportLegacy && <label className="crm-checkbox"><input type="checkbox" name="copyLegacyData" defaultChecked={tenant.legacyImportKey === 'legacy-data'} /> Importar dados antigos do banco compartilhado para meu estabelecimento (use somente na conta Brubar antiga)</label>}
                   {!canImportLegacy && <p>Os dados antigos já foram reservados para {legacyOwner?.businessName}.</p>}
                   <button className="secondary-action" disabled={busy || !canLinkDatabase}>{tenant.databaseStatus === 'ACTIVE' ? 'Banco vinculado' : tenant.databaseStatus === 'LINKING' ? 'Vinculando...' : 'Vincular banco e aplicar migrations'} <ArrowRight size={15} /></button>
@@ -1076,22 +1111,36 @@ export default function CrmApp() {
   </main>
 }
 
-function CrmSidebar({ session, activeView, onNavigate, onLogout }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void }) {
-  const entries = [
-    { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
-    { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
-    { id: 'clients' as const, label: 'Clientes', icon: <Store size={18} />, visible: session.role !== 'SUPPORT' },
-    { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
-    { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
-    { id: 'coupons' as const, label: 'Cupons', icon: <Crown size={18} />, visible: session.role === 'MASTER' },
-    { id: 'monitoring' as const, label: 'Monitoramento', icon: <Activity size={18} />, visible: session.role === 'MASTER' },
-    { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+function CrmSidebar({ session, activeView, onNavigate, onLogout, planRequestCount = 0 }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void; planRequestCount?: number }) {
+  const groups = [
+    { caption: 'VISÃO GERAL', entries: [
+      { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
+      { id: 'monitoring' as const, label: 'Monitoramento', icon: <Activity size={18} />, visible: session.role === 'MASTER' },
+    ] },
+    { caption: 'CLIENTES', entries: [
+      { id: 'clients' as const, label: 'Estabelecimentos', icon: <Store size={18} />, visible: session.role !== 'SUPPORT' },
+      { id: 'coupons' as const, label: 'Cupons', icon: <Crown size={18} />, visible: session.role === 'MASTER' },
+      { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
+    ] },
+    { caption: 'SUPORTE', entries: [
+      { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
+    ] },
+    { caption: 'ADMINISTRAÇÃO', entries: [
+      { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
+      { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+    ] },
   ]
   return <aside className="crm-sidebar">
     <a className="crm-sidebar-brand" href="/crm" aria-label="Brubar CRM início"><span className="crm-sidebar-mark">B</span><span>BRU<b>BAR!</b><small>PAINEL DE GESTÃO</small></span></a>
-    <div className="crm-sidebar-caption">MENU PRINCIPAL</div>
     <nav className="crm-sidebar-nav" aria-label="Navegação do CRM">
-      {entries.filter((entry) => entry.visible).map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span></button>)}
+      {groups.map((group) => {
+        const visible = group.entries.filter((entry) => entry.visible)
+        if (!visible.length) return null
+        return <div className="crm-sidebar-group" key={group.caption}>
+          <div className="crm-sidebar-caption">{group.caption}</div>
+          {visible.map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span>{entry.id === 'communications' && planRequestCount > 0 && <span className="crm-nav-badge" aria-label={`${planRequestCount} solicitação(ões) de plano aguardando`}>{planRequestCount}</span>}</button>)}
+        </div>
+      })}
     </nav>
     <div className="crm-sidebar-bottom">
       <div className="crm-sidebar-identity"><span className="crm-sidebar-avatar">{session.name.slice(0, 1).toUpperCase()}</span><div><strong>{session.name}</strong><small>{session.role === 'MASTER' ? 'Perfil mestre' : session.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</small></div></div>

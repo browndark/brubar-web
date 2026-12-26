@@ -1,0 +1,53 @@
+# Separate blueprint. Do not attach it to existing production services.
+services:
+  - type: web
+    name: brubar-staging-api
+    runtime: node
+    region: oregon
+    plan: free
+    autoDeployTrigger: 'off'
+    healthCheckPath: /health
+    buildCommand: npm ci --include=dev && npm run db:generate && node --import tsx scripts/staging-preflight.mjs
+    startCommand: node --import tsx scripts/staging-preflight.mjs && npm run db:deploy && npm run api
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: brubar-staging-db
+          property: connectionString
+      - key: NODE_ENV
+        value: production
+      - key: BRUBAR_STAGE
+        value: staging
+      - key: WEB_ORIGIN
+        sync: false
+      - key: AUTH_TOKEN_SECRET
+        generateValue: true
+      - key: TENANT_DB_ENCRYPTION_KEY
+        sync: false
+      - key: CRM_ADMIN_EMAIL
+        sync: false
+      - key: CRM_ADMIN_PASSWORD
+        sync: false
+      - key: BACKUP_ENABLED
+        value: 'false'
+  - type: web
+    name: brubar-staging-web
+    runtime: static
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --include=dev && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_URL
+        sync: false
+      - key: BRUBAR_STAGE
+        value: staging
+    routes:
+      - type: rewrite
+        source: /.*
+        destination: /index.html
+databases:
+  - name: brubar-staging-db
+    databaseName: brubar_staging
+    user: brubar_staging
+    region: oregon
+    plan: free

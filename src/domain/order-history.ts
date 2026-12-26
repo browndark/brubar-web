@@ -113,14 +113,22 @@ export function csvEscape(value: string | number | null | undefined) {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
 
-export function buildHistoryCsv(orders: HistoryOrder[], paymentByOrder?: Map<string, { method: string }>) {
-  const headers = ['Data/Hora', 'Mesa/Cliente', 'Itens', 'Status', 'Pagamento', 'Total (centavos)', 'Total (BRL)']
+export function buildHistoryCsv(
+  orders: HistoryOrder[],
+  paymentByOrder?: Map<string, { method: string }>,
+  reviewByOrder?: Map<string, { rating: number; comment?: string; createdAt: string }>,
+  tables?: Array<{ id: string; name: string }>,
+) {
+  const headers = ['Data/Hora', 'Mesa/Cliente', 'Itens', 'Status', 'Pagamento', 'Total (centavos)', 'Total (BRL)', 'Avaliação (nota)', 'Avaliação (comentário)', 'Avaliação (data/hora)']
   const rows = orders.map((order) => {
     const date = historyDate(order)
     const payment = paymentByOrder?.get(order.id)
+    const review = reviewByOrder?.get(order.id)
+    const tableId = order.tableId.startsWith('qr:') ? order.tableId.split(':').slice(2).join(':') : order.tableId
+    const tableName = tables?.find((table) => table.id === tableId)?.name
     const status = order.status === 'CANCELED' || order.productionStatus === 'CANCELED' ? 'Cancelado' : order.status === 'PAID' ? 'Pago' : order.productionStatus
     const totalCents = order.totalCents ?? 0
-    return [new Date(date).toLocaleString('pt-BR'), order.tableId.startsWith('qr:') ? 'QR · Cliente anonimizável' : order.tableId, order.items.reduce((sum, item) => sum + item.quantity, 0), status, payment?.method ?? order.paymentMethod ?? '', totalCents, (totalCents / 100).toFixed(2).replace('.', ',')]
+    return [new Date(date).toLocaleString('pt-BR'), tableName ? `${tableName} · ${order.attendantName}` : order.attendantName, order.items.reduce((sum, item) => sum + item.quantity, 0), status, payment?.method ?? order.paymentMethod ?? '', totalCents, (totalCents / 100).toFixed(2).replace('.', ','), review?.rating ?? '', review?.comment ?? '', review ? new Date(review.createdAt).toLocaleString('pt-BR') : '']
   })
   return [headers, ...rows].map((row) => row.map(csvEscape).join(';')).join('\r\n')
 }

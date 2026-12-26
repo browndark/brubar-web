@@ -1,11 +1,26 @@
 import react from '@vitejs/plugin-react'
+import { releaseRevision, validateStageOrigin } from './server/release.ts'
 import { defineConfig } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
 const basePath = process.env.VITE_BASE_PATH ?? '/'
+if (process.env.BRUBAR_STAGE === 'staging') {
+  validateStageOrigin(process.env.VITE_API_URL)
+  if (!releaseRevision(process.env)) throw Error('Missing staging web revision.')
+}
 
 // https://vite.dev/config/
 export default defineConfig({
+  build: {
+    rolldownOptions: {
+      plugins: [{
+        name: 'brubar-revision',
+        generateBundle() {
+          this.emitFile({ type: 'asset', fileName: 'release.json', source: JSON.stringify({ service: 'brubar-web', revision: releaseRevision(process.env) }) })
+        },
+      }],
+    },
+  },
   base: basePath,
   define: {
     'import.meta.env.VITE_API_URL': JSON.stringify(process.env.VITE_API_URL ?? ''),

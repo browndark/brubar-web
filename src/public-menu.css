@@ -24,6 +24,7 @@
   box-shadow: 0 16px 45px #161a1d0c;
 }
 
+.public-establishment-photo{display:block;width:132px;height:132px;margin:18px auto 6px;border-radius:50%;object-fit:cover;border:4px solid #fff3e8;box-shadow:0 12px 30px #161a1d22}
 .public-brand {
   display: flex;
   align-items: center;
@@ -247,3 +248,43 @@
     padding: 9px;
   }
 }
+
+.public-table-chip{
+  display:inline-block;margin:4px 0 10px;padding:8px 11px;border:1px solid #ffd2b3;border-radius:999px;
+  background:#fff7ed;color:#b34d00;font-size:11px;font-weight:700;line-height:1.45
+}
+.public-product{grid-template-columns:38px minmax(0,1fr) auto auto}
+.public-quantity{display:flex;align-items:center;gap:6px}
+.public-quantity>span{min-width:16px;text-align:center;font-size:12px;font-weight:800}
+.public-quantity .public-add{width:34px;padding:0}
+.public-confirm{width:100%;margin:14px 0 0;min-height:45px}
+.public-review{margin-top:24px;padding-top:22px;border-top:1px solid #e7e9e8}
+.public-review h2{margin:0 0 8px;font:800 22px Manrope,sans-serif;letter-spacing:-.03em}
+.public-review p{color:#7b858d;font-size:12px;line-height:1.55}
+.public-stars{display:flex;gap:6px;margin:16px 0;color:#cbd5d1}
+.public-stars button{padding:2px;border:0;background:transparent;color:inherit}
+.public-stars .filled{color:#ff6b00}
+.public-review label{display:grid;gap:7px;color:#566369;font-size:11px;font-weight:700}
+.public-review label span{color:#98a2a7;font-weight:400}
+.public-review textarea{width:100%;padding:11px;border:1px solid #dfe4e2;border-radius:8px;font:inherit;font-size:13px;resize:vertical}
+.public-review blockquote{margin:0 0 12px;padding:12px;border-left:4px solid #ff6b00;border-radius:8px;background:#fff7ed;color:#5f4a36;font-size:13px;line-height:1.55}
+@media(max-width:540px){.public-product{grid-template-columns:34px minmax(0,1fr) auto auto}}
+
+/* Cardápio por seção e categoria, com foto do prato */
+.public-category-nav{position:sticky;top:0;z-index:2;display:flex;gap:7px;margin:16px -4px 4px;padding:10px 4px;overflow-x:auto;background:#fff;scrollbar-width:none}
+.public-category-nav::-webkit-scrollbar{display:none}
+.public-category-nav button{flex:none;padding:7px 12px;border:1px solid #e7e9e8;border-radius:999px;background:#fff;color:#68757a;font-size:11px;font-weight:700;cursor:pointer}
+.public-category-nav button:hover{border-color:#ffd2b3;background:#fff7ed;color:#e85e00}
+.public-category-nav button.active{border-color:#f97316;background:#f97316;color:#fff}
+.public-menu-section{margin-top:22px}
+.public-section-title{margin:0 0 4px;font:800 20px Manrope,sans-serif;letter-spacing:-.03em}
+.public-category{scroll-margin-top:64px}
+.public-category-title{margin:18px 0 10px;color:#e85e00;font:800 12px Manrope,sans-serif;letter-spacing:.08em;text-transform:uppercase}
+.public-category .public-products{max-height:none;overflow:visible;margin:0}
+.public-product{grid-template-columns:64px minmax(0,1fr) auto}
+.public-product-photo{width:64px;height:64px;border-radius:10px;object-fit:cover;background:#fff7ed}
+.public-product-icon{width:64px;height:64px;border-radius:10px}
+.public-product-info strong{font-size:13px;white-space:normal}
+.public-product-info small{white-space:normal;line-height:1.45}
+.public-product-info b{margin-top:2px;color:#161a1d;font-size:12px}
+@media(max-width:540px){.public-product{grid-template-columns:56px minmax(0,1fr) auto}.public-product-photo,.public-product-icon{width:56px;height:56px}}

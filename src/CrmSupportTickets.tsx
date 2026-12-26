@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type SubmitEvent } from 'react'
 import { ExternalLink, MessageCircle, Send, ShieldCheck } from 'lucide-react'
 import './support-tickets.css'
 
-const apiUrl = ((import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.DEV ? 'http://localhost:8787' : '')).replace(/\/$/, '')
+import { apiUrl } from './api-url'
 type TicketStatus = 'OPEN' | 'IN_PROGRESS' | 'WAITING_CUSTOMER' | 'RESOLVED' | 'CLOSED'
 type TicketMessage = { id: string; authorType: 'TENANT' | 'CRM'; authorName: string; body: string; createdAt: string }
 type Ticket = {

@@ -4,6 +4,7 @@ export const SUBSCRIPTION_PLANS = [
     monthlyAmountCents: 4990,
     maxUsers: 2,
     description: 'O essencial para digitalizar seu atendimento.',
+    slug: 'essencial',
     features: [
       { key: 'qr_menu', name: 'Cardápio digital por QR Code', status: 'AVAILABLE' },
       { key: 'digital_orders', name: 'Pedidos digitais', status: 'AVAILABLE' },
@@ -16,6 +17,7 @@ export const SUBSCRIPTION_PLANS = [
     monthlyAmountCents: 9990,
     maxUsers: 10,
     description: 'Mais controle e agilidade para o seu negócio.',
+    slug: 'pro',
     features: [
       { key: 'qr_menu', name: 'Cardápio digital por QR Code', status: 'AVAILABLE' },
       { key: 'digital_orders', name: 'Pedidos digitais', status: 'AVAILABLE' },
@@ -23,7 +25,7 @@ export const SUBSCRIPTION_PLANS = [
       { key: 'order_panel', name: 'Painel de pedidos', status: 'AVAILABLE' },
       { key: 'kitchen', name: 'Painel da cozinha', status: 'AVAILABLE' },
       { key: 'complete_tables', name: 'Gestão completa de mesas', status: 'AVAILABLE' },
-      { key: 'team_permissions', name: 'Gestão de funcionários e permissões', status: 'FUTURE' },
+      { key: 'team_permissions', name: 'Gestão de funcionários e permissões', status: 'AVAILABLE' },
       { key: 'sales_reports', name: 'Relatórios de vendas', status: 'AVAILABLE' },
     ],
   },
@@ -32,6 +34,7 @@ export const SUBSCRIPTION_PLANS = [
     monthlyAmountCents: 19990,
     maxUsers: 0,
     description: 'Máximo desempenho para quem quer escalar.',
+    slug: 'premium',
     features: [
       { key: 'qr_menu', name: 'Cardápio digital por QR Code', status: 'AVAILABLE' },
       { key: 'digital_orders', name: 'Pedidos digitais', status: 'AVAILABLE' },
@@ -39,7 +42,7 @@ export const SUBSCRIPTION_PLANS = [
       { key: 'order_panel', name: 'Painel de pedidos', status: 'AVAILABLE' },
       { key: 'kitchen', name: 'Painel da cozinha', status: 'AVAILABLE' },
       { key: 'complete_tables', name: 'Gestão completa de mesas', status: 'AVAILABLE' },
-      { key: 'team_permissions', name: 'Gestão de funcionários e permissões', status: 'FUTURE' },
+      { key: 'team_permissions', name: 'Gestão de funcionários e permissões', status: 'AVAILABLE' },
       { key: 'sales_reports', name: 'Relatórios de vendas', status: 'AVAILABLE' },
       { key: 'whatsapp', name: 'Integração com WhatsApp', status: 'FUTURE' },
       { key: 'loyalty', name: 'Programa de fidelidade', status: 'FUTURE' },

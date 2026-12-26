@@ -1,6 +1,6 @@
 # Brubar!
 
-PWA offline-first para operação de salão e gestão SaaS de clientes. O navegador mantém uma cópia local no IndexedDB; cada cliente autenticado sincroniza exclusivamente com seu PostgreSQL dedicado no Render.
+PWA offline-first com IndexedDB, master administrativo e um PostgreSQL operacional por estabelecimento. Consulte o [procedimento de migração para o Neon](docs/NEON.md) antes de alterar o ambiente publicado.
 
 ## Documentação do projeto
 
@@ -46,21 +46,20 @@ O CRM exige as variáveis privadas `CRM_ADMIN_EMAIL`, `CRM_ADMIN_PASSWORD` e `AU
 
 ## Bancos por cliente
 
-- O PostgreSQL `brubar-db` do blueprint é o banco central de cadastro/assinaturas e também preserva os dados antigos durante a migração.
-- Cada cliente recebe um recurso PostgreSQL próprio no Render. Esses recursos são criados e aprovados manualmente pelo proprietário.
-- No CRM, cadastre o cliente, crie o PostgreSQL no Render na mesma região da API e aguarde o status **Available**.
-- No menu **Connect** do PostgreSQL, copie a **Internal Database URL**. Cole no formulário do cliente no CRM; o servidor aceita apenas URLs PostgreSQL internas do Render, exige TLS, executa as migrations e armazena a URL criptografada no banco central. A URL não é devolvida ao navegador.
+- O destino no Neon usa um projeto master e um projeto por estabelecimento. O PostgreSQL original do Render permanece declarado para recuperação durante a transição.
+- Para novos clientes, cadastre a loja no CRM e prepare seu projeto vazio com os comandos de [provisionamento](docs/NEON.md). Vincule somente a conexão de aplicação da loja.
+- Para clientes já vinculados, use a cópia integral documentada. O CRM bloqueia a substituição direta de bancos ativos.
 - O servidor resolve o banco a partir do token de autenticação; o cliente não pode escolher ou enviar o ID do banco.
-- O endpoint `/health` só responde como pronto quando consegue consultar o banco central; o Render usa essa verificação para detectar indisponibilidade.
+- O Render consulta `/live` sem acordar o banco. O monitor externo usa `/health` para verificar a conexão do master.
 - A sincronização pagina todos os eventos, inclusive quando vários têm o mesmo horário, e mantém alterações offline até a API confirmar o recebimento.
-- Cada PostgreSQL dedicado tem cobrança e limites próprios no Render. Verifique o plano e o custo antes de criar um banco para cada assinante.
+- Confira limites por projeto, consumo da organização e custos antes de provisionar.
 
 Configure no serviço `brubar-api` do Render:
 
 - `AUTH_TOKEN_SECRET`: segredo aleatório com pelo menos 32 caracteres.
 - `TENANT_DB_ENCRYPTION_KEY`: chave Base64 que representa exatamente 32 bytes.
 - `CRM_ADMIN_EMAIL` e `CRM_ADMIN_PASSWORD`: credenciais fortes do CRM.
-- `DATABASE_URL`: conexão do banco central, fornecida pelo blueprint.
+- `DATABASE_URL`: conexão privada de aplicação do master.
 - `WEB_ORIGIN` e `VITE_API_URL`: domínios públicos corretos do frontend e da API.
 
 Para gerar os dois segredos localmente com Node.js:
@@ -78,14 +77,14 @@ Antes da migração, conecte os dispositivos antigos à internet e aguarde a sin
 
 ## Publicar no Render
 
-Use **New Blueprint** e conecte este repositório. O blueprint cria a API, o frontend e o banco central. Configure os segredos acima no serviço `brubar-api` e atualize os domínios de `WEB_ORIGIN` e `VITE_API_URL`. A API aplica migrations no banco central no deploy e nos bancos dos clientes ao vinculá-los no CRM. Não é necessária uma API key do Render.
+O blueprint de transição preserva o recurso antigo. Confira a prévia de alterações antes de sincronizá-lo. O build gera o Prisma Client. Aplique migrations separadamente com conexão direta administrativa. Configure a URL de aplicação do master no serviço `brubar-api` e preserve os domínios de `WEB_ORIGIN` e `VITE_API_URL` no corte.
 
 Depois de configurar o serviço:
 
 1. Abra `https://SEU-DOMINIO/crm` e entre com `CRM_ADMIN_EMAIL` e `CRM_ADMIN_PASSWORD`.
 2. Cadastre o estabelecimento e defina o plano Básico, valor e período de teste; copie o convite de definição de senha exibido uma única vez. O CRM não o envia por e-mail.
-3. Crie um PostgreSQL no Render na mesma região da API e aguarde ficar disponível.
-4. No menu **Connect** do banco, copie a **Internal Database URL** e cole no cadastro do cliente no CRM para vincular e aplicar migrations.
+3. Prepare o projeto Neon da loja conforme [docs/NEON.md](docs/NEON.md).
+4. No CRM, vincule a conexão restrita da loja após validar a identidade do banco.
 5. Depois de vincular o banco, envie manualmente o convite ao responsável por um canal seguro para ele criar sua própria senha. A senha precisa ter ao menos 8 caracteres, uma maiúscula, um número e um caractere especial.
 
 Assinaturas vencidas ou suspensas são bloqueadas na sincronização operacional. Se houver um aviso de cobrança ativo, a autenticação permite consultar o perfil e solicitar upgrade, mas não sincroniza pedidos até o CRM regularizar a assinatura. A operação local existente permanece no dispositivo quando a conexão cai.
@@ -145,7 +144,7 @@ sem criar um banco duplicado.
 
 ## Desenvolvimento local
 
-Use um PostgreSQL **local de teste** para `DATABASE_URL`; não copie a URL de produção. Em `NODE_ENV=development`, o vínculo de bancos de clientes aceita apenas URLs PostgreSQL autenticadas em `localhost` ou `127.0.0.1`. Em produção, essa exceção não existe: somente bancos internos do Render são aceitos.
+Use PostgreSQL local de teste para `DATABASE_URL`. O vínculo aceita loopback somente em desenvolvimento ou laboratório. Em produção, os provedores aceitos são Render e Neon.
 
 ```powershell
 npm install

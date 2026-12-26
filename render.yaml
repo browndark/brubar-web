@@ -4,14 +4,16 @@ services:
     runtime: node
     region: oregon
     plan: free
-    healthCheckPath: /health
-    buildCommand: npm ci && npm run db:generate && npm run db:deploy
+    autoDeployTrigger: 'off'
+    healthCheckPath: /live
+    # Migrations run separately over a direct admin connection before cutover.
+    buildCommand: npm ci && npm run db:generate
     startCommand: npm run api
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: brubar-db
-          property: connectionString
+        sync: false
+      - key: BRUBAR_MAINTENANCE
+        sync: false
       - key: WEB_ORIGIN
         value: https://brubar-web.onrender.com
       - key: AUTH_TOKEN_SECRET
@@ -28,6 +30,7 @@ services:
   - type: web
     name: brubar-web
     runtime: static
+    autoDeployTrigger: 'off'
     buildCommand: npm ci && npm run build
     staticPublishPath: ./dist
     envVars:
@@ -38,9 +41,5 @@ services:
         source: /.*
         destination: /index.html
 
-databases:
-  - name: brubar-db
-    databaseName: brubar
-    user: brubar
-    region: oregon
-    plan: free
+# Database is Neon (master + one project per shop). No Render database:
+# DATABASE_URL is set manually (sync: false) to the Neon pooled brubar_master URL.
