@@ -1112,21 +1112,35 @@ export default function CrmApp() {
 }
 
 function CrmSidebar({ session, activeView, onNavigate, onLogout, planRequestCount = 0 }: { session: CrmSession; activeView: CrmView; onNavigate: (view: CrmView) => void; onLogout: () => void; planRequestCount?: number }) {
-  const entries = [
-    { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
-    { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
-    { id: 'clients' as const, label: 'Clientes', icon: <Store size={18} />, visible: session.role !== 'SUPPORT' },
-    { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
-    { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
-    { id: 'coupons' as const, label: 'Cupons', icon: <Crown size={18} />, visible: session.role === 'MASTER' },
-    { id: 'monitoring' as const, label: 'Monitoramento', icon: <Activity size={18} />, visible: session.role === 'MASTER' },
-    { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+  const groups = [
+    { caption: 'VISÃO GERAL', entries: [
+      { id: 'home' as const, label: 'Início', icon: <LayoutDashboard size={18} />, visible: session.role === 'MASTER' },
+      { id: 'monitoring' as const, label: 'Monitoramento', icon: <Activity size={18} />, visible: session.role === 'MASTER' },
+    ] },
+    { caption: 'CLIENTES', entries: [
+      { id: 'clients' as const, label: 'Estabelecimentos', icon: <Store size={18} />, visible: session.role !== 'SUPPORT' },
+      { id: 'coupons' as const, label: 'Cupons', icon: <Crown size={18} />, visible: session.role === 'MASTER' },
+      { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
+    ] },
+    { caption: 'SUPORTE', entries: [
+      { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: true },
+    ] },
+    { caption: 'ADMINISTRAÇÃO', entries: [
+      { id: 'team' as const, label: 'Funcionários', icon: <Users size={18} />, visible: session.role === 'MASTER' },
+      { id: 'settings' as const, label: 'Configurações', icon: <Settings size={18} />, visible: true },
+    ] },
   ]
   return <aside className="crm-sidebar">
     <a className="crm-sidebar-brand" href="/crm" aria-label="Brubar CRM início"><span className="crm-sidebar-mark">B</span><span>BRU<b>BAR!</b><small>PAINEL DE GESTÃO</small></span></a>
-    <div className="crm-sidebar-caption">MENU PRINCIPAL</div>
     <nav className="crm-sidebar-nav" aria-label="Navegação do CRM">
-      {entries.filter((entry) => entry.visible).map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span>{entry.id === 'communications' && planRequestCount > 0 && <span className="crm-nav-badge" aria-label={`${planRequestCount} solicitação(ões) de plano aguardando`}>{planRequestCount}</span>}</button>)}
+      {groups.map((group) => {
+        const visible = group.entries.filter((entry) => entry.visible)
+        if (!visible.length) return null
+        return <div className="crm-sidebar-group" key={group.caption}>
+          <div className="crm-sidebar-caption">{group.caption}</div>
+          {visible.map((entry) => <button type="button" className={activeView === entry.id ? 'is-active' : ''} key={entry.id} onClick={() => onNavigate(entry.id)}>{entry.icon}<span>{entry.label}</span>{entry.id === 'communications' && planRequestCount > 0 && <span className="crm-nav-badge" aria-label={`${planRequestCount} solicitação(ões) de plano aguardando`}>{planRequestCount}</span>}</button>)}
+        </div>
+      })}
     </nav>
     <div className="crm-sidebar-bottom">
       <div className="crm-sidebar-identity"><span className="crm-sidebar-avatar">{session.name.slice(0, 1).toUpperCase()}</span><div><strong>{session.name}</strong><small>{session.role === 'MASTER' ? 'Perfil mestre' : session.role === 'OPERATIONS' ? 'Cadastro e suporte' : 'Somente suporte'}</small></div></div>

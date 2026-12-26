@@ -5,7 +5,9 @@
 .crm-sidebar-brand small{display:block;margin-top:3px;color:#8a9599;font:700 8px 'DM Sans',sans-serif;letter-spacing:.14em}
 .crm-sidebar-mark{display:grid;place-items:center;width:37px;height:37px;border-radius:12px;background:#ff6b00;color:#fff;font:900 20px Manrope,sans-serif}
 .crm-sidebar-caption{padding:10px 11px;color:#9aa3a6;font-size:9px;font-weight:800;letter-spacing:.13em}
-.crm-sidebar-nav{display:grid;gap:5px}
+.crm-sidebar-nav{display:grid;gap:14px;overflow-y:auto;padding-bottom:8px}
+.crm-sidebar-group{display:grid;gap:5px}
+.crm-sidebar-group .crm-sidebar-caption{padding:4px 11px 2px}
 .crm-sidebar-nav button,.crm-sidebar-logout{display:flex;align-items:center;gap:12px;width:100%;min-height:43px;padding:0 12px;border:0;border-radius:9px;background:transparent;color:#69757a;text-align:left;font:700 12px 'DM Sans',sans-serif;cursor:pointer}
 .crm-sidebar-nav button:hover,.crm-sidebar-logout:hover{background:#fff7ed;color:#df5c00}
 .crm-sidebar-nav button.is-active{background:#fff0e4;color:#e85e00;box-shadow:inset 3px 0 #ff6b00}
