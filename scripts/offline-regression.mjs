@@ -1,4 +1,3 @@
-import { totpCode } from '../server/totp.ts'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
 import { randomUUID } from 'node:crypto'
@@ -28,14 +27,14 @@ export async function offlineRegression(tenantId, source) {
       page.on('requestfailed', req => console.error(new URL(req.url()).pathname, req.failure()?.errorText))
       page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text().slice(0, 300)) })
       await page.goto('http://127.0.0.1:15174/check')
-      await page.evaluate(async ([id, code]) => {
+      await page.evaluate(async id => {
         window.localDb = await import('/src/db.ts')
         window.sync = await import('/src/sync.ts')
-        const challenge = await window.sync.authenticateTenant('horizonte@staging.example.test', 'BrubarLocal123!')
-        await window.sync.confirmTenantMfa(challenge.mfaToken, code, false)
+        // MFA é só do CRM; a loja entra só com senha (decisão do Bruno, 2026-12-23).
+        await window.sync.authenticateTenant('horizonte@staging.example.test', 'BrubarLocal123!')
         if (localStorage.getItem('brubar-tenant-id') !== id) throw new Error('Unexpected tenant')
         await window.sync.synchronize()
-      }, [tenantId, totpCode('JBSWY3DPEHPK3PXP')])
+      }, tenantId)
     }
     const [first, second] = pages
     const id = randomUUID()
