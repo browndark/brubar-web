@@ -72,6 +72,7 @@ type Tenant = {
   archivedAt: string | null
   createdAt: string
   soldByName?: string | null
+  language?: string
   payments?: TenantPayment[]
 }
 type PlanChangeRequest = {
@@ -133,7 +134,7 @@ async function request<T>(path: string, token: string, init?: RequestInit): Prom
     credentials: 'include',
   })
   const data = await response.json() as T & { error?: string }
-  if (!response.ok) throw new Error(data.error ?? `Falha na API (${response.status}).`)
+  if (!response.ok) { if (response.status === 401) window.dispatchEvent(new Event('brubar-crm-unauthorized')); throw new Error(data.error ?? `Falha na API (${response.status}).`) }
   return data
 }
 
@@ -350,7 +351,7 @@ export default function CrmApp() {
         setCrmProfiles([])
         setDashboard(undefined)
         setAuthChecked(true)
-        setError(cause instanceof Error ? cause.message : 'Não foi possível validar o acesso ao CRM.')
+        setError('')
       })
     return () => { active = false }
   }, [token])
@@ -505,6 +506,7 @@ export default function CrmApp() {
         monthlyAmountCents: Math.round(Number(data.get('monthlyAmount') ?? 0) * 100),
         trialDays: Number(data.get('trialDays') ?? 14),
         notes: String(data.get('notes') ?? '') || undefined,
+        language: String(data.get('language') ?? 'pt-BR'),
       }) })
       form.reset()
       setSetupLink(invitationUrl(result.setupToken))
@@ -1033,7 +1035,7 @@ export default function CrmApp() {
             <label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label>
             <label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label>
             <label>Plano<select name="planName" defaultValue="Essencial" onChange={updatePlanAmount}>{planOptions.map((plan) => <option key={plan.value} value={plan.value}>{plan.label}</option>)}</select></label>
-            <label>Valor mensal (R$)<input name="monthlyAmount" type="number" min="0" step="0.01" defaultValue="49.90" required /></label><label>Dias de teste<input name="trialDays" type="number" min="0" max="90" defaultValue="14" required /></label>
+            <label>Valor mensal (R$)<input name="monthlyAmount" type="number" min="0" step="0.01" defaultValue="49.90" required /></label><label>Idioma do cliente<select name="language" defaultValue="pt-BR"><option value="pt-BR">Português (Brasil)</option><option value="en">English</option></select></label><label>Dias de teste<input name="trialDays" type="number" min="0" max="90" defaultValue="14" required /></label>
             <label className="crm-full">Observações<textarea name="notes" rows={2} maxLength={2000} /></label>
             <button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Cadastrar cliente'} <Plus size={17} /></button>
           </form>
@@ -1052,7 +1054,7 @@ export default function CrmApp() {
             const canImportLegacy = !legacyOwner || legacyOwner.id === tenant.id
             return <article className="crm-client" key={tenant.id}>
               <div className="crm-client-summary">
-                <div className="crm-client-name"><span className={`crm-status status-${status.toLowerCase()}`}>{tenant.archivedAt ? 'Arquivada' : statusNames[status] ?? status}</span><h3>{tenant.businessName}</h3><span>{tenant.contactName} · {tenant.email} · {tenant.phone}</span></div>
+                <div className="crm-client-name"><span className={`crm-status status-${status.toLowerCase()}`}>{tenant.archivedAt ? 'Arquivada' : statusNames[status] ?? status}</span><h3>{tenant.businessName}</h3><span>{tenant.contactName} · {tenant.email} · {tenant.phone} · {tenant.language === 'en' ? 'English' : 'Português'}</span></div>
                 <div className="crm-client-plan"><strong>{tenant.planName}</strong><span>{money(tenant.monthlyAmountCents)}/mês</span></div>
                 <div className="crm-client-due"><span>Próximo vencimento</span><strong>{dateLabel(tenant.nextDueAt ?? tenant.trialEndsAt)}</strong></div>
                 <div className={`crm-db-state db-${tenant.databaseStatus.toLowerCase()}`}><Database size={16} /><span>{tenant.databaseStatus === 'ACTIVE' ? 'Banco vinculado' : tenant.databaseStatus === 'FAILED' ? 'Falha no vínculo' : tenant.databaseStatus === 'LINKING' ? 'Vinculando...' : 'Aguardando banco'}</span></div>
@@ -1434,14 +1436,28 @@ function DoutorApiTest({ tenants }: { tenants: Tenant[] }) {
   </div>
 }
 
+
 function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/doutor-chat').DoutorContext; onDismissAlerts: () => void }) {
-  const [messages, setMessages] = useState<{ from: 'bruno' | 'doutor'; text: string; searchQuery?: string }[]>(() => {
+  type Msg = { from: 'bruno' | 'doutor'; text: string; searchQuery?: string }
+  type Conv = { id: string; title: string; at: string; messages: Msg[] }
+  const report = (() => {
     const openProblems = context.clients.reduce((total, client) => total + client.openProblems, 0)
     const alerts = context.clients.reduce((total, client) => total + client.vigilance.length, 0)
-    const report = openProblems ? `Antes de você perguntar: tem ${openProblems} problema(s) aberto(s) precisando de você. Pergunta "qual o problema?" que eu detalho.` : alerts ? `De olho aberto: vi ${alerts} sinal(is) na vigilância. Pergunta "qual é o alerta?" que eu te mostro.` : context.openTickets ? `Tem ${context.openTickets} ticket(s) aguardando e já preparei a resposta na aba Tickets.` : 'Allons-y! Relato proativo: nenhum problema aberto, nenhum alerta, nenhum ticket aguardando. O Brubar está saudável e eu estou de guarda.'
-    return [{ from: 'doutor', text: report }]
-  })
+    return openProblems ? `Antes de você perguntar: tem ${openProblems} problema(s) aberto(s) precisando de você. Pergunta "qual o problema?" que eu detalho.` : alerts ? `De olho aberto: vi ${alerts} sinal(is) na vigilância. Pergunta "qual é o alerta?" que eu te mostro.` : context.openTickets ? `Tem ${context.openTickets} ticket(s) aguardando e já preparei a resposta na aba Tickets.` : 'Allons-y! Relato proativo: nenhum problema aberto, nenhum alerta, nenhum ticket aguardando. O Brubar está saudável e eu estou de guarda.'
+  })()
+  const [conversations, setConversations] = useState<Conv[]>(() => { try { return JSON.parse(localStorage.getItem('brubar-doutor-conversas') ?? '[]') } catch { return [] } })
+  const [activeId, setActiveId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const active = conversations.find((conv) => conv.id === activeId) ?? null
+  const messages: Msg[] = active ? active.messages : [{ from: 'doutor', text: report }]
+  function persist(next: Conv[]) { setConversations(next); localStorage.setItem('brubar-doutor-conversas', JSON.stringify(next.slice(0, 100))) }
+  function appendMessages(convId: string, extra: Msg[]) {
+    setConversations((current) => {
+      const next = current.map((conv) => conv.id === convId ? { ...conv, at: new Date().toISOString(), messages: [...conv.messages, ...extra] } : conv)
+      localStorage.setItem('brubar-doutor-conversas', JSON.stringify(next.slice(0, 100)))
+      return next
+    })
+  }
   function send() {
     const text = draft.trim()
     if (!text) return
@@ -1453,14 +1469,23 @@ function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/do
     const variant = Number(localStorage.getItem('brubar-doutor-variante') ?? '0') + 1
     localStorage.setItem('brubar-doutor-variante', String(variant))
     const result = doutorReply(text, context, stored.filter((memory) => memory.status === 'approved'), variant)
-    if (style.suspicious) result.reply = `Espera. Sua forma de escrever mudou bastante do padrão que eu conheço. É você mesmo? Se for outra pessoa usando esta conta, saiba que esta sala é exclusiva do dono do Brubar e eu registro o alerta.\n\n${result.reply}`
+    if (style.suspicious) result.reply = 'Espera. Sua forma de escrever mudou bastante do padrão que eu conheço. É você mesmo? Se for outra pessoa usando esta conta, saiba que esta sala é exclusiva do dono do Brubar e eu registro o alerta.\n\n' + result.reply
     if (result.learn) localStorage.setItem('brubar-doutor-memoria', JSON.stringify([...stored, { fact: result.learn, learnedAt: new Date().toISOString(), status: 'pending' }]))
     if (result.forget) localStorage.removeItem('brubar-doutor-memoria')
     if (result.dismissAlerts) onDismissAlerts()
-    setMessages((current) => [...current, { from: 'bruno', text }, { from: 'doutor', text: result.reply, searchQuery: result.searchQuery }])
+    let convId = activeId
+    if (!convId) {
+      convId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const conv: Conv = { id: convId, title: text.slice(0, 60), at: new Date().toISOString(), messages: [{ from: 'doutor', text: report }, { from: 'bruno', text }, { from: 'doutor', text: result.reply, searchQuery: result.searchQuery }] }
+      persist([conv, ...conversations])
+      setActiveId(convId)
+    } else {
+      appendMessages(convId, [{ from: 'bruno', text }, { from: 'doutor', text: result.reply, searchQuery: result.searchQuery }])
+    }
     if (result.searchQuery) {
       const searchQuery = result.searchQuery
-      setMessages((current) => [...current, { from: 'doutor', text: '🔎 Pesquisando e analisando as fontes. Um momento...' }])
+      const targetId = convId
+      appendMessages(targetId, [{ from: 'doutor', text: '🔎 Pesquisando e analisando as fontes. Um momento...' }])
       void fetch(`${apiUrl}/api/crm/doutor/search?q=${encodeURIComponent(searchQuery)}`, { credentials: 'include' }).then(async (response) => { if (!response.ok) throw new Error('search'); return response.json() as Promise<{ results: { title: string; link: string; description: string }[] }> })
         .then((data) => {
           const relevant = data.results.filter((item) => /brubar/i.test(`${item.title} ${item.description}`))
@@ -1471,16 +1496,24 @@ function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/do
               ? `Pesquisei e encontrei ${relevant.length} resultado(s) com o nome Brubar, mas nenhum é programa para bares e restaurantes: são de outros segmentos, como você vê nas fontes abaixo. Conclusão: nenhum concorrente com esse nome. No seu segmento, o nome está livre.`
               : 'Pesquisei e vi que não tem nenhum. Nenhuma fonte mostra um programa ou sistema chamado Brubar. O nome está livre no seu segmento.')
             : `Analisei ${data.results.length} fontes. O que importa está resumido abaixo; se quiser, me pede pra aprofundar em alguma.`
-          const text = data.results.length
-            ? `${conclusion}\n\nFontes que analisei:\n${lines.join('\n')}`
+          const answer = data.results.length
+            ? conclusion + '\n\nFontes que analisei:\n' + lines.join('\n')
             : `Pesquisei "${searchQuery}" e não encontrei resultados relevantes. Conclusão: provavelmente não existe nada parecido com esse nome.`
-          setMessages((current) => [...current, { from: 'doutor', text, searchQuery }])
+          appendMessages(targetId, [{ from: 'doutor', text: answer, searchQuery }])
         })
-        .catch(() => setMessages((current) => [...current, { from: 'doutor', text: 'A pesquisa falhou agora, a fonte não respondeu. Tenta de novo em instantes que eu analiso e te devolvo.', searchQuery }]))
+        .catch(() => appendMessages(targetId, [{ from: 'doutor', text: 'A pesquisa falhou agora, a fonte não respondeu. Tenta de novo em instantes que eu analiso e te devolvo.', searchQuery }]))
     }
     setDraft('')
   }
   return <div className="crm-doutor-chat">
+    <div className="crm-doutor-conversations">
+      <button type="button" className="secondary-action" onClick={() => setActiveId(null)}>+ Nova conversa</button>
+      {conversations.map((conv) => <div key={conv.id} className={`crm-doutor-conversation ${conv.id === activeId ? 'selected' : ''}`}>
+        <button type="button" className="crm-doutor-conversation-title" onClick={() => setActiveId(conv.id)} title={conv.title}>{conv.title}<small>{new Date(conv.at).toLocaleString('pt-BR')}</small></button>
+        <button type="button" className="crm-doutor-conversation-delete" aria-label={`Apagar conversa ${conv.title}`} onClick={() => { if (window.confirm(`Apagar a conversa "${conv.title}"?`)) { persist(conversations.filter((entry) => entry.id !== conv.id)); if (activeId === conv.id) setActiveId(null) } }}>🗑️</button>
+      </div>)}
+      {!conversations.length && <small>Nenhuma conversa salva ainda. A primeira pergunta vira o título aqui.</small>}
+    </div>
     <div className="crm-doutor-chat-messages">
       {messages.map((message, index) => <div key={index} className={`crm-doutor-chat-message from-${message.from}`}>{message.from === 'doutor' && <DoutorPersona />}<div><p>{message.text}</p>{message.searchQuery && <a className="crm-doutor-search-link" href={`https://www.google.com/search?q=${encodeURIComponent(message.searchQuery)}`} target="_blank" rel="noreferrer">🔎 Ver resultados no Google: {message.searchQuery}</a>}</div></div>)}
     </div>
@@ -1488,7 +1521,7 @@ function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/do
       <input value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') send() }} placeholder="Conversa com o Doutor... ex.: como estão os clientes?" aria-label="Mensagem pro Doutor" />
       <button type="button" className="confirm-button" onClick={send}>Enviar</button>
     </div>
-    <small>Ele aprende o que você ensinar com “lembra que...” e guarda neste navegador. Conhecimento do sistema embutido, sem custo por uso.</small>
+    <small>Conversas salvas neste navegador: clica no título pra continuar de onde parou, lixeira apaga. Ele aprende o que você ensinar com “lembra que...”.</small>
   </div>
 }
 
@@ -1871,6 +1904,7 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
           contactName: String(values.get('contactName') ?? ''),
           email: String(values.get('email') ?? ''),
           phone: String(values.get('phone') ?? ''),
+          language: String(values.get('language') ?? 'pt-BR'),
         }),
       })
       setSetupLink(invitationUrl(result.setupToken))
@@ -1909,7 +1943,7 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
           <article><span>Receita mensal da carteira</span><strong>{money(sales?.metrics.monthlyRevenueCents ?? 0)}</strong><small>soma das assinaturas ativas</small></article>
         </section>
         <section className="crm-panel"><div className="crm-section-title"><div><h2><ChartNoAxesColumnIncreasing size={18} /> Vendas por mês</h2><p>Últimos 6 meses</p></div></div><div className="crm-sales-chart">{(sales?.months ?? []).map((month) => { const max = Math.max(1, ...(sales?.months ?? []).map((m) => m.sold)); return <div key={month.key}><span>{month.sold}</span><i style={{ height: `${Math.max(8, (month.sold / max) * 110)}px` }} /><small>{month.label}</small></div> })}</div></section>
-        <section className="crm-panel crm-staff-registration"><div className="crm-section-title"><div><h2><Plus size={18} /> Registrar venda</h2><p>Cadastra o estabelecimento já vinculado a você como vendedor.</p></div></div><form className="crm-form" onSubmit={(event) => void createTenant(event)}><label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label><label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label><button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Registrar venda e gerar convite'} <UserPlus size={17} /></button></form></section>
+        <section className="crm-panel crm-staff-registration"><div className="crm-section-title"><div><h2><Plus size={18} /> Registrar venda</h2><p>Cadastra o estabelecimento já vinculado a você como vendedor.</p></div></div><form className="crm-form" onSubmit={(event) => void createTenant(event)}><label>Estabelecimento<input name="businessName" maxLength={120} required /></label><label>Responsável<input name="contactName" maxLength={120} required /></label><label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label><label>Telefone<input name="phone" type="tel" maxLength={40} required /></label><label>Idioma do cliente<select name="language" defaultValue="pt-BR"><option value="pt-BR">Português (Brasil)</option><option value="en">English</option></select></label><button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Registrar venda e gerar convite'} <UserPlus size={17} /></button></form></section>
         <section className="crm-client-list crm-staff-client-list"><div className="crm-section-title"><div><h2>Sua carteira</h2><p>{sales?.tenants.length ?? 0} estabelecimento(s)</p></div></div>{!(sales?.tenants.length) && <div className="crm-empty"><Store size={26} /><strong>Nenhuma venda ainda</strong><span>Registre a primeira venda acima.</span></div>}{(sales?.tenants ?? []).map((tenant) => <article className="crm-staff-tenant" key={tenant.id}><div><strong>{tenant.businessName}</strong><span>{tenant.planName} · {money(tenant.monthlyAmountCents)}/mês · {tenant.subscriptionStatus === 'TRIAL' ? 'em teste' : tenant.subscriptionStatus === 'ACTIVE' ? 'ativo' : tenant.subscriptionStatus}</span></div><small>{dateLabel(tenant.createdAt)}</small></article>)}</section>
       </>}
       {activeView === 'tickets' && session.role !== 'SALES' && <CrmSupportTickets token={token} autoRefresh={autoRefreshTickets} />}
@@ -1921,13 +1955,14 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
             <label>Responsável<input name="contactName" maxLength={120} required /></label>
             <label>E-mail de acesso<input name="email" type="email" maxLength={254} required /></label>
             <label>Telefone<input name="phone" type="tel" maxLength={40} required /></label>
+            <label>Idioma do cliente<select name="language" defaultValue="pt-BR"><option value="pt-BR">Português (Brasil)</option><option value="en">English</option></select></label>
             <button className="confirm-button crm-full" disabled={busy}>{busy ? 'Salvando...' : 'Cadastrar e gerar convite'} <UserPlus size={17} /></button>
           </form>
         </section>
         <section className="crm-client-list crm-staff-client-list">
           <div className="crm-section-title crm-client-list-heading"><div><h2>Cadastros atribuídos à equipe</h2><p>{tenants.length} estabelecimento(s) · dados de contato essenciais</p></div><label className="crm-search"><Search size={16} /><input type="search" aria-label="Buscar clientes" placeholder="Buscar por nome, contato ou e-mail" value={clientSearch} onChange={(event) => setClientSearch(event.target.value)} /></label></div>
           {!visibleTenants.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>{tenants.length ? 'Nenhum resultado' : 'Nenhum cadastro ainda'}</strong><span>{tenants.length ? 'Tente outro nome ou e-mail.' : 'Os clientes cadastrados aparecerão aqui.'}</span></div>}
-          {visibleTenants.map((tenant) => <article className="crm-staff-tenant" key={tenant.id}><div><strong>{tenant.businessName}</strong><span>{tenant.contactName} · {tenant.email} · {tenant.phone}</span></div><small>Cadastrado em {dateLabel(tenant.createdAt)}</small></article>)}
+          {visibleTenants.map((tenant) => <article className="crm-staff-tenant" key={tenant.id}><div><strong>{tenant.businessName}</strong><span>{tenant.contactName} · {tenant.email} · {tenant.phone} · {tenant.language === 'en' ? 'English' : 'Português'}</span></div><small>Cadastrado em {dateLabel(tenant.createdAt)}</small></article>)}
         </section>
         <p className="crm-staff-privacy">Use os dados somente para atendimento e cadastro. Não copie informações pessoais para canais externos nem registre senhas em tickets. Os acessos são auditados.</p>
       </>}

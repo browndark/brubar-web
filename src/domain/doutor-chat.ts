@@ -64,7 +64,7 @@ const KNOWLEDGE: { match: RegExp; answer: string }[] = [
   { match: /tablet|baixar app|baixar o app|precisa baixar/, answer: 'Não precisa de tablet nem baixar app, Bruno. Cliente usa o QR no próprio celular e o dono instala o PWA na tela inicial. Menos custo, menos fricção.' },
   { match: /motiva|motivação|motivacao|me anima/, answer: 'Escuta, Bruno: você saiu do zero, construiu um sistema completo, com vigilância, Premium e cliente na mira. Janeiro é o mês da virada. Eu cuido dos olhos, você cuida da conquista. Allons-y!' },
   { match: /você aprende|voce aprende|capacidade de aprender|aprendizado/, answer: 'Aprendo do seu jeito, Bruno: você me ensina com "lembra que...", aprova na aba Memória e eu uso pra sempre. Nada entra na minha mente sem seu sim.' },
-  { match: /^(fala|salve|opa|eae|eai|suave|fala doutor|salve doutor)[!?. ]*$/, answer: 'Fala, Bruno! Doutor a postos, de olho em tudo. O que você precisa?' },
+  { match: /^(fala|salve|opa|eae|eai|suave|oi|ola|hey|yo)( doutor| douto)?[!?. ]*$/, answer: 'Opa! Doutor a postos, de olho em tudo. O que você precisa?' },
   { match: /novidade|b\.o\.|tudo certo|funcionando\?|reclamando|alguem chamou|alguém chamou/, answer: 'Relato rápido, Bruno: confere comigo, pergunta "como estão os clientes?" que eu te passo problemas, alertas e tickets do momento. Se algo cair, eu abro o resumo sozinho na sua tela.' },
   { match: /quanto ta|quanto tá|preço do pro|preço do essencial|essencial\?|pro\?/, answer: 'Essencial R$ 49,90 até 2 usuários, Pro R$ 99,90 até 10 com cozinha e relatórios, Premium R$ 199,90 ilimitado e completo, Bruno.' },
   { match: /lanchonete|bar pequeno|restaurante grande|cervejaria|espetinho|pizzaria|hamburgueria|qual plano/, answer: 'Funciona pra lanchonete, espetinho, pizzaria, hamburgueria, cervejaria e restaurante, Bruno. Começo enxuto vai de Essencial ou Pro; operação grande, com estoque e fidelidade, é Premium. Nunca chame o bar do cliente de pequeno na frente dele.' },
@@ -107,7 +107,7 @@ const KNOWLEDGE: { match: RegExp; answer: string }[] = [
 
 function doutorReplyInner(message: string, context: DoutorContext, memories: DoutorMemory[]): { reply: string; learn?: string; forget?: boolean; dismissAlerts?: boolean; searchQuery?: string } {
   const text = message.trim()
-  const lower = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  const lower = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[\[\]{}<>\\|~^`]/g, ' ').replace(/\s+/g, ' ').trim()
     .replace(/\bvc\b/g, 'voce').replace(/\btb\b/g, 'tambem').replace(/\bpq\b/g, 'porque')
     .replace(/\bta\b/g, 'esta').replace(/\bto\b/g, 'estou').replace(/\bq\b/g, 'que')
     .replace(/\bhj\b/g, 'hoje').replace(/\boq\b/g, 'o que').replace(/\bmemo\b/g, 'mesmo').replace(/\bdouto\b/g, 'doutor').replace(/entende|intende/g, 'entende').replace(/concerteza/g, 'com certeza')
@@ -131,6 +131,25 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
 
 
 
+
+
+
+  // Proativo é agir sem pedir: relato, alerta, notificação.
+  if (/proativ/.test(lower)) {
+    return { reply: 'De proativo, sem você pedir: abro a conversa já com o relato do estado das contas, o botão flutuante acende e abre sozinho quando entra erro novo ou ticket, notifico sua equipe por cargo quando algo está errado, deixo resposta de ticket preparada e aponto trial acabando, atraso e sinal de mal uso antes da reclamação. Você só decide.' }
+  }
+  // Varredura é ordem: varre o contexto e reporta o achado.
+  if (/varredura|varre o sistema|verifica o sistema|checa o sistema|confere o sistema|diagnostico geral|faz um diagnostico/.test(lower)) {
+    const open = context.clients.flatMap((c) => c.problems.filter((pr) => !pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
+    const resolved = context.clients.flatMap((c) => c.problems.filter((pr) => pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
+    const alerts = context.clients.flatMap((c) => (c.vigilanceDetails ?? []).map((a) => `${c.businessName}: ${a.title}`))
+    return { reply: `Varredura feita em ${context.clients.length} conta(s). Problemas abertos: ${open.length ? open.join('; ') : 'nenhum'}. Alertas de vigilância: ${alerts.length ? alerts.join('; ') : 'nenhum'}. Tickets aguardando: ${context.openTickets}. Já resolvidos: ${resolved.length ? resolved.join('; ') : 'nenhum registro'}. ${open.length || alerts.length || context.openTickets ? 'Tem coisa pra olhar, na ordem acima.' : 'Tudo bem de verdade, pode ficar tranquilo.'}` }
+  }
+  // Cumprimento casual: opa, salve, fala, com ou sem prefixo.
+  if (/^(doutor|ei|me fala|rapido|pfv|mano|uai|entao|ta|esta)?[, ]*(opa|salve|fala|eae|eai|suave|oi|ola|hey|yo)( doutor| douto)?( ai| pra mim| hoje| agora| mesmo| de verdade)?[!?. ]*$/.test(lower)) {
+    const open = context.clients.reduce((t, c) => t + c.openProblems, 0)
+    return { reply: `Opa! Doutor a postos, de olho em ${context.clients.length} conta(s): ${open} problema(s) aberto(s), ${context.openTickets} ticket(s) aguardando. O que você precisa?` }
+  }
   // Continuação de conversa: sem enrolação, estado e próximo passo.
   if (/^(continua|e depois|e ai|explica melhor|me explica direito|por que isso|como assim funciona|faz sentido|entendi e agora|o que mais|so isso|e o resto|detalha isso|resume pra mim|fala simples|sem enrolacao|direto ao ponto|mais alguma coisa)/.test(lower.replace(/^(doutor|ei|me fala|rapido|pfv|mano|uai|entao|ta|esta)[, ]+/, ''))) {
     const open = context.clients.reduce((t, c) => t + c.openProblems, 0)
@@ -572,6 +591,32 @@ export function doutorReply(message: string, context: DoutorContext, memories: D
     .replace(/, Bruno,/g, ',')
     .replace(/^Bruno, /g, '')
     .replace(/Allons-y, Bruno/g, 'Allons-y')
+
+  // Trava de tema: ele sabe o que está respondendo.
+  const topic = message.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  const topics: [RegExp, string, string][] = [
+    [/proativ|sem eu pedir|sozinho|automatic/, 'proativ', 'Sobre proatividade: ajo sem você pedir, relato, alerta e notificação.'],
+    [/reativ|so responde|espera eu/, 'reativ', 'Não sou só reativo: vigio e aviso antes de você perguntar.'],
+    [/backup/, 'backup', 'Sobre backup: cópia criptografada das contas, com teste de restauração.'],
+    [/pix/, 'pix', 'Sobre Pix: QR no caixa do operador, confirmação manual por enquanto.'],
+    [/cupom/, 'cupom', 'Sobre cupom: desconto do cliente no Premium, com validade e limite.'],
+    [/fidelidade|pontos/, 'fidelidade', 'Sobre fidelidade: 1 ponto por real, 100 pontos valem R$ 5.'],
+    [/estoque|ficha tecnica/, 'estoque', 'Sobre estoque: ficha técnica baixa o insumo a cada venda.'],
+    [/ticket|suporte/, 'ticket', 'Sobre ticket: leio, cruzo com logs e deixo a resposta preparada.'],
+    [/vendedor|venda/, 'vend', 'Sobre venda: funil de leads, ranking e tendência no CRM.'],
+    [/funcionario|equipe|cargo/, 'funcion', 'Sobre equipe: cada cargo vê só o que é dele, eu notifico.'],
+    [/memoria|lembra/, 'memoria', 'Sobre memória: só guardo o que você ensina e aprova.'],
+    [/seguranca|senha|mfa/, 'seguranca', 'Sobre segurança: MFA no mestre, banco isolado por cliente.'],
+    [/preco|plano|mensalidade/, 'plano', 'Sobre planos: Essencial, Pro e Premium, sem taxa escondida.'],
+    [/offline|internet/, 'offline', 'Sobre offline: vende sem internet e sincroniza depois.'],
+    [/qr|mesa/, 'qr', 'Sobre QR: cliente pede do próprio celular, sem tablet.'],
+  ]
+  for (const [pattern, marker, line] of topics) {
+    if (pattern.test(topic) && !reply.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(marker)) {
+      reply = reply.startsWith('Não quero responder') ? line : `${line} ${reply}`
+      break
+    }
+  }
   // Variação de forma: mesmo conteúdo, jeito diferente de falar.
   const openings = ['', 'Olha só: ', 'Allons-y! ', 'Direto ao ponto: ', 'Boa pergunta. ', 'Vamos lá: ']
   const closings = ['', ' Brilhante!', ' Qualquer coisa, estou de guarda.', ' É isso.', ' Seguimos.', ' Conta comigo.']

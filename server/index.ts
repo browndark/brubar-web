@@ -326,7 +326,7 @@ async function authenticateCrm(request: { headers: { authorization?: string } })
 async function requireCrmRole(request: { headers: { authorization?: string } }, reply: { code: (statusCode: number) => { send: (payload: unknown) => unknown } }, roles: CrmRole[]) {
   const claims = await authenticateCrm(request)
   if (!claims) {
-    reply.code(401).send({ error: 'CRM authentication required.' })
+    reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
     return undefined
   }
   if (!roles.includes(claims.crmRole ?? 'SUPPORT')) {
@@ -503,6 +503,7 @@ function publicTenant(tenant: {
   publicSlug: string
   archivedAt: Date | null
   planName: string
+  language?: string
   monthlyAmountCents: number
   subscriptionStatus: string
   trialEndsAt: Date | null
@@ -534,6 +535,7 @@ function publicTenant(tenant: {
     publicSlug: tenant.publicSlug,
     archivedAt: tenant.archivedAt,
     planName: tenant.planName,
+    language: tenant.language ?? 'pt-BR',
     monthlyAmountCents: tenant.monthlyAmountCents,
     subscriptionStatus: expiredTrial || expiredActive ? 'PAST_DUE' : tenant.subscriptionStatus,
     trialEndsAt: tenant.trialEndsAt,
@@ -1447,7 +1449,7 @@ app.post('/api/crm/login', async (request, reply) => {
     const expected = Buffer.from(`${crmMasterEmail}\0${expectedPassword}`)
     const emailDigest = createHmac('sha256', tokenSecret).update(supplied).digest()
     const expectedDigest = createHmac('sha256', tokenSecret).update(expected).digest()
-    if (!timingSafeEqual(emailDigest, expectedDigest)) return reply.code(401).send({ error: 'Invalid CRM credentials.' })
+    if (!timingSafeEqual(emailDigest, expectedDigest)) return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
     const enrollment = await prisma.masterMfaEnrollment.findUnique({ where: { id: 'master' } })
     if (!enrollment?.enabled) {
       const secret = base32Encode(randomBytes(20))
@@ -1460,7 +1462,7 @@ app.post('/api/crm/login', async (request, reply) => {
   }
   const profile = await prisma.crmProfile.findUnique({ where: { email } })
   if (!profile || !profile.active || (profile.role !== 'OPERATIONS' && profile.role !== 'SUPPORT' && profile.role !== 'SALES') || !await verifyPassword(input.password, profile.passwordHash)) {
-    return reply.code(401).send({ error: 'Invalid CRM credentials.' })
+    return reply.code(401).send({ error: 'E-mail ou senha inválidos.' })
   }
   // Funcionário entra só com e-mail e senha. Autenticador (MFA) é exclusivo do perfil mestre.
   const token = createToken(CRM_TOKEN_KIND, undefined, profile.authVersion, { crmEmail: profile.email, crmRole: profile.role, crmProfileId: profile.id })
@@ -1612,14 +1614,14 @@ app.post('/api/crm/mfa/verify', async (request, reply) => {
 
 app.get('/api/crm/session', async (request, reply) => {
   const claims = await authenticateCrm(request)
-  if (!claims) return reply.code(401).send({ error: 'CRM authentication required.' })
+  if (!claims) return reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
   const profile = claims.crmProfileId ? await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId }, select: { name: true } }) : null
   return { email: claims.crmEmail, role: claims.crmRole, name: profile?.name ?? 'Perfil mestre', csrfToken: csrfForClaims(claims) }
 })
 
 app.post('/api/crm/logout', async (request, reply) => {
   const claims = await authenticateCrm(request)
-  if (!claims) return reply.code(401).send({ error: 'CRM authentication required.' })
+  if (!claims) return reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
   await revokeSession(claims)
   reply.header('set-cookie', `${CRM_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`)
   return { ok: true }
@@ -2381,6 +2383,7 @@ app.post('/api/crm/tenants', async (request, reply) => {
     monthlyAmountCents: z.number().int().min(0).max(100_000_000).optional(),
     trialDays: z.number().int().min(0).max(90).optional(),
     notes: z.string().max(2000).optional(),
+    language: z.enum(['pt-BR', 'en']).optional(),
   }).parse(request.body)
   if (claims.crmRole === 'MASTER' && (!input.planName || input.monthlyAmountCents === undefined || input.trialDays === undefined)) {
     return reply.code(400).send({ error: 'The master profile must provide the plan, monthly amount, and trial duration.' })
@@ -2427,6 +2430,7 @@ app.post('/api/crm/tenants', async (request, reply) => {
         onboardingStatus: 'IN_PROGRESS',
         onboardingStep: 2,
         onboardingError: null,
+        language: input.language ?? 'pt-BR',
         soldByProfileId: claims.crmRole === 'SALES' ? claims.crmProfileId : undefined,
         soldByName: claims.crmRole === 'SALES' ? (await prisma.crmProfile.findUnique({ where: { id: claims.crmProfileId! }, select: { name: true } }))?.name : undefined,
         notes,
@@ -2506,7 +2510,7 @@ app.post('/api/crm/tenants/:id/reset-password', async (request, reply) => {
 app.get('/api/auth/session', async (request, reply) => {
   const claims = bearerClaims(request)
   if ((claims?.kind !== TENANT_TOKEN_KIND && claims?.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId || claims.authVersion === undefined) {
-    return reply.code(401).send({ error: 'Authentication required.' })
+    return reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
   }
   if (await isSessionRevoked(claims)) return reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
   const tenant = await prisma.tenant.findUnique({ where: { id: claims.tenantId } })
@@ -2524,6 +2528,7 @@ app.get('/api/auth/session', async (request, reply) => {
   return {
     tenantId: tenant.id,
     publicSlug: tenant.publicSlug,
+    language: tenant.language,
     support: claims.kind === SUPPORT_TOKEN_KIND,
     csrfToken: csrfForClaims(claims),
     user: { id: `user-${tenant.id}`, establishmentId: 'establishment', name: tenant.contactName, email: tenant.email, role: 'ADMIN' as const, createdAt: tenant.createdAt.toISOString() },
@@ -2533,7 +2538,7 @@ app.get('/api/auth/session', async (request, reply) => {
 app.post('/api/auth/verify-password', async (request, reply) => {
   const claims = bearerClaims(request)
   if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
-    return reply.code(401).send({ error: 'Authentication required.' })
+    return reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
   }
   if (await isSessionRevoked(claims)) return reply.code(401).send({ error: 'Esta sessão foi encerrada.' })
   const input = z.object({
@@ -2553,7 +2558,7 @@ app.post('/api/auth/verify-password', async (request, reply) => {
 app.post('/api/auth/logout', async (request, reply) => {
   const claims = bearerClaims(request)
   if (!claims || (claims.kind !== TENANT_TOKEN_KIND && claims.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId) {
-    return reply.code(401).send({ error: 'Authentication required.' })
+    return reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
   }
   await revokeSession(claims)
   reply.header('set-cookie', `${TENANT_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`)
@@ -3497,7 +3502,7 @@ app.post('/api/auth/change-temporary-password', async (request, reply) => {
 async function authenticatedTenant(request: Parameters<typeof bearerClaims>[0], reply: { code: (statusCode: number) => { send: (payload: unknown) => unknown } }) {
   const claims = bearerClaims(request)
   if ((claims?.kind !== TENANT_TOKEN_KIND && claims?.kind !== SUPPORT_TOKEN_KIND) || !claims.tenantId || claims.authVersion === undefined) {
-    reply.code(401).send({ error: 'Authentication required.' })
+    reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
     return undefined
   }
   if (await isSessionRevoked(claims)) {
@@ -3532,7 +3537,7 @@ async function authenticatedTenant(request: Parameters<typeof bearerClaims>[0], 
 async function authenticatedTenantAccount(request: Parameters<typeof bearerClaims>[0], reply: { code: (statusCode: number) => { send: (payload: unknown) => unknown } }) {
   const claims = bearerClaims(request)
   if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
-    reply.code(401).send({ error: 'Tenant authentication required.' })
+    reply.code(401).send({ error: 'Sua sessão expirou. Entre novamente.' })
     return undefined
   }
   if (await isSessionRevoked(claims)) {

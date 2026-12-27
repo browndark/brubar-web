@@ -187,6 +187,7 @@ model Tenant {
   passwordSetupExpiresAt  DateTime?
   archivedAt              DateTime?
   planName                String
+  language                String              @default("pt-BR")
   monthlyAmountCents      Int
   subscriptionStatus      String              @default("TRIAL")
   trialEndsAt             DateTime?

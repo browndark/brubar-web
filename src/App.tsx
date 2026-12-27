@@ -284,12 +284,14 @@ function App() {
           support?: boolean
           user: AdminUser
           csrfToken?: string
+          language?: AppLanguage
         }
         if (!active) return
         localStorage.setItem('brubar-tenant-id', session.tenantId)
         localStorage.setItem('brubar-public-slug', session.publicSlug)
         localStorage.setItem('brubar-subscription-restricted', 'false')
         localStorage.setItem(authUserKey, JSON.stringify({ id: session.user.id, establishmentId: session.user.establishmentId, name: session.user.name, email: session.user.email, role: session.user.role, createdAt: session.user.createdAt }))
+        if (session.language) setLanguage(session.language)
         setAuthenticatedUser(session.user)
         setHasSyncSession(true)
         setSubscriptionRestricted(false)
