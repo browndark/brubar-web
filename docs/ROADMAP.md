@@ -226,3 +226,9 @@ Os marcos não implicam que todos os recursos serão incluídos nos planos exist
 - [Preços e regras oficiais da plataforma WhatsApp](https://developers.facebook.com/docs/whatsapp/pricing/), sujeitos a mercado, categoria e alterações.
 - [Apple Developer Program](https://developer.apple.com/programs/) e [Google Play Console](https://support.google.com/googleplay/android-developer/answer/6112435).
 - [Electron](https://www.electronjs.org/docs/latest) e [Tauri](https://v2.tauri.app/); revisar licenças de dependências, políticas de distribuição e segurança na decisão.
+
+## Atualização 2026-12-27
+
+- Feito: Premium completo (relatórios, cupons, fidelidade, estoque), funcionários por cargo, vendas da equipe, funil de leads, O Doutor, idioma do cliente.
+- Próximo: produção gratuita em janeiro, fotos persistentes, backup externo, cobrança recorrente, health score/churn, metas/comissão de vendedor.
+- WhatsApp na versão 2.0.

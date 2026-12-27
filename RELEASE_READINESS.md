@@ -202,3 +202,8 @@ Em 13/12/2026, as leituras públicas confirmaram disponibilidade pontual. Sem pr
 Revisão após as duas rodadas de correção local mantém **NO-GO**. Os critérios de saída pendentes estão consolidados no início da seção 1. Homologação do gateway só é necessária para o escopo de cobrança automática. Para piloto manual, confirmar provedores desligados no ambiente final e validar o procedimento de conciliação.
 
 **NO-GO — lançamento não recomendado até a correção dos bloqueadores.** Manter demonstrações com dados fictícios. Após os aceites aplicáveis, reavaliar um piloto acompanhado de até três estabelecimentos por 30 dias, conforme proposta comercial. Interromper diante de divergência financeira, acesso indevido, perda de pedidos ou falha de recuperação. A aprovação futura depende de nova evidência.
+
+## Atualização 2026-12-27
+
+- 153 testes verdes, build ok, CI verde até PR #5; branch `feat/brubar-local-2026-12-27` com o trabalho posterior, sem merge.
+- Bloqueios de lançamento: deploy de produção, fotos persistentes, backup externo/restauração, privacidade/termos, teste ao vivo de reset e Pix.

@@ -1,5 +1,24 @@
 # Progresso atual
 
+Última validação técnica registrada (2026-12-27):
+
+- 153 testes automatizados verdes.
+- Build de produção concluído.
+- CI de qualidade verde na main até o PR #5.
+- Trabalho posterior na branch `feat/brubar-local-2026-12-27`, sem merge.
+- Funcionários por cargo, vendas da equipe e funil de leads testados ao vivo.
+- O Doutor treinado com baterias acima de 11 mil interações.
+- Premium completo testado ao vivo; WhatsApp na 2.0.
+- Idioma do cliente na criação da conta.
+
+## Pendências de lançamento
+- Deploy de produção e fotos persistentes.
+- Backup fora do servidor e teste de restauração.
+- Privacidade/termos com dados do controlador.
+- Reconciliar branches locais com a main via PR aprovado.
+
+# Progresso atual
+
 Última validação técnica registrada:
 
 - 11 arquivos de teste.

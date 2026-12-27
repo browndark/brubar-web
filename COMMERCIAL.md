@@ -165,3 +165,8 @@ Validar metas com o fundador **antes** do início; não são evidência de desem
 - **Experiência:** satisfação final de pelo menos 4/5 na pergunta de confiança e na de facilidade, quando respondidas; registrar respostas “não sei” e motivos de não resposta.
 - **Viabilidade:** ao menos um empresário manifesta interesse informado em avaliar assinatura ao final; conversão real exige assinatura formal. Retenção só pode ser calculada no marco definido após a assinatura e não deve ser apresentada como alcançada no dia 30.
 - **Decisão:** continuar, corrigir e repetir, ou encerrar; registrar a decisão por piloto, motivo, custos operacionais, riscos abertos e autorização antes de qualquer expansão. Não divulgar ganhos ou cases sem dados verificados e permissão.
+## Atualização 2026-12-27
+
+- Premium completo: relatórios avançados, cupons, fidelidade e estoque. WhatsApp em breve (2.0).
+- Primeiro contato vende a reunião de demonstração, não o fechamento. Mencionar os vários planos.
+- Lançamento com clientes fundadores; produção e domínio em janeiro.

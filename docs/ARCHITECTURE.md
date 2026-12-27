@@ -147,3 +147,10 @@ O provisionador depende de credencial administrativa separada apenas para stagin
 - A URL anterior do tenant não é substituída até o provisionamento concluir.
 - Produção continua usando bancos dedicados existentes.
 - Para rollback de staging, mantenha o banco central e remova apenas o banco staging específico após backup.
+
+## Atualização 2026-12-27
+
+- Tenant guarda `language` (pt-BR/en); sessão devolve e o app aplica.
+- CRM com cargos MASTER/OPERATIONS/SUPPORT/SALES validados no servidor; notificações de funcionário deduplicadas.
+- Leads e tarefas em tabelas do CRM; vendedor isolado nos próprios leads.
+- O Doutor roda no cliente do CRM sobre logs/auditoria/tickets carregados, sem custo por uso; memória e conversas no navegador do mestre.
