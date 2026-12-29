@@ -140,8 +140,8 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
   }
   // Varredura é ordem: varre o contexto e reporta o achado.
   if (/varredura|varre o sistema|verifica o sistema|checa o sistema|confere o sistema|diagnostico geral|faz um diagnostico/.test(lower)) {
-    const open = context.clients.flatMap((c) => c.problems.filter((pr) => !pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
-    const resolved = context.clients.flatMap((c) => c.problems.filter((pr) => pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
+    const open = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => !pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
+    const resolved = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
     const alerts = context.clients.flatMap((c) => (c.vigilanceDetails ?? []).map((a) => `${c.businessName}: ${a.title}`))
     return { reply: `Varredura feita em ${context.clients.length} conta(s). Problemas abertos: ${open.length ? open.join('; ') : 'nenhum'}. Alertas de vigilância: ${alerts.length ? alerts.join('; ') : 'nenhum'}. Tickets aguardando: ${context.openTickets}. Já resolvidos: ${resolved.length ? resolved.join('; ') : 'nenhum registro'}. ${open.length || alerts.length || context.openTickets ? 'Tem coisa pra olhar, na ordem acima.' : 'Tudo bem de verdade, pode ficar tranquilo.'}` }
   }

@@ -21,7 +21,7 @@ type TenantAuditEvent = { id: string; actorEmail: string; action: string; detail
 type TenantSystemLog = { id: string; level: 'INFO' | 'WARN' | 'ERROR'; category: string; message: string; details: string | null; createdAt: string }
 type CrmSession = { email: string; role: 'MASTER' | 'OPERATIONS' | 'SUPPORT' | 'SALES'; name: string; csrfToken?: string }
 type CrmProfile = { id: string; name: string; email: string; role: 'OPERATIONS' | 'SUPPORT' | 'SALES'; active: boolean; setupTokenExpiresAt: string | null; createdAt: string }
-type OperationalTenant = { id: string; businessName: string; contactName: string; email: string; phone: string; createdAt: string }
+type OperationalTenant = { id: string; businessName: string; contactName: string; email: string; phone: string; language?: string; createdAt: string }
 type CrmView = 'leads' | 'home' | 'tickets' | 'clients' | 'team' | 'communications' | 'coupons' | 'monitoring' | 'backups' | 'doutor' | 'settings' | 'sales' | 'notifications'
 type StaffNotification = { id: string; title: string; message: string; source: string; readAt: string | null; createdAt: string }
 type SaleTenant = OperationalTenant & { planName: string; monthlyAmountCents: number; subscriptionStatus: string; trialEndsAt: string | null; nextDueAt: string | null }
@@ -342,7 +342,7 @@ export default function CrmApp() {
           }
         }
       })
-      .catch((cause: unknown) => {
+      .catch(() => {
         if (!active) return
         setAuthChecked(true)
         localStorage.removeItem(tokenKey)
@@ -1224,13 +1224,6 @@ function DoutorPersona() {
   return <img src="/doutor.jpg" alt="O Doutor" className="crm-doutor-persona" />
 }
 
-function doutorOpenCount(tenants: Tenant[], systemLogs: Record<string, TenantSystemLog[]>) {
-  return tenants.filter((tenant) => !tenant.archivedAt).reduce((total, tenant) => {
-    const report = diagnoseClientLogs(tenant.businessName, tenant.contactName, systemLogs[tenant.id] ?? [])
-    return total + report.findings.filter((finding) => !finding.resolved).length
-  }, 0)
-}
-
 function DoutorFloating({ token, tenants, systemLogs, tickets, audit, onOpen }: { token: string; tenants: Tenant[]; systemLogs: Record<string, TenantSystemLog[]>; tickets: { subject: string; status: string; tenant: { businessName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]; audit: Record<string, TenantAuditEvent[]>; onOpen: () => void }) {
   const [openPanel, setOpenPanel] = useState(false)
   const [seenCount, setSeenCount] = useState<number | null>(null)
@@ -1813,7 +1806,7 @@ function CrmLeads({ token }: { token: string }) {
 }
 
 function CrmSalesOverview({ token }: { token: string }) {
-  const [data, setData] = useState<{ total: SalesSummary; months: { key: string; label: string; sold: number; revenueCents: number }[]; sellers: (SalesSummary & { id: string; name: string; email: string; active: boolean; clients: { id: string; businessName: string; planName: string; monthlyAmountCents: number; subscriptionStatus: string; createdAt: string }[] })[]; unassigned: SalesSummary } | null>(null)
+  const [data, setData] = useState<{ total: SalesSummary; months: { key: string; label: string; sold: number; revenueCents: number }[]; sellers: (SalesSummary & { id: string; name: string; email: string; profileActive: boolean; clients: { id: string; businessName: string; planName: string; monthlyAmountCents: number; subscriptionStatus: string; createdAt: string }[] })[]; unassigned: SalesSummary } | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
@@ -1837,7 +1830,7 @@ function CrmSalesOverview({ token }: { token: string }) {
     </section>
     <section className="crm-panel"><div className="crm-section-title"><div><h2><Users size={18} /> Ranking de vendedores</h2><p>Quem vendeu mais, quanto rende e a tendência de cada um</p></div></div>
       {!ranking.length && <div className="crm-empty"><Users size={26} /><strong>Nenhum vendedor ainda</strong><span>Crie um acesso com cargo Vendedor em Funcionários.</span></div>}
-      {ranking.map((seller, index) => <article className="crm-staff-tenant" key={seller.id}><div><strong>{index + 1}º {seller.name}{seller.active ? '' : ' (desativado)'}</strong><span>{seller.sold} vendido(s) · {seller.active} ativo(s) · {money(seller.monthlyRevenueCents)}/mês · {trendLabel(seller)}</span>{seller.clients.length > 0 && <span>Clientes: {seller.clients.map((client) => client.businessName).join(', ')}</span>}</div><small>{seller.email}</small></article>)}
+      {ranking.map((seller, index) => <article className="crm-staff-tenant" key={seller.id}><div><strong>{index + 1}º {seller.name}{seller.profileActive ? '' : ' (desativado)'}</strong><span>{seller.sold} vendido(s) · {seller.active} ativo(s) · {money(seller.monthlyRevenueCents)}/mês · {trendLabel(seller)}</span>{seller.clients.length > 0 && <span>Clientes: {seller.clients.map((client) => client.businessName).join(', ')}</span>}</div><small>{seller.email}</small></article>)}
     </section>
   </>
 }
@@ -1966,7 +1959,6 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
         </section>
         <p className="crm-staff-privacy">Use os dados somente para atendimento e cadastro. Não copie informações pessoais para canais externos nem registre senhas em tickets. Os acessos são auditados.</p>
       </>}
-      {activeView === 'doutor' && crmSession.role === 'MASTER' && <CrmDoutor tenants={tenants} systemLogs={systemLogs} tickets={doutorTickets} audit={doutorAudit} onOpenTickets={() => setActiveView('tickets')} onCopy={(text, message) => void navigator.clipboard.writeText(text).then(() => setNotice(message)).catch(() => setError('Não foi possível copiar.'))} />}
       {activeView === 'settings' && <CrmSettingsPanel darkMode={darkMode} setDarkMode={setDarkMode} compactMode={compactMode} setCompactMode={setCompactMode} highContrast={highContrast} setHighContrast={setHighContrast} autoRefreshTickets={autoRefreshTickets} setAutoRefreshTickets={setAutoRefreshTickets} />}
     </div>
   </main>

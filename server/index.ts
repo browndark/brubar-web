@@ -314,7 +314,7 @@ async function authenticateCrm(request: { headers: { authorization?: string } })
   if (claims?.kind !== CRM_TOKEN_KIND) return undefined
   if (await isSessionRevoked(claims)) return undefined
   if (claims.crmRole === 'MASTER' && claims.crmEmail === crmMasterEmail && !claims.crmProfileId) return claims
-  if ((claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES' && claims.crmRole !== 'SALES') || !claims.crmProfileId || !claims.crmEmail || claims.authVersion === undefined) return undefined
+  if ((claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES') || !claims.crmProfileId || !claims.crmEmail || claims.authVersion === undefined) return undefined
   const profile = await prisma.crmProfile.findUnique({
     where: { id: claims.crmProfileId },
     select: { email: true, authVersion: true, role: true, active: true },
@@ -578,6 +578,7 @@ function operationalTenant(tenant: {
   contactName: string
   email: string
   phone: string
+  language?: string
   createdAt: Date
 }) {
   return {
@@ -586,6 +587,7 @@ function operationalTenant(tenant: {
     contactName: tenant.contactName,
     email: tenant.email,
     phone: tenant.phone,
+    language: tenant.language ?? 'pt-BR',
     createdAt: tenant.createdAt,
   }
 }
@@ -1565,7 +1567,7 @@ app.post('/api/crm/mfa/verify', async (request, reply) => {
   if (claims.crmRole === 'MASTER' && claims.crmEmail !== crmMasterEmail) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
-  if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || (claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES' && claims.crmRole !== 'SALES'))) {
+  if (claims.crmRole !== 'MASTER' && (!claims.crmProfileId || (claims.crmRole !== 'OPERATIONS' && claims.crmRole !== 'SUPPORT' && claims.crmRole !== 'SALES'))) {
     return reply.code(401).send({ error: 'O desafio MFA é inválido para esta conta.' })
   }
   let verified = false
@@ -2197,7 +2199,7 @@ app.get('/api/crm/sales-overview', async (request, reply) => {
   return {
     total: summarize(tenants),
     months,
-    sellers: sellers.map((seller) => ({ ...seller, ...summarize(tenants.filter((t) => t.soldByProfileId === seller.id)), clients: tenants.filter((t) => t.soldByProfileId === seller.id).slice(0, 20) })),
+    sellers: sellers.map((seller) => ({ id: seller.id, name: seller.name, email: seller.email, profileActive: seller.active, ...summarize(tenants.filter((t) => t.soldByProfileId === seller.id)), clients: tenants.filter((t) => t.soldByProfileId === seller.id).slice(0, 20) })),
     unassigned: summarize(tenants.filter((t) => !t.soldByProfileId)),
   }
 })
@@ -2284,7 +2286,7 @@ app.get('/api/crm/my-sales', async (request, reply) => {
   const tenants = await prisma.tenant.findMany({
     where: claims.crmRole === 'SALES' ? { soldByProfileId: claims.crmProfileId } : { soldByProfileId: { not: null } },
     orderBy: { createdAt: 'desc' },
-    select: { id: true, businessName: true, contactName: true, email: true, phone: true, createdAt: true, planName: true, monthlyAmountCents: true, subscriptionStatus: true, trialEndsAt: true, nextDueAt: true, soldByName: true, archivedAt: true },
+    select: { id: true, businessName: true, contactName: true, email: true, phone: true, language: true, createdAt: true, planName: true, monthlyAmountCents: true, subscriptionStatus: true, trialEndsAt: true, nextDueAt: true, soldByName: true, archivedAt: true },
   })
   const active = tenants.filter((t) => !t.archivedAt && (t.subscriptionStatus === 'ACTIVE' || t.subscriptionStatus === 'TRIAL'))
   const months = Array.from({ length: 6 }, (_, i) => {
