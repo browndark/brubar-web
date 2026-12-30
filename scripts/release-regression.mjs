@@ -51,11 +51,20 @@ try {
       data: { email: profileEmail, role, name: role, passwordHash: tenant.passwordHash },
     })
     const login = await post('crm/login', { email: profileEmail, password: process.env.CRM_ADMIN_PASSWORD })
-    assert.equal(login.data.mfaSetupRequired, true, role)
-    const { mfaSetupToken, mfaSecret } = login.data
-    const mfa = await post('crm/mfa/setup-confirm', { mfaSetupToken, mfaSecret, code: totpCode(mfaSecret) })
-    assert.equal(mfa.status, 200, role)
-    const headers = { cookie: 'brubar_crm_session=' + mfa.data.token, 'x-csrf-token': mfa.data.csrfToken }
+    // MFA é exclusivo do mestre; funcionário (OPERATIONS/SUPPORT) entra só com senha.
+    let sessionData = login.data
+    if (role === 'MASTER') {
+      assert.equal(login.data.mfaSetupRequired, true, role)
+      const { mfaSetupToken, mfaSecret } = login.data
+      const mfa = await post('crm/mfa/setup-confirm', { mfaSetupToken, mfaSecret, code: totpCode(mfaSecret) })
+      assert.equal(mfa.status, 200, role)
+      sessionData = mfa.data
+    } else {
+      assert.equal(login.status, 200, role)
+      assert.ok(login.data.token, role + ' deve entrar só com senha, sem MFA')
+      assert.equal(login.data.mfaSetupRequired, undefined, role)
+    }
+    const headers = { cookie: 'brubar_crm_session=' + sessionData.token, 'x-csrf-token': sessionData.csrfToken }
     const check = async (route, expected) => {
       const response = await fetch('http://127.0.0.1:18788/api/crm/' + route, { headers })
       await response.arrayBuffer()
