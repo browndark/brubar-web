@@ -6,7 +6,7 @@ import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { buildClientHealthAlerts, filterSystemLogs, summarizeBackups, summarizeSystemLogs, type BackupRun } from './domain/crm-health'
 import { diagnoseClientLogs } from './domain/doutor'
 import { analyzeVigilance, draftTicketReply } from './domain/doutor-vigilancia'
-import { doutorReply, assessWritingStyle, type DoutorMemory, type WritingStyle } from './domain/doutor-chat'
+import { doutorReply, doutorBriefingReport, assessWritingStyle, type DoutorMemory, type WritingStyle } from './domain/doutor-chat'
 import './crm.css'
 import './crm-lifecycle.css'
 import './crm-workspace.css'
@@ -1433,11 +1433,10 @@ function DoutorApiTest({ tenants }: { tenants: Tenant[] }) {
 function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/doutor-chat').DoutorContext; onDismissAlerts: () => void }) {
   type Msg = { from: 'bruno' | 'doutor'; text: string; searchQuery?: string }
   type Conv = { id: string; title: string; at: string; messages: Msg[] }
-  const report = (() => {
-    const openProblems = context.clients.reduce((total, client) => total + client.openProblems, 0)
-    const alerts = context.clients.reduce((total, client) => total + client.vigilance.length, 0)
-    return openProblems ? `Antes de você perguntar: tem ${openProblems} problema(s) aberto(s) precisando de você. Pergunta "qual o problema?" que eu detalho.` : alerts ? `De olho aberto: vi ${alerts} sinal(is) na vigilância. Pergunta "qual é o alerta?" que eu te mostro.` : context.openTickets ? `Tem ${context.openTickets} ticket(s) aguardando e já preparei a resposta na aba Tickets.` : 'Allons-y! Relato proativo: nenhum problema aberto, nenhum alerta, nenhum ticket aguardando. O Brubar está saudável e eu estou de guarda.'
-  })()
+  // Abertura proativa: ele já chega com o que preparou sem o Bruno pedir
+  // (rascunho de ticket, prompt de correção, alerta priorizado), tudo como
+  // preparado pra aprovação — nada enviado nem executado sozinho.
+  const report = doutorBriefingReport(context, Number(localStorage.getItem('brubar-doutor-variante') ?? '0'))
   const [conversations, setConversations] = useState<Conv[]>(() => { try { return JSON.parse(localStorage.getItem('brubar-doutor-conversas') ?? '[]') } catch { return [] } })
   const [activeId, setActiveId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')

@@ -244,3 +244,125 @@ describe('Doutor — anomalia e aprendizado aprovado', () => {
     expect(result.reply).toContain('não aprendo sozinho')
   })
 })
+
+describe('Doutor — proativo que nem o Babu, sem executar sozinho', () => {
+  it('prepara briefing sem pedir: ticket, correção e alerta, tudo pra aprovação', async () => {
+    const { prepareDoutorBriefing, doutorBriefingReport } = await import('./doutor-chat')
+    const items = prepareDoutorBriefing(twoClientsContext, now)
+    expect(items.map((item) => item.kind)).toEqual(expect.arrayContaining(['ticket', 'correcao', 'alerta']))
+    expect(items.every((item) => item.needsApproval)).toBe(true)
+    expect(items[0].kind).toBe('ticket')
+    expect(items[0].draft).toContain('nao consigo fechar conta')
+    const report = doutorBriefingReport(twoClientsContext, 0, now)
+    expect(report).toContain('Já deixei pronto sem você pedir')
+    expect(report).toContain('nada foi enviado nem executado')
+    expect(report).toContain('só anda com sua aprovação')
+  })
+
+  it('"o que vc deixou pronto sem eu pedir?" traz o briefing, sem pesquisar', () => {
+    const { reply, searchQuery } = doutorReply('o que vc deixou pronto sem eu pedir?', twoClientsContext, [], 1)
+    expect(reply).toContain('resposta de ticket pronta pra Bar do Zé')
+    expect(reply).toContain('prompt de correção pronto')
+    expect(searchQuery).toBeUndefined()
+  })
+
+  it('"mostra o rascunho" entrega o texto preparado pra revisar', () => {
+    const { reply } = doutorReply('mostra o rascunho', twoClientsContext, [], 0)
+    expect(reply).toContain('Aqui está o que eu já tinha preparado')
+    expect(reply).toContain('Nada foi enviado')
+    const fix = doutorReply('mostra o prompt pronto de correcao', twoClientsContext, [], 0).reply
+    expect(fix).toContain('não quebrar o offline-first')
+  })
+
+  it('conta limpa: briefing honesto, sem inventar trabalho', () => {
+    const { reply } = doutorReply('briefing ai douto', cleanContext, [], 0)
+    expect(reply).toContain('não tem nada pra preparar')
+    expect(reply).not.toContain('rascunho de ticket')
+  })
+
+  it('autonomia segura: não manda pro cliente sozinho, oferece o preparado', () => {
+    const { reply } = doutorReply('manda pro cliente e resolve sozinho', twoClientsContext, [], 0)
+    expect(reply).toContain('não executo sozinho')
+    expect(reply).toContain('sua aprovação')
+  })
+})
+
+describe('Doutor — conhecimento e diálogo que acompanha', () => {
+  it('Equipe é Premium em breve, ponto não homologado, sem prometer pronto', () => {
+    const { reply, searchQuery } = doutorReply('e o equipe, ja ta pronto?', twoClientsContext, [], 0)
+    expect(reply).toContain('Premium')
+    expect(reply).toContain('em breve')
+    expect(reply).toContain('não é relógio de ponto homologado')
+    expect(searchQuery).toBeUndefined()
+  })
+
+  it('resume o que entendeu: objetivo, foco e decisão da conversa', () => {
+    const chat: DoutorTurn[] = [
+      { from: 'bruno', text: 'qual clietne ta pior?' },
+      { from: 'doutor', text: 'Conclusão primeiro: Bar do Zé é quem mais precisa de você agora (risco alto).' },
+      { from: 'bruno', text: 'decidi responder o ticket hoje' },
+    ]
+    const { reply } = doutorReply('o que voce entendeu?', twoClientsContext, [], 0, chat)
+    expect(reply).toContain('Objetivo que eu captei')
+    expect(reply).toContain('Bar do Zé')
+    expect(reply).toContain('decidi responder o ticket hoje')
+    expect(doutorReply('o que a gente decidiu?', twoClientsContext, [], 0, chat).reply).toContain('decidi responder o ticket hoje')
+  })
+
+  it('correção do Bruno é assimilada sem aprender sozinho', () => {
+    const { reply, learn } = doutorReply('nao e isso, e o ticket do ze', twoClientsContext, [], 0, history)
+    expect(reply).toContain('corrigindo minha leitura')
+    expect(reply).toContain('não aprendo sozinho')
+    expect(learn).toBeUndefined()
+  })
+
+  it('ambiguidade com duas contas confirma antes de concluir', () => {
+    const { reply } = doutorReply('e eles?', twoClientsContext, [], 0, [
+      { from: 'bruno', text: 'ze ou limpo?' },
+    ])
+    // "e eles?" sem nomes na própria frase: confirma ou pede referência, nunca chuta
+    expect(reply).toMatch(/confirmando|Ele quem|não invento/)
+  })
+})
+
+describe('Doutor — mais variação de resposta', () => {
+  it('mesma pergunta, mesmo dado: aberturas diferentes, fato igual', () => {
+    const replies = [0, 1, 2, 3, 4, 5].map((variant) => doutorReply('tem bo ai douto?', twoClientsContext, [], variant).reply)
+    const openings = replies.map((reply) => reply.split('\n')[0])
+    expect(new Set(openings).size).toBeGreaterThanOrEqual(5)
+    for (const reply of replies) {
+      expect(reply).toContain('Bar do Zé')
+      expect(reply).toContain('risco alto')
+      expect(reply).toContain('14x')
+    }
+  })
+
+  it('não repete a abertura da resposta anterior na mesma conversa', () => {
+    const previous = doutorReply('tem bo ai?', twoClientsContext, [], 0).reply
+    const chat: DoutorTurn[] = [
+      { from: 'bruno', text: 'tem bo ai?' },
+      { from: 'doutor', text: previous },
+    ]
+    // variante 0 apontaria pra mesma abertura; com histórico, ele desvia
+    const next = doutorReply('tem bo ai?', twoClientsContext, [], 0, chat).reply
+    expect(next.split('\n')[0]).not.toBe(previous.split('\n')[0])
+    expect(next).toContain('Bar do Zé')
+  })
+
+  it('conhecimento também varia sem mudar preço nem fato', () => {
+    const replies = [0, 1, 2].map((variant) => doutorReply('qto ta o premiun', twoClientsContext, [], variant).reply)
+    expect(new Set(replies).size).toBe(3)
+    for (const reply of replies) expect(reply).toContain('R$ 199,90')
+    const pix = [0, 1, 2].map((variant) => doutorReply('como funciona o pix?', twoClientsContext, [], variant).reply)
+    expect(new Set(pix).size).toBeGreaterThanOrEqual(2)
+    for (const reply of pix) expect(reply.toLowerCase()).toContain('caixa')
+  })
+
+  it('fechamento varia e não repete o anterior', () => {
+    const first = doutorReply('tem tiket aberto a qto tempo', twoClientsContext, [], 0).reply
+    const chat: DoutorTurn[] = [{ from: 'bruno', text: 'tem tiket aberto a qto tempo' }, { from: 'doutor', text: first }]
+    const second = doutorReply('tem tiket aberto a qto tempo', twoClientsContext, [], 0, chat).reply
+    expect(second).not.toBe(first)
+    expect(second).toContain('há 3 dia')
+  })
+})
