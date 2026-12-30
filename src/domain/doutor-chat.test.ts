@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { assessDoutorRisks, doutorReply, normalizeDoutorText, type DoutorContext } from './doutor-chat'
+import { assessDoutorRisks, detectDoutorAnomalies, doutorConversationFocus, doutorReply, findMentionedClients, normalizeDoutorText, parseApprovedSynonyms, type DoutorContext, type DoutorTurn } from './doutor-chat'
 
 const now = Date.now()
 const iso = (msAgo: number) => new Date(now - msAgo).toISOString()
@@ -115,5 +115,132 @@ describe('Doutor — perguntas curtas com typo e gíria', () => {
     expect(first).not.toBe(second)
     expect(first).toContain('Bar do Zé')
     expect(second).toContain('Bar do Zé')
+  })
+})
+
+
+// Dois clientes: um pegando fogo, um limpo. É o cenário de follow-up,
+// comparação e "e o outro?" que antes caía em resposta vaga.
+const twoClientsContext: DoutorContext = {
+  ...riskyContext,
+  clients: [...riskyContext.clients, cleanContext.clients[0]],
+}
+const history: DoutorTurn[] = [
+  { from: 'bruno', text: 'qual clietne ta pior?' },
+  { from: 'doutor', text: 'Conclusão primeiro: Bar do Zé é quem mais precisa de você agora (risco alto).' },
+]
+
+describe('Doutor — assimilação de conversa', () => {
+  it('resolve "e ele?" pelo cliente citado na conversa', () => {
+    expect(doutorConversationFocus(history, twoClientsContext).client).toBe('Bar do Zé')
+    const { reply, searchQuery } = doutorReply('e ele?', twoClientsContext, [], 0, history)
+    expect(reply).toContain('Bar do Zé está com risco alto')
+    expect(reply).toContain('Próximo passo: responder hoje o ticket')
+    expect(searchQuery).toBeUndefined()
+  })
+
+  it('"e o outro?" vai pro segundo da fila, sem repetir o focado', () => {
+    const { reply } = doutorReply('e o outro?', twoClientsContext, [], 0, history)
+    expect(reply).toContain('Bar Limpo, está limpo')
+    expect(reply).toContain('Sua atenção continua em Bar do Zé')
+  })
+
+  it('"resolveu esse?" separa aberto de resolvido só do focado', () => {
+    const { reply } = doutorReply('resolveu esse?', twoClientsContext, [], 0, history)
+    expect(reply).toContain('ainda não resolveu tudo em Bar do Zé')
+    expect(reply).toContain('✅ resolvido · Bar do Zé')
+    expect(reply).not.toContain('Bar Limpo')
+  })
+
+  it('sem referência na conversa, admite em vez de chutar cliente', () => {
+    const { reply } = doutorReply('e ele?', twoClientsContext, [], 0, [])
+    expect(reply).toContain('não invento referência')
+  })
+
+  it('cliente citado pelo apelido responde só dele', () => {
+    expect(findMentionedClients('como ta o ze?', twoClientsContext)).toEqual(['Bar do Zé'])
+    const { reply } = doutorReply('como ta o ze?', twoClientsContext, [], 0)
+    expect(reply).toContain('Bar do Zé está com risco alto')
+    expect(reply).not.toContain('Bar Limpo')
+  })
+
+  it('"o que faco com ele?" dá o próximo passo concreto do sinal dominante', () => {
+    const { reply } = doutorReply('o que faco com ele?', twoClientsContext, [], 0, history)
+    expect(reply).toContain('responder hoje o ticket de Bar do Zé')
+  })
+
+  it('"por que ele ta pior?" explica a soma de sinais, sem probabilidade inventada', () => {
+    const { reply } = doutorReply('por que ele ta pior?', twoClientsContext, [], 0, history)
+    expect(reply).toContain('soma')
+    expect(reply).toContain('Não é probabilidade de churn inventada')
+  })
+})
+
+describe('Doutor — comparação, composta, negação e tendência', () => {
+  it('compara dois clientes citados com diferença de sinais', () => {
+    const { reply, searchQuery } = doutorReply('qual ta pior, ze ou limpo?', twoClientsContext, [], 0)
+    expect(reply).toContain('Bar do Zé está pior que Bar Limpo')
+    expect(reply).toContain('nenhum sinal aberto')
+    expect(searchQuery).toBeUndefined()
+  })
+
+  it('compara planos com diferença concreta e sem prometer o "em breve"', () => {
+    const { reply } = doutorReply('premium ou pro, qual diferenca?', twoClientsContext, [], 0)
+    expect(reply).toContain('Pro R$ 99,90')
+    expect(reply).toContain('Premium R$ 199,90')
+    expect(reply).toContain('não prometo como prontos')
+  })
+
+  it('pergunta composta responde todos os assuntos pedidos', () => {
+    const { reply } = doutorReply('tem problema e ticket aberto?', twoClientsContext, [], 0)
+    expect(reply).toContain('🚨 Problemas: 1 aberto(s)')
+    expect(reply).toContain('🎫 Tickets: 1 aguardando')
+    const sales = doutorReply('vendeu algo e tem ticket?', twoClientsContext, [], 0).reply
+    expect(sales).toContain('💰 Vendas: 1 registrada(s)')
+    expect(sales).toContain('🎫 Tickets:')
+  })
+
+  it('negação falsa é corrigida com o dado; negação verdadeira é confirmada', () => {
+    expect(doutorReply('nao tem problema nenhum ne?', twoClientsContext, [], 0).reply).toContain('não está limpo')
+    expect(doutorReply('nao tem problema nenhum ne?', cleanContext, [], 0).reply).toContain('verdade, está limpo')
+  })
+
+  it('tendência lê recência e repetição, admitindo que não guarda foto de ontem', () => {
+    const { reply } = doutorReply('piorou desde ontem?', twoClientsContext, [], 0, history)
+    expect(reply).toContain('sinal de piora ativa')
+    expect(reply).toContain('não guardo foto de ontem')
+    const clean = doutorReply('melhorou?', cleanContext, [], 0).reply
+    expect(clean).toContain('melhorou')
+  })
+})
+
+describe('Doutor — anomalia e aprendizado aprovado', () => {
+  it('distingue erro recorrente e ticket envelhecendo de erro novo e silêncio', () => {
+    const kinds = detectDoutorAnomalies(twoClientsContext, now).map((anomaly) => anomaly.kind)
+    expect(kinds).toContain('recorrente')
+    expect(kinds).toContain('ticket-velho')
+    const stale: DoutorContext = {
+      clients: [{ businessName: 'Bar Parado', headline: 'erro antigo', openProblems: 1, vigilance: [], problems: [{ title: 'Sync travou', occurrences: 2, resolved: false, diagnosis: 'fila', lastSeen: iso(5 * 86_400_000) }] }],
+      openTickets: 0,
+      tickets: [],
+    }
+    const [anomaly] = detectDoutorAnomalies(stale, now)
+    expect(anomaly.kind).toBe('silencio')
+    expect(anomaly.detail).toContain('não afirmo que resolveu')
+    expect(doutorReply('algo estranho ai?', twoClientsContext, [], 0).reply).toContain('erro recorrente')
+  })
+
+  it('sinônimo só vale depois de aprovado na Memória', () => {
+    const approved = [{ fact: 'quando eu falar foguete quer dizer problema', learnedAt: iso(0) }]
+    expect(parseApprovedSynonyms(approved)).toEqual([{ from: 'foguete', to: 'problema' }])
+    expect(doutorReply('tem foguete ai?', twoClientsContext, approved, 0).reply).toContain('Bar do Zé')
+    expect(doutorReply('tem foguete ai?', twoClientsContext, [], 0).reply).not.toContain('risco alto')
+  })
+
+  it('ensinar sinônimo explica que a regra espera aprovação, sem aprender sozinho', () => {
+    const result = doutorReply('lembra que foguete quer dizer problema', twoClientsContext, [], 0)
+    expect(result.learn).toBe('foguete quer dizer problema')
+    expect(result.reply).toContain('só vale depois que você aprovar')
+    expect(result.reply).toContain('não aprendo sozinho')
   })
 })

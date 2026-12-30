@@ -1461,7 +1461,9 @@ function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/do
     localStorage.setItem('brubar-doutor-estilo', JSON.stringify(style.nextBaseline))
     const variant = Number(localStorage.getItem('brubar-doutor-variante') ?? '0') + 1
     localStorage.setItem('brubar-doutor-variante', String(variant))
-    const result = doutorReply(text, context, stored.filter((memory) => memory.status === 'approved'), variant)
+    // Histórico da conversa ativa: é o que permite "e ele?", "e o outro?"
+    // e "resolveu esse?" apontarem pro cliente certo, sem chutar referência.
+    const result = doutorReply(text, context, stored.filter((memory) => memory.status === 'approved'), variant, active?.messages ?? [])
     if (style.suspicious) result.reply = 'Espera. Sua forma de escrever mudou bastante do padrão que eu conheço. É você mesmo? Se for outra pessoa usando esta conta, saiba que esta sala é exclusiva do dono do Brubar e eu registro o alerta.\n\n' + result.reply
     if (result.learn) localStorage.setItem('brubar-doutor-memoria', JSON.stringify([...stored, { fact: result.learn, learnedAt: new Date().toISOString(), status: 'pending' }]))
     if (result.forget) localStorage.removeItem('brubar-doutor-memoria')
