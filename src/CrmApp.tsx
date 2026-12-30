@@ -1243,6 +1243,13 @@ function DoutorFloating({ token, tenants, systemLogs, tickets, audit, onOpen }: 
       void request('/api/crm/doutor/notify', token, { method: 'POST', body: JSON.stringify({ title, message, roles, dedupeKey }) }).catch(() => undefined)
     }
     for (const { tenant, finding } of openFindings) notify(`🩺 Doutor: ${finding.title}`, `${tenant.businessName}: ${finding.diagnosis}`, ['SUPPORT', 'OPERATIONS'], `erro:${tenant.id}:${finding.title}:${today}`)
+    // Vigilância proativa dos logs: sinal alto (pico, combinação suspeita)
+    // avisa suporte+operações uma vez por dia, com evidência e sem acusação.
+    for (const tenant of tenants.filter((item) => !item.archivedAt)) {
+      for (const alert of analyzeVigilance(tenant.businessName, systemLogs[tenant.id] ?? [], audit[tenant.id] ?? [], tickets.filter((ticket) => ticket.tenant.businessName === tenant.businessName)).filter((item) => item.severity === 'alta')) {
+        notify(`👁️ Doutor: ${alert.title}`, `${tenant.businessName}: ${alert.evidence} ${alert.recommendation}`, ['SUPPORT', 'OPERATIONS'], `vigilancia:${tenant.id}:${alert.title}:${today}`)
+      }
+    }
     for (const ticket of tickets.filter((item) => item.status === 'OPEN')) notify('🎫 Doutor: ticket aguardando', `${ticket.tenant.businessName} — ${ticket.subject}. Responda pelo painel de Tickets.`, ['SUPPORT'], `ticket:${ticket.tenant.businessName}:${ticket.subject}:${today}`)
     for (const tenant of tenants.filter((item) => !item.archivedAt)) {
       if (tenant.subscriptionStatus === 'PAST_DUE') notify('🩺 Doutor: cliente inadimplente', `${tenant.businessName} está com pagamento atrasado. Acompanhe a carteira.`, ['SALES', 'OPERATIONS'], `inadimplente:${tenant.id}:${today}`)

@@ -11,7 +11,7 @@ export function recency(lastSeen?: string): string {
 }
 
 export type DoutorContext = {
-  clients: { businessName: string; headline: string; openProblems: number; vigilance: string[]; vigilanceDetails?: { severity: string; title: string; evidence: string; recommendation: string }[]; problems?: { title: string; occurrences: number; resolved: boolean; diagnosis: string; lastSeen?: string }[] }[]
+  clients: { businessName: string; headline: string; openProblems: number; vigilance: string[]; vigilanceDetails?: { severity: string; title: string; evidence: string; recommendation: string; windowLabel?: string; count?: number }[]; problems?: { title: string; occurrences: number; resolved: boolean; diagnosis: string; lastSeen?: string }[] }[]
   openTickets: number
   ticketSubjects?: string[]
   // Ticket com dono e data: é o que permite cruzar "erro repetido + cliente
@@ -332,7 +332,7 @@ export function prepareDoutorBriefing(context: DoutorContext, now = Date.now()):
         kind: 'alerta', businessName: client.businessName, needsApproval: true,
         priority: alert.severity === 'alta' ? 90 : alert.severity === 'media' ? 60 : 40,
         title: `alerta pra conferir em ${client.businessName}: ${alert.title}`,
-        detail: `severidade ${alert.severity}. Evidência: ${alert.evidence}. Recomendação: ${alert.recommendation}. Conferir a evidência antes de acusar alguém.`,
+        detail: `severidade ${alert.severity}${alert.windowLabel ? `, janela ${alert.windowLabel}` : ''}. Evidência: ${alert.evidence}. Recomendação: ${alert.recommendation}. Conferir a evidência antes de acusar alguém.`,
       })
     }
   }
@@ -723,6 +723,24 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
     const entry = KNOWLEDGE.find((item) => item.match.test('equipe'))
     const answers = entry ? (Array.isArray(entry.answer) ? entry.answer : [entry.answer]) : []
     if (answers.length) return { reply: pickDoutorVariant(answers, variant, history) }
+  }
+
+
+  // Vigilância proativa dos logs: ele olha sozinho e reporta com evidência.
+  if (/olhando.*log|vigia.*log|log.*suspeit|algo suspeito|fica de olho|olho nos logs|varre os logs|monitora/.test(lower)) {
+    const details = context.clients.flatMap((client) => (client.vigilanceDetails ?? []).map((alert) => ({ client: client.businessName, ...alert })))
+    const anomalies = detectDoutorAnomalies(context)
+    const cadence = 'Como eu olho: com o CRM aberto, busco logs, auditoria e tickets de cada conta a cada 30 segundos; a loja sobe log ao abrir e a cada 5 minutos. Com o CRM fechado eu não varro — pra vigiar 24h sozinho falta um job no servidor sempre acordado, que é infra de produção, não promessa minha.'
+    if (!details.length && !anomalies.length) {
+      return { reply: `Conclusão primeiro: estou olhando os logs sozinho e não saiu nada errado nem suspeito agora. Nenhum pico de erro ou acesso, nenhuma combinação suspeita, nenhum ticket envelhecendo nas ${context.clients.length} conta(s) que vigio.\n${cadence}` }
+    }
+    return { reply: [
+      'Conclusão primeiro: olhando os logs sozinho, achei sinal que merece sua aprovação antes de qualquer ação:',
+      ...details.map((alert) => `👁️ [${alert.severity}] ${alert.client}: ${alert.title}${alert.windowLabel ? ` (${alert.windowLabel})` : ''}. ${alert.evidence} Próximo passo: ${alert.recommendation}`),
+      ...anomalies.map((anomaly) => `• ${anomaly.detail}`),
+      'Nada foi executado em conta nenhuma e ninguém foi acusado: evidência primeiro, sua aprovação depois.',
+      cadence,
+    ].join('\n') }
   }
 
   // Proatividade de verdade: briefing do que ele já preparou sem pedir.

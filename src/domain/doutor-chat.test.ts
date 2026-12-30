@@ -366,3 +366,19 @@ describe('Doutor — mais variação de resposta', () => {
     expect(second).toContain('há 3 dia')
   })
 })
+
+describe('Doutor — olhando os logs sozinho', () => {
+  it('"fica olhando os logs, algo suspeito?" reporta evidência e cadência honesta', () => {
+    const { reply, searchQuery } = doutorReply('fica olhando os logs sozinho, saiu algo suspeito?', twoClientsContext, [], 0)
+    expect(reply).toContain('Tentativas de acesso repetidas')
+    expect(reply).toContain('Nada foi executado em conta nenhuma')
+    expect(reply).toContain('a cada 30 segundos')
+    expect(reply).toContain('pra vigiar 24h sozinho falta um job no servidor')
+    expect(searchQuery).toBeUndefined()
+  })
+
+  it('log limpo: diz que está olhando e não inventa suspeito', () => {
+    const { reply } = doutorReply('monitora os logs ai', cleanContext, [], 0)
+    expect(reply).toContain('não saiu nada errado nem suspeito')
+  })
+})
