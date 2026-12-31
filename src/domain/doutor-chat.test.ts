@@ -382,3 +382,30 @@ describe('Doutor — olhando os logs sozinho', () => {
     expect(reply).toContain('não saiu nada errado nem suspeito')
   })
 })
+
+describe('Doutor chat — conclusão primeiro, resolvido separado (31/12)', () => {
+  const separacaoContext: DoutorContext = {
+    clients: [{
+      businessName: 'Bar do Bruno (teste)',
+      headline: '🚨 1 problema(s) aberto(s) agora',
+      openProblems: 1,
+      vigilance: [],
+      problems: [
+        { title: 'Sessão expirada ou acesso recusado', occurrences: 1, resolved: false, diagnosis: 'Sessão vencida.', lastSeen: new Date().toISOString(), status: 'novo', statusLabel: '🆕 Novo', causeLabel: 'Sessão/acesso' },
+        { title: 'Problema no fechamento / Pix', occurrences: 1, resolved: true, diagnosis: 'Pix.', lastSeen: '2026-12-27T14:00:00.000Z', status: 'resolvido', statusLabel: '✅ Resolvido', causeLabel: 'Pagamento/Pix' },
+      ],
+    }],
+    openTickets: 0,
+  }
+  it('resumo do dia abre com a conclusão e separa histórico sem ação', () => {
+    const { reply } = doutorReply('resumo do dia', separacaoContext, [])
+    expect(reply.startsWith('🚨 Conclusão: 1 problema(s) aberto(s) agora.')).toBe(true)
+    expect(reply.indexOf('Aberto agora')).toBeLessThan(reply.indexOf('Histórico resolvido (sem ação)'))
+    expect(reply.indexOf('Sessão expirada')).toBeLessThan(reply.indexOf('Problema no fechamento / Pix'))
+  })
+  it('tem algum problema? conclusão primeiro com histórico separado', () => {
+    const { reply } = doutorReply('qual o problema?', separacaoContext, [])
+    expect(reply).toContain('Conclusão primeiro: 1 problema(s) aberto(s) agora')
+    expect(reply).toContain('Histórico resolvido (sem ação, não corrigir de novo)')
+  })
+})

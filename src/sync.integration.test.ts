@@ -98,6 +98,65 @@ describe('authentication and offline integration', () => {
     expect(localStorage.getItem('brubar-tenant-id')).toBe('qa-tenant-mfa')
     expect(database.db.name).toBe('brubar-local-qa-tenant-mfa')
   })
+
+  it('401 no push preserva a fila bloqueada, limpa o token vencido e pede novo login', async () => {
+    await database.activateTenantLocalDatabase('qa-tenant-401', false)
+    localStorage.setItem('brubar-tenant-id', 'qa-tenant-401')
+    sessionStorage.setItem('brubar-access-token', 'stale-token')
+    sync.setTenantSessionCsrf('test-csrf')
+    connectivity.onLine = true
+    await database.enqueueSync('Product', 'product-401', 'CREATE', { id: 'product-401', name: 'Cafe' })
+    let expiredEvents = 0
+    const onExpired = () => { expiredEvents += 1 }
+    window.addEventListener('brubar-tenant-session-expired', onExpired)
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error: 'Sua sessão expirou. Entre novamente.' }, { status: 401 })))
+      await expect(sync.synchronize()).rejects.toThrow('sessão expirou')
+    } finally {
+      window.removeEventListener('brubar-tenant-session-expired', onExpired)
+    }
+    expect(expiredEvents).toBe(1)
+    expect(sessionStorage.getItem('brubar-access-token')).toBeNull()
+    const pending = await database.db.syncQueue.toArray()
+    expect(pending).toHaveLength(1)
+    expect(pending[0]).toMatchObject({ status: 'BLOCKED', httpStatus: 401 })
+    // Dados locais não são apagados: o produto continua no aparelho.
+    expect(await sync.getPendingSyncCount()).toBe(1)
+  })
+
+  it('novo login libera a fila bloqueada por 401 sem esperar o backoff', async () => {
+    const [blocked] = await database.db.syncQueue.toArray()
+    await database.db.syncQueue.update(blocked.id, { nextRetryAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() })
+    const user = { id: 'user-401', establishmentId: 'establishment', name: 'Usuario', email: 'user@example.test', role: 'ADMIN', createdAt: '2026-01-01T00:00:00.000Z' }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ tenantId: 'qa-tenant-401', publicSlug: 'qa-401', subscriptionActive: true, user, csrfToken: 'csrf-new', token: 'new-token' }))
+      .mockResolvedValueOnce(Response.json({ accepted: 1, acceptedIds: [blocked.id] }))
+      .mockResolvedValueOnce(Response.json({ changes: [] }))
+    vi.stubGlobal('fetch', fetchMock)
+    await sync.authenticateTenant('user@example.test', 'valid')
+    const [released] = await database.db.syncQueue.toArray()
+    expect(released).toMatchObject({ status: 'PENDING' })
+    expect(released.nextRetryAt).toBeUndefined()
+    await sync.synchronize()
+    expect(await sync.getPendingSyncCount()).toBe(0)
+  })
+
+  it('Failed to fetch ao buscar o CSRF também registra tentativa e backoff na fila', async () => {
+    await database.activateTenantLocalDatabase('qa-tenant-offline', false)
+    localStorage.setItem('brubar-tenant-id', 'qa-tenant-offline')
+    sessionStorage.removeItem('brubar-access-token')
+    sync.setTenantSessionCsrf('')
+    connectivity.onLine = true
+    await database.enqueueSync('Product', 'product-offline', 'CREATE', { id: 'product-offline', name: 'Cafe' })
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+    await expect(sync.synchronize()).rejects.toThrow('Failed to fetch')
+    const pending = await database.db.syncQueue.toArray()
+    expect(pending).toHaveLength(1)
+    expect(pending[0].status).toBe('FAILED')
+    expect(pending[0].attempts).toBe(1)
+    expect(pending[0].lastError).toContain('Failed to fetch')
+    expect(Date.parse(pending[0].nextRetryAt ?? '')).toBeGreaterThan(Date.now())
+  })
 })
 it('keeps checkout together at the batch limit and during retry backoff', async () => {
   const { nextSyncBatch } = await import('./sync-utils')
@@ -107,4 +166,29 @@ it('keeps checkout together at the batch limit and during retry backoff', async 
   expect(nextSyncBatch(items, 0)).toHaveLength(498)
   expect(nextSyncBatch(items.slice(498), 0)).toHaveLength(3)
   expect(nextSyncBatch([items[498], { ...items[499], nextRetryAt: new Date(1000).toISOString() }, items[500]], 0)).toHaveLength(0)
+})
+
+describe('deterministic push failure isolation', () => {
+  it('drains good items and marks only the conflicting one', async () => {
+    await database.db.syncQueue.clear()
+    await database.enqueueSync('Product', 'product-good', 'CREATE', { id: 'product-good' })
+    await database.enqueueSync('Order', 'order-bad', 'UPDATE', { id: 'order-bad' })
+    const queued = await database.db.syncQueue.orderBy('createdAt').toArray()
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/api/auth/session')) return Response.json({ csrfToken: 'test-csrf' })
+      if (url.includes('/api/sync/pull')) return Response.json({ changes: [] })
+      const changes = JSON.parse(String(init?.body)).changes as Array<{ id: string; entityId: string }>
+      if (changes.length > 1 || changes[0].entityId === 'order-bad') {
+        return Response.json({ error: 'conflict' }, { status: 409 })
+      }
+      return Response.json({ accepted: changes.length, acceptedIds: changes.map((change) => change.id) })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    connectivity.onLine = true
+    await expect(sync.synchronize()).rejects.toThrow('409')
+    const remaining = await database.db.syncQueue.toArray()
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0]).toMatchObject({ id: queued[1].id, status: 'CONFLICT', httpStatus: 409 })
+    await database.db.syncQueue.clear()
+  })
 })

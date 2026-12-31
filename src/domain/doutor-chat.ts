@@ -11,7 +11,7 @@ export function recency(lastSeen?: string): string {
 }
 
 export type DoutorContext = {
-  clients: { businessName: string; headline: string; openProblems: number; vigilance: string[]; vigilanceDetails?: { severity: string; title: string; evidence: string; recommendation: string; windowLabel?: string; count?: number }[]; problems?: { title: string; occurrences: number; resolved: boolean; diagnosis: string; lastSeen?: string }[] }[]
+  clients: { businessName: string; headline: string; openProblems: number; vigilance: string[]; vigilanceDetails?: { severity: string; title: string; evidence: string; recommendation: string; windowLabel?: string; count?: number }[]; problems?: { title: string; occurrences: number; resolved: boolean; diagnosis: string; lastSeen?: string; status?: string; statusLabel?: string; causeLabel?: string }[] }[]
   openTickets: number
   ticketSubjects?: string[]
   // Ticket com dono e data: é o que permite cruzar "erro repetido + cliente
@@ -323,7 +323,7 @@ export function prepareDoutorBriefing(context: DoutorContext, now = Date.now()):
         kind: 'correcao', businessName: client.businessName, needsApproval: true,
         priority: 80 + Math.min(problem.occurrences, 20),
         title: `prompt de correção pronto: ${problem.title} em ${client.businessName}`,
-        detail: `${problem.occurrences}x, aberto${problem.lastSeen ? `, última vez ${ageLabel(problem.lastSeen, now)}` : ''}. Diagnóstico: ${problem.diagnosis}`,
+        detail: `${problem.occurrences}x, ${problem.statusLabel ?? '🚨 Aberto'}${problem.causeLabel ? ` [${problem.causeLabel}]` : ''}${problem.lastSeen ? `, última vez ${ageLabel(problem.lastSeen, now)}` : ''}. Diagnóstico: ${problem.diagnosis}`,
         draft: `Corrija no Brubar o problema "${problem.title}" visto na conta ${client.businessName} (${problem.occurrences} ocorrências${problem.lastSeen ? `, última em ${new Date(problem.lastSeen).toLocaleString('pt-BR')}` : ''}). Diagnóstico do Doutor: ${problem.diagnosis}. Regras: não quebrar o offline-first, não apagar dado de cliente, não mexer em outra conta, rodar lint e testes e confirmar a recuperação nos logs antes de dar como resolvido.`,
       })
     }
@@ -360,9 +360,12 @@ const BRIEFING_CLEAN = [
 
 export function doutorBriefingReport(context: DoutorContext, variant = 0, now = Date.now(), history: DoutorTurn[] = []): string {
   const items = prepareDoutorBriefing(context, now)
-  if (!items.length) return pickDoutorVariant(BRIEFING_CLEAN, variant, history)
+  const openCount = context.clients.reduce((total, client) => total + (client.problems ?? []).filter((problem) => !problem.resolved).length, 0)
+  const resolvedCount = context.clients.reduce((total, client) => total + (client.problems ?? []).filter((problem) => problem.resolved).length, 0)
+  if (!items.length) return `${pickDoutorVariant(BRIEFING_CLEAN, variant, history)}${resolvedCount ? ` ${resolvedCount} problema(s) já resolvido(s) no histórico, sem ação.` : ''}`
   const opening = pickDoutorVariant(BRIEFING_OPENINGS, variant, history)
   return [
+    openCount ? `🚨 Conclusão: ${openCount} problema(s) aberto(s) agora.${resolvedCount ? ` ${resolvedCount} já resolvido(s) no histórico, sem ação — não corrigir de novo.` : ''}` : '✅ Conclusão: nenhum problema aberto agora.',
     opening,
     ...items.map((item, index) => `${index + 1}. ${item.title} — ${item.detail}`),
     'Tudo isso é rascunho preparado, nada foi enviado nem executado: o que mexe com cliente, conta ou dinheiro só anda com sua aprovação. Pede "mostra o rascunho" que eu te entrego o texto pronto pra revisar.',
@@ -829,7 +832,7 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
     const open = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => !pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
     const resolved = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
     const alerts = context.clients.flatMap((c) => (c.vigilanceDetails ?? []).map((a) => `${c.businessName}: ${a.title}`))
-    return { reply: `Varredura feita em ${context.clients.length} conta(s). Problemas abertos: ${open.length ? open.join('; ') : 'nenhum'}. Alertas de vigilância: ${alerts.length ? alerts.join('; ') : 'nenhum'}. Tickets aguardando: ${context.openTickets}. Já resolvidos: ${resolved.length ? resolved.join('; ') : 'nenhum registro'}. ${open.length || alerts.length || context.openTickets ? 'Tem coisa pra olhar, na ordem acima.' : 'Tudo bem de verdade, pode ficar tranquilo.'}` }
+    return { reply: `${open.length ? `🚨 Conclusão: ${open.length} problema(s) aberto(s) agora.` : '✅ Conclusão: nenhum problema aberto agora.'}\nVarredura em ${context.clients.length} conta(s).\nAberto agora (precisa de ação): ${open.length ? open.join('; ') : 'nenhum'}.\nAlertas de vigilância: ${alerts.length ? alerts.join('; ') : 'nenhum'}. Tickets aguardando: ${context.openTickets}.\nHistórico resolvido (sem ação): ${resolved.length ? resolved.join('; ') : 'nenhum registro'}.` }
   }
   // Cumprimento casual: opa, salve, fala, com ou sem prefixo.
   if (/^(doutor|ei|me fala|rapido|pfv|mano|uai|entao|ta|esta)?[, ]*(opa|salve|fala|eae|eai|suave|oi|ola|hey|yo)( doutor| douto)?( ai| pra mim| hoje| agora| mesmo| de verdade)?[!?. ]*$/.test(lower)) {
@@ -898,8 +901,9 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
   if (/resumo do dia|resumo de hoje|resumo diario|relatorio do dia|resume o dia|como foi o dia|balanco do dia|resumao/.test(lower)) {
     const open = context.clients.reduce((t, c) => t + c.openProblems, 0)
     const alerts = context.clients.flatMap((c) => (c.vigilanceDetails ?? []).map((a) => `${c.businessName}: ${a.title}`))
-    const problems = context.clients.flatMap((c) => (c.problems ?? []).map((pr) => `${pr.resolved ? '✅ resolvido' : '🚨 aberto'} · ${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
-    return { reply: `Resumo do dia:\n🏪 Contas vigiadas: ${context.clients.length}${context.clients.length ? ` (${context.clients.map((c) => `${c.businessName}: ${c.headline}`).join('; ')})` : ''}\n🚨 Problemas abertos: ${open}${problems.length ? `\n${problems.join('\n')}` : ''}\n👁️ Alertas de vigilância: ${alerts.length}${alerts.length ? ` (${alerts.join('; ')})` : ''}\n🎫 Tickets aguardando: ${context.openTickets}${context.ticketSubjects?.length ? ` (${context.ticketSubjects.join('; ')})` : ''}\n${open || alerts.length || context.openTickets ? 'Prioridade: resolver o aberto e responder ticket antes de qualquer venda nova.' : 'Dia limpo: nenhum problema, alerta ou ticket. Guarda mantida.'}` }
+    const openList = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => !pr.resolved).map((pr) => `${pr.statusLabel ?? '🚨 Aberto'} · ${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
+    const resolvedList = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => pr.resolved).map((pr) => `✅ Resolvido · ${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
+    return { reply: `${open ? `🚨 Conclusão: ${open} problema(s) aberto(s) agora.` : '✅ Conclusão: nenhum problema aberto agora.'}\nResumo do dia — contas vigiadas: ${context.clients.length}\nAberto agora (precisa de ação):${openList.length ? `\n${openList.join('\n')}` : ' nenhum'}\nHistórico resolvido (sem ação):${resolvedList.length ? `\n${resolvedList.join('\n')}` : ' nenhum'}\n👁️ Alertas de vigilância: ${alerts.length}${alerts.length ? ` (${alerts.join('; ')})` : ''}\n🎫 Tickets aguardando: ${context.openTickets}${context.ticketSubjects?.length ? ` (${context.ticketSubjects.join('; ')})` : ''}\n${open || alerts.length || context.openTickets ? 'Prioridade: resolver o aberto e responder ticket antes de qualquer venda nova.' : 'Dia limpo: nenhum problema, alerta ou ticket. Guarda mantida.'}` }
   }
   // Básico de todo jeito: ordem das palavras não pode quebrar.
   if (/(voce|vc) faz o que|pra que serve (voce|vc)|para que serve (voce|vc)|suas funcoes|qual seu trabalho|seu trabalho|qual sua funcao|sua funcao|voce vigia o que|o que voce vigia|o que vc vigia|vc vigia/.test(lower)) {
@@ -1175,7 +1179,9 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
     const resolved = problems.filter((problem) => problem.resolved)
     return { reply: [
       open.length ? `Conclusão primeiro: ${open.length} problema(s) aberto(s) agora${resolved.length ? `, e ${resolved.length} já resolvido(s) que não contam como aberto` : ''}.` : 'Conclusão primeiro: nenhum problema aberto agora, só resolvido no período.',
-      ...open.map((problem) => `🚨 aberto · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}. ${problem.diagnosis}`),
+      ...(open.length ? ['Aberto agora (precisa de ação):'] : []),
+      ...open.map((problem) => `${problem.statusLabel ?? '🚨 Aberto'} · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}. ${problem.diagnosis}`),
+      ...(resolved.length ? ['Histórico resolvido (sem ação, não corrigir de novo):'] : []),
       ...resolved.map((problem) => `✅ resolvido · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}`),
     ].join('\n') }
   }

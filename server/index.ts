@@ -12,6 +12,7 @@ import cors from '@fastify/cors'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { buildSyncCursorFilter } from './sync-cursor.ts'
+import { classifyServerError } from './sync-errors.ts'
 import { buildOverdueSuspensionFilter } from './subscription-lifecycle.ts'
 import { buildSharedTenantDatabaseUrl, buildTenantCredentialUrl, buildTenantDatabaseRole, normalizeTenantDatabaseUrl } from './database-url.ts'
 import { calculateCheckout } from '../src/domain/finance.ts'
@@ -41,14 +42,12 @@ if (maintenance) {
   })
 }
 app.setErrorHandler((error, _request, reply) => {
-  const fastifyError = error as { code?: string; validation?: unknown }
-  if (fastifyError.code === 'FST_ERR_CTP_INVALID_JSON_BODY') return reply.code(400).send({ error: 'JSON inválido.' })
-  if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Dados inválidos.', details: error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })) })
-  const statusCode = (error as { statusCode?: number }).statusCode
-  if (statusCode === 403) return reply.code(403).send({ error: 'Feature unavailable.', code: 'FEATURE_NOT_AVAILABLE' })
-  if (statusCode === 409) return reply.code(409).send({ error: 'Conflito entre alterações da comanda.', code: 'SYNC_CONFLICT' })
-  app.log.warn({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Request handling failed')
-  return reply.code(500).send({ error: 'Erro interno temporário.' })
+  const classified = classifyServerError(error)
+  if (classified.statusCode >= 500) {
+    app.log.warn({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Request handling failed')
+  }
+  const { statusCode, ...body } = classified
+  return reply.code(statusCode).send(body)
 })
 const tokenSecret = process.env.AUTH_TOKEN_SECRET ?? ''
 const CRM_TOKEN_KIND = 'crm'
@@ -97,7 +96,7 @@ const tableSchema = z.object({
   status: z.enum(['FREE', 'OCCUPIED', 'WAITING_PAYMENT', 'CLOSED']),
   attendantName: z.string().optional(),
   openedAt: z.iso.datetime().optional(),
-  totalCents: z.number(),
+  totalCents: z.number().int(),
 })
 const productSchema = z.object({
   id: z.string(),
@@ -105,7 +104,7 @@ const productSchema = z.object({
   category: z.string(),
   name: z.string(),
   description: z.string(),
-  priceCents: z.number(),
+  priceCents: z.number().int().nonnegative(),
   favorite: z.boolean(),
   active: z.boolean(),
   createdAt: z.iso.datetime(),
@@ -119,11 +118,11 @@ const orderSchema = z.object({
   serverName: z.string().trim().max(80).optional(),
   items: z.array(z.record(z.string(), z.unknown())),
   openedAt: z.iso.datetime(),
-  discountCents: z.number(),
-  serviceChargeRate: z.number(),
+  discountCents: z.number().int().nonnegative(),
+  serviceChargeRate: z.number().min(0).max(1),
   status: z.enum(['OPEN', 'PAID', 'CANCELED']),
   productionStatus: z.enum(['RECEIVED', 'PREPARING', 'READY', 'COMPLETED', 'CANCELED']),
-  totalCents: z.number().optional(),
+  totalCents: z.number().int().nonnegative().optional(),
   closedAt: z.iso.datetime().optional(),
   updatedAt: z.iso.datetime().optional(),
   paymentMethod: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']).optional(),
@@ -134,8 +133,8 @@ const paymentSchema = z.object({
   orderId: z.string(),
   method: z.enum(['PIX', 'CASH', 'DEBIT', 'CREDIT', 'OTHER']),
   amountCents: z.number().int().nonnegative(),
-  receivedCents: z.number().optional(),
-  changeCents: z.number().optional(),
+  receivedCents: z.number().int().nonnegative().optional(),
+  changeCents: z.number().int().optional(),
   createdAt: z.iso.datetime(),
 })
 const retentionPolicySchema = z.object({

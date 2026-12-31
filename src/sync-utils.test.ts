@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifySyncHttpStatus, getSyncRetryDelay, hasPendingEntityChange, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
+import { classifySyncHttpStatus, getSyncRetryDelay, hasPendingEntityChange, isDeterministicSyncStatus, nextSyncBatch, orderSyncChanges, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange, syncPushUnits } from './sync-utils'
 import { getLocalDatabaseName } from './db'
 
 describe('tenant local database isolation', () => {
@@ -48,6 +48,23 @@ describe('sync cursor storage', () => {
     expect(classifySyncHttpStatus(409)).toBe('CONFLICT')
     expect(classifySyncHttpStatus(500)).toBe('RETRY')
     expect(classifySyncHttpStatus(503)).toBe('RETRY')
+    expect(classifySyncHttpStatus(400)).toBe('BLOCKED')
+    expect(classifySyncHttpStatus(413)).toBe('BLOCKED')
+    expect(isDeterministicSyncStatus(409)).toBe(true)
+    expect(isDeterministicSyncStatus(500)).toBe(false)
+  })
+
+  it('stops the batch before a stuck item so earlier items still drain', () => {
+    const at = (id: string, extra: object = {}) => ({ id, createdAt: `2026-12-27T00:00:0${id}.000Z`, ...extra })
+    expect(nextSyncBatch([at('1'), at('2', { status: 'CONFLICT', httpStatus: 409 }), at('3')], 0).map((item) => item.id)).toEqual(['1'])
+    expect(nextSyncBatch([at('1', { status: 'BLOCKED', httpStatus: 400 }), at('2')], 0)).toEqual([])
+    // Bloqueio de sessão/assinatura volta a tentar sozinho após novo login.
+    expect(nextSyncBatch([at('1', { status: 'BLOCKED', httpStatus: 403 })], 0)).toHaveLength(1)
+  })
+
+  it('keeps checkout groups together when isolating a failing batch', () => {
+    const items = [{ id: 'a' }, { id: 'b', groupId: 'sale' }, { id: 'c', groupId: 'sale' }, { id: 'd' }]
+    expect(syncPushUnits(items).map((unit) => unit.map((item) => item.id))).toEqual([['a'], ['b', 'c'], ['d']])
   })
 
   it('uses bounded exponential backoff for sync retries', () => {

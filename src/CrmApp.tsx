@@ -1,5 +1,5 @@
 import { useEffect, useState, type ChangeEvent, type SubmitEvent } from 'react'
-import { Activity, ArrowRight, Bell, HardDriveDownload, ChartNoAxesColumnIncreasing, Copy, Crown, Database, LayoutDashboard, LogOut, MessageCircle, Plus, Search, Settings, ShieldCheck, Store, UserPlus, Users, UserRoundKey, Archive, RotateCcw } from 'lucide-react'
+import { Activity, ArrowRight, Bell, Brain, Check, CheckCircle2, CircleX, Eye, HardDriveDownload, ChartNoAxesColumnIncreasing, Copy, Crown, Database, LayoutDashboard, LogOut, MessageCircle, Play, Plus, PlugZap, Repeat, Search, Send, Settings, ShieldCheck, Sparkles, Stethoscope, Store, Ticket, Trash2, TriangleAlert, UserPlus, Users, UserRoundKey, Archive, RotateCcw, X } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import CrmSupportTickets from './CrmSupportTickets'
 import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
@@ -1105,13 +1105,19 @@ export default function CrmApp() {
                       {(() => {
                         const report = diagnoseClientLogs(tenant.businessName, tenant.contactName, all)
                         return <section className="crm-doutor">
-                          <h5>🩺 O Doutor analisou os logs</h5>
+                          <h5><Stethoscope size={18} aria-hidden /> O Doutor analisou os logs</h5>
                           <p>{report.headline}</p>
-                          {report.findings.map((finding) => <article key={finding.title} className={finding.severity === 'critical' ? 'is-error' : 'is-warn'}>
-                            <strong>{finding.resolved ? '✅ Resolvido' : '🚨 Aberto'} · {finding.title} · {finding.occurrences}x</strong>
-                            <span>Última vez: {new Date(finding.lastSeen).toLocaleString('pt-BR')}</span>
+                          {report.openFindings.length > 0 && <h6>Aberto agora (precisa de ação)</h6>}
+                          {report.openFindings.map((finding) => <article key={finding.title} className={finding.severity === 'critical' ? 'is-error' : 'is-warn'}>
+                            <strong>{finding.statusLabel} · [{finding.causeLabel}] {finding.title} · {finding.occurrences}x</strong>
+                            <span>Última vez: {finding.recencyLabel} · {new Date(finding.lastSeen).toLocaleString('pt-BR')}</span>
                             <p>{finding.diagnosis}</p>
                             <p><strong>Onde fica:</strong> {finding.where}</p>
+                          </article>)}
+                          {report.resolvedFindings.length > 0 && <h6>Histórico resolvido (sem ação)</h6>}
+                          {report.resolvedFindings.map((finding) => <article key={finding.title}>
+                            <strong><CheckCircle2 size={16} aria-hidden /> Resolvido · [{finding.causeLabel}] {finding.title} · {finding.occurrences}x</strong>
+                            <span>Última vez: {finding.recencyLabel} · {finding.resolvedReason}</span>
                           </article>)}
                           <label>Resposta pronta pro cliente<textarea readOnly rows={4} value={report.customerReply} /></label>
                           <button type="button" className="secondary-action" onClick={() => void navigator.clipboard.writeText(report.customerReply).then(() => setNotice('Resposta do Doutor copiada.')).catch(() => setError('Não foi possível copiar.'))}><Copy size={15} /> Copiar resposta pro cliente</button>
@@ -1259,11 +1265,11 @@ function DoutorFloating({ token, tenants, systemLogs, tickets, audit, onOpen }: 
   }, [token, alertTotal])
   return <>
     {openPanel && <section className="crm-doutor-popover" role="dialog" aria-label="Resumo do Doutor">
-      <strong>🩺 O Doutor</strong>
-      {openFindings.map(({ tenant, finding }) => <p key={`${tenant.id}-${finding.title}`}>🚨 <b>{tenant.businessName}</b>: {finding.title} ({finding.occurrences}x)</p>)}
-      {reports.flatMap(({ tenant }) => analyzeVigilance(tenant.businessName, systemLogs[tenant.id] ?? [], audit[tenant.id] ?? [], tickets.filter((ticket) => ticket.tenant.businessName === tenant.businessName)).filter((alert) => { try { return !(JSON.parse(localStorage.getItem('brubar-doutor-alertas-dispensados') ?? '[]') as string[]).includes(`${tenant.businessName}:${alert.title}`) } catch { return true } }).map((alert) => <p key={`${tenant.id}-${alert.title}`}>👁️ <b>{tenant.businessName}</b>: {alert.title}</p>))}
-      {tickets.filter((ticket) => ticket.status === 'OPEN' || ticket.status === 'IN_PROGRESS').map((ticket) => <p key={ticket.subject}>🎫 Ticket aguardando: <b>{ticket.tenant.businessName}</b> — {ticket.subject}</p>)}
-      {!openFindings.length && <p>✅ Nenhum problema aberto nas contas ativas.</p>}
+      <strong className="crm-doutor-popover-title"><Stethoscope size={18} aria-hidden /> O Doutor</strong>
+      {openFindings.map(({ tenant, finding }) => <p key={`${tenant.id}-${finding.title}`} className="is-alert"><TriangleAlert size={16} aria-hidden /> <span><b>{tenant.businessName}</b>: {finding.title} ({finding.occurrences}x)</span></p>)}
+      {reports.flatMap(({ tenant }) => analyzeVigilance(tenant.businessName, systemLogs[tenant.id] ?? [], audit[tenant.id] ?? [], tickets.filter((ticket) => ticket.tenant.businessName === tenant.businessName)).filter((alert) => { try { return !(JSON.parse(localStorage.getItem('brubar-doutor-alertas-dispensados') ?? '[]') as string[]).includes(`${tenant.businessName}:${alert.title}`) } catch { return true } }).map((alert) => <p key={`${tenant.id}-${alert.title}`} className="is-watch"><Eye size={16} aria-hidden /> <span><b>{tenant.businessName}</b>: {alert.title}</span></p>))}
+      {tickets.filter((ticket) => ticket.status === 'OPEN' || ticket.status === 'IN_PROGRESS').map((ticket) => <p key={ticket.subject} className="is-ticket"><Ticket size={16} aria-hidden /> <span>Ticket aguardando: <b>{ticket.tenant.businessName}</b> — {ticket.subject}</span></p>)}
+      {!openFindings.length && <p className="is-ok"><CheckCircle2 size={16} aria-hidden /> <span>Nenhum problema aberto nas contas ativas.</span></p>}
       <button type="button" className="confirm-button" onClick={() => { setOpenPanel(false); onOpen() }}>Abrir a sala do Doutor</button>
       <button type="button" className="secondary-action" onClick={() => setOpenPanel(false)}>Fechar</button>
     </section>}
@@ -1291,58 +1297,95 @@ function CrmDoutor({ tenants, systemLogs, tickets, audit, onOpenTickets, onCopy 
   const open = reports.reduce((total, item) => total + item.report.findings.filter((finding) => !finding.resolved).length, 0)
   const resolved = reports.reduce((total, item) => total + item.report.findings.filter((finding) => finding.resolved).length, 0)
   const alertCount = vigilance.reduce((total, item) => total + item.alerts.length, 0)
+  const recurrent = reports.reduce((total, item) => total + item.report.findings.filter((finding) => finding.status === 'recorrente' || finding.status === 'reaberto').length, 0)
+  const firstOpen = reports.flatMap(({ tenant, report }) => report.openFindings.map((finding) => ({ tenant, finding })))[0]
+  const firstAlert = vigilance.flatMap(({ tenant, alerts }) => alerts.map((alert) => ({ tenant, alert })))[0]
+  const briefing = firstOpen
+    ? `Prioridade agora: ${firstOpen.finding.title} em ${firstOpen.tenant.businessName} (${firstOpen.finding.occurrences}x, última vez ${firstOpen.finding.recencyLabel}). Já deixei diagnóstico e prompt de correção prontos na aba Diagnóstico — nada foi enviado nem executado sem você.`
+    : firstAlert
+      ? `Prioridade agora: sinal de vigilância em ${firstAlert.tenant.businessName} — ${firstAlert.alert.title}. A evidência e a recomendação estão na aba Vigilância, pra você decidir.`
+      : waiting.length
+        ? `Prioridade agora: ${waiting.length} ticket(s) aguardando. Já preparei a resposta de ${waiting[0].tenant.businessName} na aba Tickets — você aprova antes de enviar.`
+        : 'Nada pedindo ação agora: sem problema aberto, sem alerta de vigilância e sem ticket aguardando. Sigo de plantão nos logs de todas as contas ativas.'
   return <section className="crm-panel crm-doutor-room">
-    <div className={`crm-doutor-hero mood-${open ? 'alert' : alertCount || waiting.length ? 'watch' : 'happy'}`}>
-      <div className="crm-doutor-avatar-wrap"><DoutorPersona /><span className="crm-doutor-mood" aria-label="Humor do Doutor">{open ? '🚨' : alertCount || waiting.length ? '👀' : '😄'}</span><span className="crm-doutor-ring" /></div>
-      <div>
-      <h2>Allons-y! Eu sou o Doutor.</h2>
-      <p className="crm-doutor-mood-text">{open ? 'Preocupado: tem problema aberto precisando de você.' : alertCount ? 'De olho aberto: vi sinal suspeito na vigilância.' : waiting.length ? 'Atento: tem cliente esperando resposta.' : 'Feliz da vida: o Brubar está saudável. Brilhante!'}</p>
-      <p>Inteligência exclusiva do CRM, vigia de plantão do Brubar. Vigio logs, acessos, Pix, cancelamentos, madrugada, tickets e mau atendimento em {active.length} conta(s) ativa(s). {open ? `${open} problema(s) aberto(s).` : 'Nenhum problema aberto agora.'} {resolved ? `${resolved} já resolvido(s).` : ''}</p>
-      <div className="crm-doutor-stats">
-        <span>🩺 {open} aberto(s)</span><span>✅ {resolved} resolvido(s)</span><span>👁️ {alertCount} alerta(s)</span><span>🎫 {waiting.length} ticket(s)</span><span>🏪 {active.length} conta(s)</span>
+    <header className={`crm-doutor-hero mood-${open ? 'alert' : alertCount || waiting.length ? 'watch' : 'happy'}`}>
+      <div className="crm-doutor-avatar-wrap"><DoutorPersona /><span className="crm-doutor-mood" role="img" aria-label={open ? 'Humor do Doutor: preocupado' : alertCount || waiting.length ? 'Humor do Doutor: atento' : 'Humor do Doutor: feliz'}>{open ? <TriangleAlert size={20} aria-hidden /> : alertCount || waiting.length ? <Eye size={20} aria-hidden /> : <CheckCircle2 size={20} aria-hidden />}</span><span className="crm-doutor-ring" /></div>
+      <div className="crm-doutor-hero-main">
+        <p className="crm-doutor-eyebrow">CRM · Inteligência exclusiva</p>
+        <div className="crm-doutor-title-row">
+          <h2>Allons-y! Eu sou o Doutor.</h2>
+          <span className="crm-doutor-status"><span className="crm-doutor-status-dot" aria-hidden />{open ? 'Precisa de ação' : alertCount || waiting.length ? 'Em observação' : 'Saudável'}</span>
+        </div>
+        <p className="crm-doutor-mood-text">{open ? 'Preocupado: tem problema aberto precisando de você.' : alertCount ? 'De olho aberto: vi sinal suspeito na vigilância.' : waiting.length ? 'Atento: tem cliente esperando resposta.' : 'Feliz da vida: o Brubar está saudável. Brilhante!'}</p>
+        <p className="crm-doutor-hero-text">Inteligência exclusiva do CRM, vigia de plantão do Brubar. Vigio logs, acessos, Pix, cancelamentos, madrugada, tickets e mau atendimento em {active.length} conta(s) ativa(s). {open ? `${open} problema(s) aberto(s).` : 'Nenhum problema aberto agora.'} {resolved ? `${resolved} já resolvido(s).` : ''}</p>
+        <div className="crm-doutor-stats" aria-label="Resumo do Doutor">
+          <span className="is-open"><Stethoscope size={18} aria-hidden /><strong>{open}</strong><small>aberto(s)</small></span>
+          <span className="is-recurrent"><Repeat size={18} aria-hidden /><strong>{recurrent}</strong><small>recorrente(s)</small></span>
+          <span className="is-resolved"><CheckCircle2 size={18} aria-hidden /><strong>{resolved}</strong><small>resolvido(s)</small></span>
+          <span className="is-alert"><Eye size={18} aria-hidden /><strong>{alertCount}</strong><small>alerta(s)</small></span>
+          <span className="is-ticket"><Ticket size={18} aria-hidden /><strong>{waiting.length}</strong><small>ticket(s)</small></span>
+          <span className="is-accounts"><Store size={18} aria-hidden /><strong>{active.length}</strong><small>conta(s)</small></span>
+        </div>
       </div>
-    </div></div>
+    </header>
+    <section className="crm-doutor-briefing" aria-label="Briefing proativo do Doutor">
+      <span className="crm-doutor-briefing-icon"><Sparkles size={20} aria-hidden /></span>
+      <div>
+        <h3>Briefing proativo</h3>
+        <p>{briefing}</p>
+      </div>
+      <button type="button" className="secondary-action" onClick={() => setTab('chat')}>Abrir conversa <ArrowRight size={15} aria-hidden /></button>
+    </section>
     <div className="crm-doutor-layout">
       <nav className="crm-doutor-sidebar" aria-label="Ferramentas do Doutor">
-        <button type="button" className={tab === 'visao' ? 'selected' : ''} onClick={() => setTab('visao')}>🩺 Diagnóstico {open ? `(${open})` : ''}</button>
-        <button type="button" className={tab === 'vigilancia' ? 'selected' : ''} onClick={() => setTab('vigilancia')}>👁️ Vigilância {alertCount ? `(${alertCount})` : ''}</button>
-        <button type="button" className={tab === 'tickets' ? 'selected' : ''} onClick={() => setTab('tickets')}>🎫 Tickets {waiting.length ? `(${waiting.length})` : ''}</button>
-        <button type="button" className={tab === 'chat' ? 'selected' : ''} onClick={() => setTab('chat')}>💬 Conversar com o Doutor</button>
-        <button type="button" className={tab === 'memoria' ? 'selected' : ''} onClick={() => setTab('memoria')}>🧠 Memória do Doutor</button>
-        <button type="button" className={tab === 'api' ? 'selected' : ''} onClick={() => setTab('api')}>🔌 Teste da API</button>
+        <button type="button" aria-pressed={tab === 'visao'} className={tab === 'visao' ? 'selected' : ''} onClick={() => setTab('visao')}><Stethoscope size={18} aria-hidden /><span>Diagnóstico</span>{open > 0 && <b className="crm-doutor-count is-open">{open}</b>}</button>
+        <button type="button" aria-pressed={tab === 'vigilancia'} className={tab === 'vigilancia' ? 'selected' : ''} onClick={() => setTab('vigilancia')}><Eye size={18} aria-hidden /><span>Vigilância</span>{alertCount > 0 && <b className="crm-doutor-count is-alert">{alertCount}</b>}</button>
+        <button type="button" aria-pressed={tab === 'tickets'} className={tab === 'tickets' ? 'selected' : ''} onClick={() => setTab('tickets')}><Ticket size={18} aria-hidden /><span>Tickets</span>{waiting.length > 0 && <b className="crm-doutor-count is-ticket">{waiting.length}</b>}</button>
+        <button type="button" aria-pressed={tab === 'chat'} className={tab === 'chat' ? 'selected' : ''} onClick={() => setTab('chat')}><MessageCircle size={18} aria-hidden /><span>Conversar com o Doutor</span></button>
+        <button type="button" aria-pressed={tab === 'memoria'} className={tab === 'memoria' ? 'selected' : ''} onClick={() => setTab('memoria')}><Brain size={18} aria-hidden /><span>Memória do Doutor</span></button>
+        <button type="button" aria-pressed={tab === 'api'} className={tab === 'api' ? 'selected' : ''} onClick={() => setTab('api')}><PlugZap size={18} aria-hidden /><span>Teste da API</span></button>
       </nav>
       <div className="crm-doutor-content">
         {tab === 'visao' && reports.map(({ tenant, report }) => <article key={tenant.id} className="crm-doutor-client">
-          <h3>{tenant.businessName} <small>{tenant.planName} · {report.healthy ? 'saudável' : 'precisa de atenção'}</small></h3>
-          <p>{report.headline}</p>
-          {report.findings.map((finding) => <div key={finding.title} className={`crm-doutor-finding ${finding.resolved ? 'is-resolved' : 'is-open'}`}>
-            <strong>{finding.resolved ? '✅ Resolvido' : '🚨 Aberto'} · {finding.title} · {finding.occurrences}x</strong>
-            <span>Última vez: {new Date(finding.lastSeen).toLocaleString('pt-BR')} · {finding.resolvedReason}</span>
+          <div className="crm-doutor-client-head">
+            <h3>{tenant.businessName} <small>{tenant.planName} · {report.healthy ? 'saudável' : 'precisa de atenção'}</small></h3>
+            <span className={`crm-doutor-health ${report.healthy ? 'is-healthy' : 'is-attention'}`}>{report.healthy ? <CheckCircle2 size={14} aria-hidden /> : <TriangleAlert size={14} aria-hidden />}{report.healthy ? 'Saudável' : 'Precisa de atenção'}</span>
+          </div>
+          <p className="crm-doutor-headline">{report.headline}</p>
+          {report.openFindings.length > 0 && <h4>Aberto agora (precisa de ação)</h4>}
+          {report.openFindings.map((finding) => <div key={finding.title} className={`crm-doutor-finding is-open ${finding.status === 'recorrente' || finding.status === 'reaberto' ? 'is-recurrent' : ''}`}>
+            <strong>{finding.status === 'recorrente' || finding.status === 'reaberto' ? <Repeat size={16} aria-hidden /> : <TriangleAlert size={16} aria-hidden />} {finding.statusLabel.replace(/^\S+\s/, '')} · [{finding.causeLabel}] {finding.title} · {finding.occurrences}x</strong>
+            <span>Última vez: {finding.recencyLabel} · {new Date(finding.lastSeen).toLocaleString('pt-BR')} · {finding.resolvedReason}</span>
             <p>{finding.diagnosis}</p>
             <p><strong>Onde fica:</strong> {finding.where}</p>
+          </div>)}
+          {report.resolvedFindings.length > 0 && <h4>Histórico resolvido (sem ação)</h4>}
+          {report.resolvedFindings.map((finding) => <div key={finding.title} className="crm-doutor-finding is-resolved">
+            <strong><CheckCircle2 size={16} aria-hidden /> Resolvido · [{finding.causeLabel}] {finding.title} · {finding.occurrences}x</strong>
+            <span>Última vez: {finding.recencyLabel} · {finding.resolvedReason}</span>
           </div>)}
           <label>Prompt de correção pra IA programadora<textarea readOnly rows={7} value={report.fixPrompt} /></label>
           <button type="button" className="secondary-action" onClick={() => onCopy(report.fixPrompt, 'Prompt do Doutor copiado.')}><Copy size={15} /> Copiar prompt de correção</button>
         </article>)}
         {tab === 'vigilancia' && (alertCount ? vigilance.map(({ tenant, alerts }) => alerts.map((alert) => <div key={`${tenant.id}-${alert.title}`} className="crm-doutor-vigilance">
-          <strong>👁️ [{alert.severity}] {tenant.businessName} · {alert.title}</strong>
+          <strong><Eye size={16} aria-hidden /> [{alert.severity}] {tenant.businessName} · {alert.title}</strong>
           <span>{alert.evidence}</span>
           <p>{alert.recommendation}</p>
           <button type="button" className="secondary-action" onClick={dismissCurrentAlerts}>Dispensar alerta</button>
-        </div>)) : <p>👁️ Vigilância ativa em todas as contas: acessos, Pix, resets, cancelamentos, cupons, madrugada e mau atendimento. Nenhum sinal suspeito agora.</p>)}
+        </div>)) : <p className="crm-doutor-empty"><Eye size={20} aria-hidden /><span>Vigilância ativa em todas as contas: acessos, Pix, resets, cancelamentos, cupons, madrugada e mau atendimento. Nenhum sinal suspeito agora.</span></p>)}
         {tab === 'tickets' && (waiting.length ? waiting.map((ticket) => {
           const report = reports.find((item) => item.tenant.businessName === ticket.tenant.businessName)?.report
           const draft = draftTicketReply(ticket.tenant.contactName, ticket.tenant.businessName, ticket.subject, report?.headline ?? '')
           return <div key={ticket.id} className="crm-doutor-ticket">
-            <strong>🎫 {ticket.tenant.businessName}: {ticket.subject}</strong>
+            <strong><Ticket size={16} aria-hidden /> {ticket.tenant.businessName}: {ticket.subject}</strong>
             <label>Resposta que o Doutor preparou<textarea readOnly rows={4} value={draft} /></label>
             <button type="button" className="secondary-action" onClick={() => onCopy(draft, 'Resposta do Doutor copiada.')}><Copy size={15} /> Copiar resposta</button>
             <button type="button" className="confirm-button" onClick={onOpenTickets}>Responder no ticket</button>
           </div>
-        }) : <p>🎫 Nenhum ticket aguardando. Quando um cliente chamar pelo Brubar, eu preparo a resposta aqui antes de você abrir.</p>)}
+        }) : <p className="crm-doutor-empty"><Ticket size={20} aria-hidden /><span>Nenhum ticket aguardando. Quando um cliente chamar pelo Brubar, eu preparo a resposta aqui antes de você abrir.</span></p>)}
         {tab === 'memoria' && <DoutorMemoryGlossary />}
         {tab === 'api' && <DoutorApiTest tenants={active} />}
-        {tab === 'chat' && <DoutorChat onDismissAlerts={dismissCurrentAlerts} context={{ clients: reports.map(({ tenant, report }) => ({ businessName: tenant.businessName, headline: report.headline, openProblems: report.findings.filter((finding) => !finding.resolved).length, vigilance: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts.map((alert) => alert.title) ?? [], vigilanceDetails: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts ?? [], problems: report.findings.map((finding) => ({ title: finding.title, occurrences: finding.occurrences, resolved: finding.resolved, diagnosis: finding.diagnosis, lastSeen: finding.lastSeen })) })), openTickets: waiting.length, ticketSubjects: waiting.map((ticket) => `${ticket.tenant.businessName}: ${ticket.subject}`), tickets: waiting.map((ticket) => ({ businessName: ticket.tenant.businessName, subject: ticket.subject, status: ticket.status, createdAt: ticket.createdAt })), sales: { total: active.length, last30Days: active.filter((tenant) => Date.now() - new Date(tenant.createdAt).getTime() < 30 * 86400e3).length, revenueCents: active.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE' || tenant.subscriptionStatus === 'TRIAL').reduce((sum, tenant) => sum + tenant.monthlyAmountCents, 0), latest: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0] ? { businessName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].businessName, createdAt: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].createdAt, soldByName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].soldByName, planName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].planName, subscriptionStatus: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].subscriptionStatus } : undefined, bySeller: Object.entries(active.reduce<Record<string, number>>((acc, tenant) => { if (tenant.soldByName) acc[tenant.soldByName] = (acc[tenant.soldByName] ?? 0) + 1; return acc }, {})).map(([name, sold]) => ({ name, sold })) } }} />}
+        {tab === 'chat' && <DoutorChat onDismissAlerts={dismissCurrentAlerts} context={{ clients: reports.map(({ tenant, report }) => ({ businessName: tenant.businessName, headline: report.headline, openProblems: report.findings.filter((finding) => !finding.resolved).length, vigilance: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts.map((alert) => alert.title) ?? [], vigilanceDetails: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts ?? [], problems: report.findings.map((finding) => ({ title: finding.title, occurrences: finding.occurrences, resolved: finding.resolved, diagnosis: finding.diagnosis, lastSeen: finding.lastSeen, status: finding.status, statusLabel: finding.statusLabel, causeLabel: finding.causeLabel })) })), openTickets: waiting.length, ticketSubjects: waiting.map((ticket) => `${ticket.tenant.businessName}: ${ticket.subject}`), tickets: waiting.map((ticket) => ({ businessName: ticket.tenant.businessName, subject: ticket.subject, status: ticket.status, createdAt: ticket.createdAt })), sales: { total: active.length, last30Days: active.filter((tenant) => Date.now() - new Date(tenant.createdAt).getTime() < 30 * 86400e3).length, revenueCents: active.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE' || tenant.subscriptionStatus === 'TRIAL').reduce((sum, tenant) => sum + tenant.monthlyAmountCents, 0), latest: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0] ? { businessName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].businessName, createdAt: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].createdAt, soldByName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].soldByName, planName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].planName, subscriptionStatus: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].subscriptionStatus } : undefined, bySeller: Object.entries(active.reduce<Record<string, number>>((acc, tenant) => { if (tenant.soldByName) acc[tenant.soldByName] = (acc[tenant.soldByName] ?? 0) + 1; return acc }, {})).map(([name, sold]) => ({ name, sold })) } }} />}
       </div>
     </div>
   </section>
@@ -1365,7 +1408,7 @@ function DoutorMemoryGlossary() {
   const pending = memories.filter((memory) => memory.status === 'pending')
   const approved = memories.filter((memory) => memory.status === 'approved')
   return <div className="crm-doutor-memory">
-    <h3>🧠 Glossário da mente do Doutor</h3>
+    <h3><Brain size={20} aria-hidden /> Glossário da mente do Doutor</h3>
     <p>Você controla o que ele aprende. Nada entra na memória dele sem sua aprovação.</p>
     <div className="crm-doutor-layers">
       <div><b>1 · Percepção</b><span>Logs, auditoria, tickets e API de todas as contas</span></div>
@@ -1377,12 +1420,12 @@ function DoutorMemoryGlossary() {
     <h4>Aguardando sua aprovação ({pending.length})</h4>
     {pending.length ? pending.map((memory) => <div key={memory.fact + memory.learnedAt} className="crm-doutor-memory-item is-pending">
       <span>{memory.fact} <small>· ensinado em {new Date(memory.learnedAt).toLocaleString('pt-BR')}</small></span>
-      <button type="button" className="confirm-button" onClick={() => save(memories.map((item) => item === memory ? { ...item, status: 'approved' as const } : item))}>✅ Aprovar aprendizado</button>
-      <button type="button" className="secondary-action" onClick={() => save(memories.filter((item) => item !== memory))}>❌ Reprovar</button>
+      <button type="button" className="confirm-button" onClick={() => save(memories.map((item) => item === memory ? { ...item, status: 'approved' as const } : item))}><Check size={15} aria-hidden /> Aprovar aprendizado</button>
+      <button type="button" className="secondary-action" onClick={() => save(memories.filter((item) => item !== memory))}><X size={15} aria-hidden /> Reprovar</button>
     </div>) : <p>Nada aguardando. Ensina ele no chat com “lembra que...” e aparece aqui pra você aprovar.</p>}
     <h4>Memória aprovada ({approved.length})</h4>
     {approved.length ? approved.map((memory) => <div key={memory.fact + memory.learnedAt} className="crm-doutor-memory-item">
-      <span>✅ {memory.fact} <small>· desde {new Date(memory.learnedAt).toLocaleDateString('pt-BR')}</small></span>
+      <span><CheckCircle2 size={15} aria-hidden /> {memory.fact} <small>· desde {new Date(memory.learnedAt).toLocaleDateString('pt-BR')}</small></span>
       <button type="button" className="secondary-action" onClick={() => save(memories.filter((item) => item !== memory))}>Esquecer</button>
     </div>) : <p>Memória vazia por enquanto. O Doutor só sabe o sistema até você ensinar o resto.</p>}
     {memories.length > 0 && <button type="button" className="secondary-action" onClick={() => save([])}>Apagar toda a memória</button>}
@@ -1424,12 +1467,12 @@ function DoutorApiTest({ tenants }: { tenants: Tenant[] }) {
   }
   const failed = results.filter((result) => !result.ok)
   return <div className="crm-doutor-api">
-    <h3>🔌 O Doutor testa a API</h3>
+    <h3><PlugZap size={20} aria-hidden /> O Doutor testa a API</h3>
     <p>Ele chama cada rota de verdade, mede o tempo e te diz o que respondeu. Só leitura: nenhum teste cria, altera ou apaga dado.</p>
-    <button type="button" className="confirm-button" disabled={running} onClick={() => void run()}>{running ? 'Testando...' : '▶ Rodar teste da API'}</button>
-    {results.length > 0 && !running && <p><strong>{failed.length ? `🚨 ${failed.length} rota(s) com problema. Olha as vermelhas.` : '✅ Brilhante! Todas as rotas responderam.'}</strong></p>}
+    <button type="button" className="confirm-button" disabled={running} onClick={() => void run()}>{running ? 'Testando...' : <><Play size={15} aria-hidden /> Rodar teste da API</>}</button>
+    {results.length > 0 && !running && <p><strong>{failed.length ? `${failed.length} rota(s) com problema. Olha as vermelhas.` : 'Brilhante! Todas as rotas responderam.'}</strong></p>}
     {results.map((result) => <div key={result.path} className={`crm-doutor-api-row ${result.ok ? 'is-ok' : 'is-fail'}`}>
-      <span>{result.ok ? '✅' : '🚨'} {result.name}</span>
+      <span>{result.ok ? <CheckCircle2 size={16} aria-hidden /> : <CircleX size={16} aria-hidden />} {result.name}</span>
       <code>{result.path}</code>
       <b>{result.status || 'sem resposta'} · {result.ms}ms</b>
     </div>)}
@@ -1508,19 +1551,19 @@ function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/do
   }
   return <div className="crm-doutor-chat">
     <div className="crm-doutor-conversations">
-      <button type="button" className="secondary-action" onClick={() => setActiveId(null)}>+ Nova conversa</button>
+      <button type="button" className="secondary-action" onClick={() => setActiveId(null)}><Plus size={15} aria-hidden /> Nova conversa</button>
       {conversations.map((conv) => <div key={conv.id} className={`crm-doutor-conversation ${conv.id === activeId ? 'selected' : ''}`}>
         <button type="button" className="crm-doutor-conversation-title" onClick={() => setActiveId(conv.id)} title={conv.title}>{conv.title}<small>{new Date(conv.at).toLocaleString('pt-BR')}</small></button>
-        <button type="button" className="crm-doutor-conversation-delete" aria-label={`Apagar conversa ${conv.title}`} onClick={() => { if (window.confirm(`Apagar a conversa "${conv.title}"?`)) { persist(conversations.filter((entry) => entry.id !== conv.id)); if (activeId === conv.id) setActiveId(null) } }}>🗑️</button>
+        <button type="button" className="crm-doutor-conversation-delete" aria-label={`Apagar conversa ${conv.title}`} onClick={() => { if (window.confirm(`Apagar a conversa "${conv.title}"?`)) { persist(conversations.filter((entry) => entry.id !== conv.id)); if (activeId === conv.id) setActiveId(null) } }}><Trash2 size={15} aria-hidden /></button>
       </div>)}
       {!conversations.length && <small>Nenhuma conversa salva ainda. A primeira pergunta vira o título aqui.</small>}
     </div>
     <div className="crm-doutor-chat-messages">
-      {messages.map((message, index) => <div key={index} className={`crm-doutor-chat-message from-${message.from}`}>{message.from === 'doutor' && <DoutorPersona />}<div><p>{message.text}</p>{message.searchQuery && <a className="crm-doutor-search-link" href={`https://www.google.com/search?q=${encodeURIComponent(message.searchQuery)}`} target="_blank" rel="noreferrer">🔎 Ver resultados no Google: {message.searchQuery}</a>}</div></div>)}
+      {messages.map((message, index) => <div key={index} className={`crm-doutor-chat-message from-${message.from}`}>{message.from === 'doutor' && <DoutorPersona />}<div className="crm-doutor-bubble"><small className="crm-doutor-author">{message.from === 'doutor' ? 'O Doutor' : 'Você'}</small><p>{message.text}</p>{message.searchQuery && <a className="crm-doutor-search-link" href={`https://www.google.com/search?q=${encodeURIComponent(message.searchQuery)}`} target="_blank" rel="noreferrer"><Search size={14} aria-hidden /> Ver resultados no Google: {message.searchQuery}</a>}</div></div>)}
     </div>
     <div className="crm-doutor-chat-send">
       <input value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') send() }} placeholder="Conversa com o Doutor... ex.: como estão os clientes?" aria-label="Mensagem pro Doutor" />
-      <button type="button" className="confirm-button" onClick={send}>Enviar</button>
+      <button type="button" className="confirm-button" onClick={send}><Send size={15} aria-hidden /> Enviar</button>
     </div>
     <small>Conversas salvas neste navegador: clica no título pra continuar de onde parou, lixeira apaga. Ele aprende o que você ensinar com “lembra que...”.</small>
   </div>
@@ -1542,7 +1585,7 @@ function CrmSidebar({ session, activeView, onNavigate, onLogout, planRequestCoun
       { id: 'communications' as const, label: 'Comunicados', icon: <Bell size={18} />, visible: session.role === 'MASTER' },
     ] },
     { caption: 'SUPORTE', entries: [
-      { id: 'doutor' as const, label: 'O Doutor', icon: <span className="crm-doutor-mini">?</span>, visible: session.role === 'MASTER' },
+      { id: 'doutor' as const, label: 'O Doutor', icon: <span className="crm-doutor-mini"><Stethoscope size={12} aria-hidden /></span>, visible: session.role === 'MASTER' },
       { id: 'tickets' as const, label: 'Tickets', icon: <MessageCircle size={18} />, visible: session.role !== 'SALES' },
     ] },
     { caption: 'ADMINISTRAÇÃO', entries: [
@@ -1935,7 +1978,7 @@ function CrmStaffWorkspace({ token, session, onLogout, darkMode, setDarkMode, co
         <button className="secondary-action" onClick={() => void navigator.clipboard.writeText(setupLink).then(() => setNotice('Convite copiado.')).catch(() => setError('Não foi possível copiar o convite.'))}><Copy size={15} /> Copiar</button>
         <button className="secondary-action" onClick={() => setSetupLink('')}>Fechar</button>
       </section>}
-      {activeView === 'notifications' && <section className="crm-panel"><div className="crm-section-title"><div><h2><Bell size={18} /> Avisos para você</h2><p>O Doutor detecta e avisa. Você resolve e marca como lido.</p></div><button className="secondary-action" onClick={() => void request('/api/crm/staff-notifications/read', token, { method: 'POST', body: '{}' }).then(() => setNotifications((current) => current.map((n) => ({ ...n, readAt: n.readAt ?? new Date().toISOString() }))))}>Marcar todas como lidas</button></div>{!notifications.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>Nenhum aviso</strong><span>Quando o Doutor detectar algo do seu cargo, aparece aqui.</span></div>}{notifications.map((n) => <article className="crm-staff-tenant" key={n.id}><div><strong>{n.readAt ? '' : '🔔 '}{n.title}</strong><span>{n.message}</span></div><small>{dateLabel(n.createdAt)}</small></article>)}</section>}
+      {activeView === 'notifications' && <section className="crm-panel"><div className="crm-section-title"><div><h2><Bell size={18} /> Avisos para você</h2><p>O Doutor detecta e avisa. Você resolve e marca como lido.</p></div><button className="secondary-action" onClick={() => void request('/api/crm/staff-notifications/read', token, { method: 'POST', body: '{}' }).then(() => setNotifications((current) => current.map((n) => ({ ...n, readAt: n.readAt ?? new Date().toISOString() }))))}>Marcar todas como lidas</button></div>{!notifications.length && <div className="crm-empty"><ShieldCheck size={26} /><strong>Nenhum aviso</strong><span>Quando o Doutor detectar algo do seu cargo, aparece aqui.</span></div>}{notifications.map((n) => <article className="crm-staff-tenant" key={n.id}><div><strong>{!n.readAt && <Bell size={13} aria-hidden />}{n.title}</strong><span>{n.message}</span></div><small>{dateLabel(n.createdAt)}</small></article>)}</section>}
       {activeView === 'leads' && session.role !== 'SUPPORT' && <CrmLeads token={token} />}
       {activeView === 'sales' && session.role === 'SALES' && <>
         <section className="crm-overview-grid">

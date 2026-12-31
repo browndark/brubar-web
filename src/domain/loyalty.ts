@@ -70,6 +70,20 @@ export function redeemDiscount(
   return { ok: true, pointsUsed: Math.min(pointsUsed, account.points), discountCents }
 }
 
+// O resgate é calculado sobre o que falta depois do cupom; se o cupom entra
+// depois do resgate, o desconto de fidelidade encolhe para o restante da
+// comanda e os pontos cobrados encolhem junto (nunca desconto > subtotal).
+export function effectiveRedemption(
+  applied: { pointsUsed: number; discountCents: number } | undefined,
+  maxDiscountCents: number,
+  config = DEFAULT_LOYALTY_CONFIG,
+) {
+  if (!applied) return { pointsUsed: 0, discountCents: 0 }
+  const discountCents = Math.min(applied.discountCents, Math.max(0, maxDiscountCents))
+  const pointsUsed = Math.min(applied.pointsUsed, Math.ceil(discountCents / config.redeemValueCents) * config.redeemPoints)
+  return { pointsUsed, discountCents }
+}
+
 export function applyRedemption(accounts: LoyaltyAccount[], phone: string, pointsUsed: number) {
   const normalized = normalizePhone(phone)
   return accounts.map((account) => account.phone === normalized

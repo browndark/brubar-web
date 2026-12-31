@@ -1,5 +1,5 @@
 import { activateTenantLocalDatabase, deactivateTenantLocalDatabase, db, type SyncQueueItem } from './db'
-import { getSyncRetryDelay, nextSyncBatch, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange } from './sync-utils'
+import { classifySyncHttpStatus, getSyncRetryDelay, isDeterministicSyncStatus, nextSyncBatch, parseSyncCursor, serializeSyncCursor, shouldApplyRemoteChange, syncPushUnits, type SyncHttpFailure } from './sync-utils'
 
 import { apiUrl } from './api-url'
 const accessTokenKey = 'brubar-access-token'
@@ -8,6 +8,7 @@ const publicSlugKey = 'brubar-public-slug'
 const restrictedAccountKey = 'brubar-subscription-restricted'
 const entitlementsCacheKey = 'brubar-cached-entitlements'
 let tenantCsrfToken = ''
+let sessionExpiredNotified = false
 
 export function cacheEntitlements(entitlements: unknown) {
   localStorage.setItem(entitlementsCacheKey, JSON.stringify(entitlements))
@@ -25,6 +26,41 @@ export function getCachedEntitlements() {
 
 export function setTenantSessionCsrf(token: string) {
   tenantCsrfToken = token
+  if (token) sessionExpiredNotified = false
+}
+
+/** Disparado quando o servidor recusa a sessão (401): o painel pede novo
+ * login sem apagar os dados locais nem a fila de sincronização. */
+export const TENANT_SESSION_EXPIRED_EVENT = 'brubar-tenant-session-expired'
+
+export class TenantSessionExpiredError extends Error {
+  readonly httpStatus = 401
+  constructor(message = 'Sua sessão expirou. Entre novamente.') {
+    super(message)
+    this.name = 'TenantSessionExpiredError'
+  }
+}
+
+function noteTenantSessionExpired() {
+  if (sessionExpiredNotified) return
+  sessionExpiredNotified = true
+  tenantCsrfToken = ''
+  sessionStorage.removeItem(accessTokenKey)
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(TENANT_SESSION_EXPIRED_EVENT))
+}
+
+/** Depois de entrar de novo, a fila bloqueada por 401/403 volta a tentar
+ * na hora, sem esperar o backoff acumulado enquanto a sessão estava morta. */
+async function releaseAuthBlockedQueue() {
+  await db.syncQueue
+    .filter((item) => !item.syncedAt && item.status === 'BLOCKED' && (item.httpStatus === 401 || item.httpStatus === 403))
+    .modify((item) => {
+      item.status = 'PENDING'
+      item.attempts = 0
+      delete item.nextRetryAt
+      delete item.httpStatus
+      delete item.lastError
+    })
 }
 
 /** CSRF da sessão da loja, para mutações bootstrap do Brubar Equipe. */
@@ -36,7 +72,17 @@ export async function getTenantCsrfToken(): Promise<string | undefined> {
 async function ensureTenantCsrfToken() {
   if (tenantCsrfToken) return
   if (!apiUrl) return
-  const response = await fetch(`${apiUrl}/api/auth/session`, { credentials: 'include' })
+  // Manda também o token reserva: sem ele, cookie vencido/ausente gera 401
+  // mesmo com sessão válida no sessionStorage.
+  const fallbackToken = sessionStorage.getItem(accessTokenKey)
+  const response = await fetch(`${apiUrl}/api/auth/session`, {
+    credentials: 'include',
+    headers: fallbackToken ? { authorization: `Bearer ${fallbackToken}` } : undefined,
+  })
+  if (response.status === 401) {
+    noteTenantSessionExpired()
+    throw new TenantSessionExpiredError()
+  }
   if (!response.ok) return
   const data = await response.json() as { csrfToken?: string }
   tenantCsrfToken = data.csrfToken ?? ''
@@ -60,8 +106,10 @@ export async function tenantAccountRequest<T>(path: string, init?: RequestInit):
     credentials: 'include',
   })
   const data = await response.json() as T & { error?: string }
-  if (response.status === 401) {
-    tenantCsrfToken = ''
+  if (response.status === 401 && /sessão (expirou|foi encerrada)/i.test(data.error ?? '')) {
+    // 401 de sessão pede novo login; 401 de senha errada (ex.: Pix) não.
+    noteTenantSessionExpired()
+    throw new TenantSessionExpiredError(data.error)
   }
   if (!response.ok) throw new Error(data.error ?? `Falha na API (${response.status}).`)
   return data
@@ -108,6 +156,7 @@ export async function authenticateTenant(email: string, password: string): Promi
   if (response.ok && (data.mfaRequired || data.mfaSetupRequired) && mfaToken) return { mfaRequired: true, mfaSetupRequired: Boolean(data.mfaSetupRequired), mfaToken, mfaSecret: data.mfaSecret }
   if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? `Login failed: ${response.status}`)
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
+  await releaseAuthBlockedQueue()
   tenantCsrfToken = data.csrfToken ?? ''
   if (data.token) sessionStorage.setItem(accessTokenKey, data.token)
   localStorage.setItem(tenantIdKey, data.tenantId)
@@ -128,6 +177,7 @@ export async function confirmTenantMfa(mfaToken: string, code: string, setup: bo
   const data = await response.json() as { error?: string; token?: string; csrfToken?: string; tenantId?: string; publicSlug?: string; subscriptionActive?: boolean; recoveryCodes?: string[]; user?: { id: string; establishmentId: string; name: string; email: string; role: 'ADMIN'; createdAt: string } }
   if (!response.ok || !data.tenantId || !data.publicSlug || typeof data.subscriptionActive !== 'boolean' || !data.user) throw new Error(data.error ?? 'Não foi possível confirmar o MFA.')
   const databaseSwitched = await activateTenantLocalDatabase(data.tenantId)
+  await releaseAuthBlockedQueue()
   tenantCsrfToken = data.csrfToken ?? ''
   if (data.token) sessionStorage.setItem(accessTokenKey, data.token)
   localStorage.setItem(tenantIdKey, data.tenantId)
@@ -161,13 +211,7 @@ export async function changeTemporaryPassword(token: string, password: string) {
   if (!response.ok) throw new Error(data.error ?? 'Não foi possível redefinir a senha.')
 }
 
-export type SyncHttpFailure = 'RETRY' | 'CONFLICT' | 'BLOCKED' | 'AUTH'
-export function classifySyncHttpStatus(status: number): SyncHttpFailure {
-  if (status === 409) return 'CONFLICT'
-  if (status === 402) return 'BLOCKED'
-  if (status === 401 || status === 403) return 'AUTH'
-  return 'RETRY'
-}
+export { classifySyncHttpStatus, type SyncHttpFailure }
 
 async function markSyncFailure(items: SyncQueueItem[], cause: unknown, httpStatus?: number) {
   await db.transaction('rw', db.syncQueue, async () => {
@@ -199,7 +243,6 @@ export async function getSyncHealth() {
 
 async function pushPending() {
   if (!apiUrl || !hasTenantSession()) return
-  await ensureTenantCsrfToken()
   const now = Date.now()
   await db.syncQueue.where('entityType').equals('AdminUser').filter(item => !item.syncedAt && item.status !== 'BLOCKED')
     .modify({ status: 'BLOCKED', lastError: 'Conta local. Use a gestao de contas.' })
@@ -207,27 +250,76 @@ async function pushPending() {
   const orderedPending = nextSyncBatch(pending, now)
   if (!orderedPending.length) return
   const headers = new Headers({ 'content-type': 'application/json' })
-  if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
-  const fallbackToken = sessionStorage.getItem(accessTokenKey)
-  if (fallbackToken) headers.set('authorization', `Bearer ${fallbackToken}`)
-  const pixChangeToken = sessionStorage.getItem('brubar-pix-change-token')
-  if (pixChangeToken) headers.set('x-pix-change-token', pixChangeToken)
-  let response: Response
+  const sendBatch = async (items: SyncQueueItem[]) => {
+    const response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers, credentials: 'include', body: JSON.stringify({ changes: items }) })
+    if (!response.ok) return response.status
+    const result = await response.json() as { accepted?: number; acceptedIds?: string[] }
+    if (result.accepted !== items.length || !Array.isArray(result.acceptedIds) ||
+        result.acceptedIds.length !== items.length || items.some((item, index) => result.acceptedIds?.[index] !== item.id)) throw new Error('Sync push acknowledgement did not match the submitted changes.')
+    await db.transaction('rw', db.syncQueue, async () => { await db.syncQueue.bulkDelete(items.map((item) => item.id)) })
+    return 0
+  }
+  let status: number
   try {
-    response = await fetch(`${apiUrl}/api/sync/push`, { method: 'POST', headers, credentials: 'include', body: JSON.stringify({ changes: orderedPending }) })
+    // O CSRF é buscado dentro do try: se a API estiver fora do ar, o
+    // "Failed to fetch" daqui também registra tentativa e backoff na fila,
+    // em vez de estourar antes e a fila nunca sair do PENDING.
+    await ensureTenantCsrfToken()
+    if (tenantCsrfToken) headers.set('x-csrf-token', tenantCsrfToken)
+    const fallbackToken = sessionStorage.getItem(accessTokenKey)
+    if (fallbackToken) headers.set('authorization', `Bearer ${fallbackToken}`)
+    const pixChangeToken = sessionStorage.getItem('brubar-pix-change-token')
+    if (pixChangeToken) headers.set('x-pix-change-token', pixChangeToken)
+    status = await sendBatch(orderedPending)
   } catch (cause) {
-    await markSyncFailure(orderedPending, cause)
+    // Ack divergente não é falha do item: ele continua pendente para a
+    // próxima tentativa imediata, sem backoff.
+    if (!(cause instanceof Error && cause.message.includes('acknowledgement'))) {
+      await markSyncFailure(orderedPending, cause, cause instanceof TenantSessionExpiredError ? 401 : undefined)
+    }
     throw cause
   }
-  if (!response.ok) {
-    const cause = new Error(`Sync push failed: ${response.status}`)
-    await markSyncFailure(orderedPending, cause, response.status)
+  if (!status) return
+  if (status === 401) {
+    const cause = new TenantSessionExpiredError()
+    await markSyncFailure(orderedPending, cause, 401)
+    noteTenantSessionExpired()
     throw cause
   }
-  const result = await response.json() as { accepted?: number; acceptedIds?: string[] }
-  if (result.accepted !== orderedPending.length || !Array.isArray(result.acceptedIds) ||
-      result.acceptedIds.length !== orderedPending.length || orderedPending.some((item, index) => result.acceptedIds?.[index] !== item.id)) throw new Error('Sync push acknowledgement did not match the submitted changes.')
-  await db.transaction('rw', db.syncQueue, async () => { await db.syncQueue.bulkDelete(orderedPending.map((item) => item.id)) })
+  // Erro determinístico num lote: o servidor fez rollback de tudo, mas só um
+  // item (ou grupo de checkout) é o culpado. Reenviar por unidade drena os
+  // bons e marca só o problemático, em vez de travar a fila inteira atrás
+  // dele a cada ciclo. 5xx continua retry do lote (falha transitória).
+  if (orderedPending.length > 1 && isDeterministicSyncStatus(status)) {
+    let firstFailure: Error | undefined
+    for (const unit of syncPushUnits(orderedPending)) {
+      let unitStatus: number
+      try {
+        unitStatus = await sendBatch(unit)
+      } catch (cause) {
+        if (!(cause instanceof Error && cause.message.includes('acknowledgement'))) {
+          await markSyncFailure(unit, cause, cause instanceof TenantSessionExpiredError ? 401 : undefined)
+        }
+        throw cause
+      }
+      if (unitStatus === 401) {
+        const cause = new TenantSessionExpiredError()
+        await markSyncFailure(unit, cause, 401)
+        noteTenantSessionExpired()
+        throw cause
+      }
+      if (unitStatus) {
+        const cause = new Error(`Sync push failed: ${unitStatus}`)
+        await markSyncFailure(unit, cause, unitStatus)
+        firstFailure ??= cause
+      }
+    }
+    if (firstFailure) throw firstFailure
+    return
+  }
+  const cause = new Error(`Sync push failed: ${status}`)
+  await markSyncFailure(orderedPending, cause, status)
+  throw cause
 }
 
 async function applyRemoteChange(change: SyncQueueItem & { createdAt: string; payload: unknown }) {
@@ -284,6 +376,10 @@ async function pullRemote() {
     const fallbackToken = sessionStorage.getItem(accessTokenKey)
     const headers = fallbackToken ? { authorization: `Bearer ${fallbackToken}` } : undefined
     const response = await fetch(`${apiUrl}/api/sync/pull${queryString ? `?${queryString}` : ''}`, { headers, credentials: 'include' })
+    if (response.status === 401) {
+      noteTenantSessionExpired()
+      throw new TenantSessionExpiredError()
+    }
     if (!response.ok) throw new Error(`Sync pull failed: ${response.status}`)
     const data = await response.json() as { changes: Array<SyncQueueItem & { createdAt: string }> }
     for (const change of data.changes) await applyRemoteChange(change)
