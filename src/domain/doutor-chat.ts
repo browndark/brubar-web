@@ -11,16 +11,487 @@ export function recency(lastSeen?: string): string {
 }
 
 export type DoutorContext = {
-  clients: { businessName: string; headline: string; openProblems: number; vigilance: string[]; vigilanceDetails?: { severity: string; title: string; evidence: string; recommendation: string }[]; problems?: { title: string; occurrences: number; resolved: boolean; diagnosis: string; lastSeen?: string }[] }[]
+  clients: { businessName: string; headline: string; openProblems: number; vigilance: string[]; vigilanceDetails?: { severity: string; title: string; evidence: string; recommendation: string; windowLabel?: string; count?: number }[]; problems?: { title: string; occurrences: number; resolved: boolean; diagnosis: string; lastSeen?: string }[] }[]
   openTickets: number
   ticketSubjects?: string[]
+  // Ticket com dono e data: é o que permite cruzar "erro repetido + cliente
+  // esperando resposta há X" sem inventar idade que o dado não tem.
+  tickets?: { businessName: string; subject: string; status?: string; createdAt?: string }[]
   sales?: { total: number; last30Days: number; revenueCents: number; latest?: { businessName: string; createdAt: string; soldByName?: string | null; planName?: string; subscriptionStatus?: string }; bySeller: { name: string; sold: number }[] }
 }
 
-const KNOWLEDGE: { match: RegExp; answer: string }[] = [
-  { match: /pix|pagamento|pagar/, answer: 'Pagamento no Brubar é só no caixa do operador, Bruno. O cliente pede pelo QR na mesa, mas quem fecha é o garçom/caixa, com QR Pix estático de valor variável. Confirmação automática de Pix só depois dos primeiros clientes pagantes, via PSP. Brilhante e seguro: ninguém sai sem pagar achando que pagou.' },
+// O Bruno escreve curto, com gíria e typo. Normalizar antes de casar intenção
+// é o que separa "entendi" de "respondeu nada com nada": sem isso, "probelma",
+// "tiket", "beckup" e "qto ta o premiun" caíam em pesquisa ou em vago.
+const TYPO_FIXES: [RegExp, string][] = [
+  [/\bprobelma(s)?\b/g, 'problema$1'], [/\bprobleam(s)?\b/g, 'problema$1'],
+  [/\bclietne(s)?\b/g, 'cliente$1'], [/\bcleinte(s)?\b/g, 'cliente$1'],
+  [/\btiket(s)?\b/g, 'ticket$1'], [/\btickte(s)?\b/g, 'ticket$1'], [/\btiquete(s)?\b/g, 'ticket$1'],
+  [/\bpremiun\b/g, 'premium'], [/\bpremum\b/g, 'premium'], [/\bpreminum\b/g, 'premium'],
+  [/\bessecial\b/g, 'essencial'], [/\bescencial\b/g, 'essencial'],
+  [/\bofline\b/g, 'offline'], [/\boffiline\b/g, 'offline'],
+  [/\bbeckup\b/g, 'backup'], [/\bbackp\b/g, 'backup'], [/\bbakup\b/g, 'backup'],
+  [/\bsicroniza(cao|r|ndo)?\b/g, 'sincroniza$1'], [/\bsincronisacao\b/g, 'sincronizacao'],
+  [/\bviglancia\b/g, 'vigilancia'], [/\bvigilansia\b/g, 'vigilancia'],
+  [/\balrta(s)?\b/g, 'alerta$1'], [/\bprescisa\b/g, 'precisa'], [/\bprecissa\b/g, 'precisa'],
+  [/\bresoveu\b/g, 'resolveu'], [/\bresolvidoo\b/g, 'resolvido'], [/\bresouveu\b/g, 'resolveu'],
+  [/\bvenddor(es)?\b/g, 'vendedor$1'], [/\bvemda(s)?\b/g, 'venda$1'], [/\bvanda(s)?\b/g, 'venda$1'],
+  [/\bfuincionario(s)?\b/g, 'funcionario$1'], [/\bfuncionairo(s)?\b/g, 'funcionario$1'],
+  [/\bseguransa\b/g, 'seguranca'], [/\bcardapoi\b/g, 'cardapio'], [/\bcomada(s)?\b/g, 'comanda$1'],
+  [/\bmesaa(s)?\b/g, 'mesa$1'], [/\beroo(s)?\b/g, 'erro$1'], [/\brelatiorio(s)?\b/g, 'relatorio$1'],
+  [/\bassinatra(s)?\b/g, 'assinatura$1'], [/\bmensalidadi\b/g, 'mensalidade'],
+  [/\btemproblema\b/g, 'tem problema'], [/\bqualproblema\b/g, 'qual problema'],
+  [/\bcomotao\b/g, 'como estao'], [/\bcomota\b/g, 'como esta'], [/\btaotimo\b/g, 'esta otimo'],
+]
+
+export function normalizeDoutorText(message: string): string {
+  let lower = message.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\[\]{}<>\\|~^`]/g, ' ')
+    .replace(/\bb\.?\s?o\.?\b/g, ' problema ') // "tem b.o. aí?" = tem problema aí
+    .replace(/([aeiou])\1{2,}/g, '$1') // proooblemaaa, errooo
+    .replace(/([^aeiou\s])\1{2,}/g, '$1$1') // tickettt, mantendo o rr/ss do português
+    .replace(/[!?.,;:]+/g, ' ')
+    .replace(/\s+/g, ' ').trim()
+  for (const [pattern, replacement] of TYPO_FIXES) lower = lower.replace(pattern, replacement)
+  return lower
+    .replace(/\bvc(s)?\b/g, 'voce').replace(/\btb(m)?\b/g, 'tambem').replace(/\bpq\b/g, 'porque')
+    .replace(/\bta\b/g, 'esta').replace(/\bto\b/g, 'estou').replace(/\bq\b/g, 'que')
+    .replace(/\bhj\b/g, 'hoje').replace(/\boq\b/g, 'o que').replace(/\bagr\b/g, 'agora')
+    .replace(/\bqto(s|as)?\b/g, 'quanto').replace(/\bqndo\b/g, 'quando').replace(/\bqem\b/g, 'quem')
+    .replace(/\bdps\b/g, 'depois').replace(/\bngm\b/g, 'ninguem').replace(/\balgm\b/g, 'alguem')
+    .replace(/\bmto\b/g, 'muito').replace(/\bmt\b/g, 'muito').replace(/\btd(s)?\b/g, 'tudo')
+    .replace(/\bblz\b/g, 'beleza').replace(/\bvlw\b/g, 'valeu').replace(/\bpfv\b/g, 'por favor')
+    .replace(/\bmsg\b/g, 'mensagem').replace(/\bmemo\b/g, 'mesmo').replace(/\bdouto\b/g, 'doutor')
+    .replace(/\bmsm\b/g, 'mesmo').replace(/\bne\b/g, 'nao e').replace(/entende|intende/g, 'entende')
+    .replace(/concerteza/g, 'com certeza').replace(/\s+/g, ' ').trim()
+}
+
+function ageLabel(iso: string | undefined, now: number): string {
+  if (!iso) return ''
+  const minutes = Math.max(0, Math.round((now - new Date(iso).getTime()) / 60000))
+  if (minutes < 5) return 'agora há pouco'
+  if (minutes < 60) return `há ${minutes} min`
+  if (minutes < 1440) return `há ${Math.round(minutes / 60)}h`
+  const days = Math.round(minutes / 1440)
+  return `há ${days} dia(s)`
+}
+
+export type DoutorClientRisk = {
+  businessName: string
+  score: number
+  level: 'alto' | 'medio' | 'baixo' | 'limpo'
+  reasons: string[]
+  openProblems: number
+  resolvedProblems: number
+  oldestTicketHours: number | null
+  nextStep: string
+}
+
+// Cruzamento de sinais por cliente: erro aberto repetido sozinho já preocupa;
+// erro aberto + ticket do mesmo cliente esperando há dias é risco de churn.
+// Cada ponto tem motivo escrito a partir do dado real — sem dado, sem afirmação.
+export function assessDoutorRisks(context: DoutorContext, now = Date.now()): DoutorClientRisk[] {
+  return context.clients.map((client) => {
+    const reasons: string[] = []
+    let score = 0
+    const problems = client.problems ?? []
+    const open = problems.filter((problem) => !problem.resolved)
+    const resolved = problems.filter((problem) => problem.resolved)
+    for (const problem of open) {
+      score += 20 + Math.min(problem.occurrences, 20)
+      const ageHours = problem.lastSeen ? (now - new Date(problem.lastSeen).getTime()) / 3_600_000 : null
+      if (ageHours !== null && ageHours < 1) score += 15
+      else if (ageHours !== null && ageHours < 24) score += 10
+      else if (ageHours !== null && ageHours >= 72) score += 8
+      reasons.push(`🚨 ${problem.title}: ${problem.occurrences}x, aberto${problem.lastSeen ? `, última vez ${ageLabel(problem.lastSeen, now)}` : ''}${problem.occurrences >= 5 ? ' (repetindo, não foi caso isolado)' : ''}${ageHours !== null && ageHours >= 72 ? ' e sem sinal de recuperação desde então' : ''}`)
+    }
+    for (const alert of client.vigilanceDetails ?? []) {
+      score += alert.severity === 'alta' ? 25 : alert.severity === 'media' ? 15 : 8
+      reasons.push(`👁️ vigilância ${alert.severity}: ${alert.title}`)
+    }
+    if (!client.vigilanceDetails?.length) {
+      for (const title of client.vigilance) { score += 10; reasons.push(`👁️ vigilância: ${title}`) }
+    }
+    const clientTickets = (context.tickets ?? []).filter((ticket) => ticket.businessName === client.businessName)
+    let oldestTicketHours: number | null = null
+    for (const ticket of clientTickets) {
+      score += 15
+      if (ticket.createdAt) {
+        const hours = (now - new Date(ticket.createdAt).getTime()) / 3_600_000
+        oldestTicketHours = Math.max(oldestTicketHours ?? 0, hours)
+        score += hours >= 48 ? 25 : hours >= 24 ? 18 : hours >= 4 ? 10 : 0
+        reasons.push(`🎫 ticket aguardando ${ageLabel(ticket.createdAt, now)}: "${ticket.subject}"`)
+      } else {
+        reasons.push(`🎫 ticket aguardando: "${ticket.subject}" (não tenho a data dele aqui, então não chuto a idade)`)
+      }
+    }
+    if (open.length && clientTickets.length) {
+      score += 20
+      reasons.push('⚠️ cruzamento: erro aberto + cliente esperando resposta na mesma conta é o caminho mais curto pro churn')
+    }
+    const level: DoutorClientRisk['level'] = score >= 60 ? 'alto' : score >= 30 ? 'medio' : score > 0 ? 'baixo' : 'limpo'
+    // Próximo passo concreto pelo sinal dominante, não conselho genérico.
+    const nextStep = oldestTicketHours !== null && oldestTicketHours >= 24
+      ? `responder hoje o ticket de ${client.businessName} (aguardando ${ageLabel(new Date(now - oldestTicketHours * 3_600_000).toISOString(), now)}), mesmo que seja pra dizer que está apurando`
+      : open.length
+        ? `atacar o erro aberto de ${client.businessName} (${open[0].title}, ${open[0].occurrences}x) e confirmar a recuperação nos logs`
+        : clientTickets.length
+          ? `responder o ticket de ${client.businessName} antes que vire reclamação`
+          : (client.vigilanceDetails?.length || client.vigilance.length)
+            ? `conferir a evidência do alerta de ${client.businessName} antes de acusar alguém`
+            : `manter a guarda em ${client.businessName}, sem ação necessária agora`
+    return { businessName: client.businessName, score, level, reasons, openProblems: open.length, resolvedProblems: resolved.length, oldestTicketHours, nextStep }
+  }).sort((a, b) => b.score - a.score)
+}
+
+
+// ── Assimilação de conversa ────────────────────────────────────────────────
+// O Bruno conversa curto: "e ele?", "e o outro?", "resolveu esse?". Sem
+// contexto isso caía em "não quero responder nada com nada". Com o histórico
+// da conversa, o Doutor resolve a referência pelo último cliente citado —
+// e quando não há referência, ele admite em vez de chutar um cliente.
+export type DoutorTurn = { from: 'bruno' | 'doutor'; text: string }
+
+const GENERIC_NAME_WORDS = new Set(['bar', 'restaurante', 'lanchonete', 'do', 'da', 'de', 'dos', 'das', 'e', 'o', 'a', 'teste'])
+function clientNameTokens(businessName: string): string[] {
+  return normalizeDoutorText(businessName).split(' ').filter((word) => word.length >= 2 && !GENERIC_NAME_WORDS.has(word))
+}
+
+export function findMentionedClients(text: string, context: DoutorContext): string[] {
+  const normalized = ` ${normalizeDoutorText(text)} `
+  const tokenOwners = new Map<string, number>()
+  for (const client of context.clients) for (const token of clientNameTokens(client.businessName)) tokenOwners.set(token, (tokenOwners.get(token) ?? 0) + 1)
+  return context.clients
+    .map((client) => {
+      const tokens = clientNameTokens(client.businessName)
+      const uniqueTokens = tokens.filter((token) => tokenOwners.get(token) === 1)
+      const positions = uniqueTokens.map((token) => normalized.indexOf(` ${token} `)).filter((pos) => pos >= 0)
+      const fullName = normalized.includes(` ${normalizeDoutorText(client.businessName)} `)
+      return { name: client.businessName, pos: fullName ? normalized.indexOf(normalizeDoutorText(client.businessName)) : positions.length ? Math.min(...positions) : -1 }
+    })
+    .filter((entry) => entry.pos >= 0)
+    .sort((a, b) => a.pos - b.pos)
+    .map((entry) => entry.name)
+}
+
+export function doutorConversationFocus(history: DoutorTurn[], context: DoutorContext): { client?: string; topic?: string } {
+  let client: string | undefined
+  let topic: string | undefined
+  for (const turn of [...history].reverse()) {
+    if (!client) client = findMentionedClients(turn.text, context)[0]
+    if (!topic && turn.from === 'bruno') {
+      const lower = normalizeDoutorText(turn.text)
+      topic = /ticket|chamado/.test(lower) ? 'ticket' : /venda|vendeu/.test(lower) ? 'venda' : /alerta|vigilancia|suspeito/.test(lower) ? 'alerta' : /problema|erro|bo\b|pepino/.test(lower) ? 'problema' : undefined
+    }
+    if (client && topic) break
+  }
+  return { client, topic }
+}
+
+// Aprendizado aprovado virando regra: só sinônimo que o Bruno ensinou E
+// aprovou na Memória ("quando eu falar foguete quer dizer problema").
+// Nada é aprendido sozinho; sem aprovação, a palavra continua desconhecida.
+export function parseApprovedSynonyms(memories: DoutorMemory[]): { from: string; to: string }[] {
+  const synonyms: { from: string; to: string }[] = []
+  for (const memory of memories) {
+    const fact = normalizeDoutorText(memory.fact)
+    const match = fact.match(/(?:quando eu (?:falar|disser|perguntar) )?(.+?) (?:quer dizer|significa|e o mesmo que) (.+)$/)
+      ?? fact.match(/^(.+?) = (.+)$/)
+    if (!match) continue
+    const from = match[1].trim().replace(/^(a palavra|o termo) /, '')
+    const to = match[2].trim()
+    if (from.length < 3 || from.split(' ').length > 4 || to.split(' ').length > 4 || from === to) continue
+    if (/^(tem|esta|qual|quem|como|quando|onde|porque|ele|ela|isso|esse|essa)$/.test(from)) continue
+    synonyms.push({ from, to })
+  }
+  return synonyms
+}
+
+function applyApprovedSynonyms(lower: string, memories: DoutorMemory[]): string {
+  let result = ` ${lower} `
+  for (const { from, to } of parseApprovedSynonyms(memories)) {
+    result = result.split(` ${from} `).join(` ${to} `)
+  }
+  return result.trim().replace(/\s+/g, ' ')
+}
+
+export type DoutorAnomaly = { businessName: string; kind: 'novo' | 'recorrente' | 'silencio' | 'ticket-velho' | 'recuperacao'; detail: string }
+
+// Anomalia só com dado real: erro novo (1x, recente) é diferente de erro
+// recorrente (5x+); erro aberto sem sinal há 3 dias é silêncio incomum —
+// não é "resolveu", é "parou de aparecer e ninguém confirmou".
+export function detectDoutorAnomalies(context: DoutorContext, now = Date.now()): DoutorAnomaly[] {
+  const anomalies: DoutorAnomaly[] = []
+  for (const client of context.clients) {
+    for (const problem of client.problems ?? []) {
+      const ageHours = problem.lastSeen ? (now - new Date(problem.lastSeen).getTime()) / 3_600_000 : null
+      if (!problem.resolved && problem.occurrences === 1 && ageHours !== null && ageHours < 24) {
+        anomalies.push({ businessName: client.businessName, kind: 'novo', detail: `erro novo em ${client.businessName}: ${problem.title}, 1ª vez ${ageLabel(problem.lastSeen, now)} — ainda não dá pra saber se é caso isolado` })
+      } else if (!problem.resolved && problem.occurrences >= 5) {
+        anomalies.push({ businessName: client.businessName, kind: 'recorrente', detail: `erro recorrente em ${client.businessName}: ${problem.title} já apareceu ${problem.occurrences}x${problem.lastSeen ? `, última vez ${ageLabel(problem.lastSeen, now)}` : ''} — padrão, não acidente` })
+      }
+      if (!problem.resolved && ageHours !== null && ageHours >= 72) {
+        anomalies.push({ businessName: client.businessName, kind: 'silencio', detail: `silêncio incomum em ${client.businessName}: ${problem.title} está aberto, mas sem sinal novo ${ageLabel(problem.lastSeen, now)} — não afirmo que resolveu sem registro de recuperação` })
+      }
+      if (problem.resolved && ageHours !== null && ageHours < 48) {
+        anomalies.push({ businessName: client.businessName, kind: 'recuperacao', detail: `recuperação recente em ${client.businessName}: ${problem.title} foi resolvido ${ageLabel(problem.lastSeen, now)}` })
+      }
+    }
+    for (const ticket of (context.tickets ?? []).filter((entry) => entry.businessName === client.businessName)) {
+      if (ticket.createdAt && (now - new Date(ticket.createdAt).getTime()) / 3_600_000 >= 48) {
+        anomalies.push({ businessName: client.businessName, kind: 'ticket-velho', detail: `ticket envelhecendo em ${client.businessName}: "${ticket.subject}" aguardando ${ageLabel(ticket.createdAt, now)}` })
+      }
+    }
+  }
+  return anomalies
+}
+
+
+// ── Variação de redação ────────────────────────────────────────────────────
+// Bruno pediu "mais variação de resposta": mesma conclusão, mesmo fato e
+// mesmo número, dito de jeitos diferentes — abertura, transição e fechamento
+// variam por intenção e a abertura da resposta anterior não se repete na
+// seguinte quando há alternativa. Variação é forma, nunca fato.
+export function pickDoutorVariant<T>(options: T[], variant: number, history: DoutorTurn[] = [], render: (option: T) => string = (option) => String(option)): T {
+  if (!options.length) throw new Error('pickDoutorVariant sem opções')
+  const recent = history.filter((turn) => turn.from === 'doutor').slice(-2).map((turn) => normalizeDoutorText(turn.text))
+  let index = Math.abs(variant) % options.length
+  for (let tries = 0; tries < options.length; tries += 1) {
+    const candidate = normalizeDoutorText(render(options[index])).replace(/[:.!?]+$/, '')
+    const repeated = candidate.length >= 8 && recent.some((text) => text.startsWith(candidate) || text.includes(` ${candidate}`))
+    if (!repeated) break
+    index = (index + 1) % options.length
+  }
+  return options[index]
+}
+
+const CONCLUSION_LEADS = [
+  'Conclusão primeiro:', 'Direto ao ponto:', 'Olha o essencial:', 'Sem rodeio:',
+  'O principal é isto:', 'Ponto central:', 'Antes de tudo:', 'Resumo da ópera:',
+  'Indo ao que importa:', 'Fato primeiro:',
+]
+const ACTION_CLOSINGS = [
+  'Você aprova, eu não executo nada sozinho.', 'Quer que eu detalhe algum item?',
+  'É só você dar o sim no que for mexer com cliente.', 'Fico de guarda enquanto você decide.',
+  'Se quiser, eu abro o detalhe de qualquer um deles.', 'Nada sai daqui sem sua aprovação.',
+]
+const CALM_CLOSINGS = [
+  'Guarda mantida por aqui.', 'Qualquer sinal novo, você sabe por mim primeiro.',
+  'Seguimos de olho, sem barulho à toa.', 'Se mudar, eu aviso antes da reclamação.',
+  'Pode focar em vender, eu vigio.', 'Tudo sob observação, nada inventado.',
+]
+const GENERAL_CLOSINGS = [
+  'Quer que eu aprofunde algum ponto?', 'Se quiser, eu ligo isso com o estado das contas.',
+  'É isso, sem enfeite.', 'Conta comigo pra vigiar o resto.', 'Seguimos.',
+  'Qualquer dúvida, pergunta do seu jeito que eu entendo.',
+]
+const TRANSITIONS = ['Olhando o detalhe:', 'No detalhe:', 'O que sustenta isso:', 'Por trás da conclusão:', 'Evidência:', 'Sinais que eu somei:']
+
+// ── Proatividade segura: preparar sem pedir, executar só com aprovação ────
+// "Que nem o Babu" dentro do que o código sustenta: ele varre os sinais
+// reais e deixa pronto rascunho de ticket, prompt de correção e próximo
+// passo priorizado. Não envia mensagem, não mexe em conta, não acusa
+// ninguém: tudo nasce como PREPARADO esperando o sim do Bruno.
+export type DoutorPreparedItem = {
+  kind: 'ticket' | 'correcao' | 'alerta' | 'acao'
+  businessName: string
+  title: string
+  detail: string
+  draft?: string
+  priority: number
+  needsApproval: true
+}
+
+export function prepareDoutorBriefing(context: DoutorContext, now = Date.now()): DoutorPreparedItem[] {
+  const items: DoutorPreparedItem[] = []
+  const risks = assessDoutorRisks(context, now)
+  for (const ticket of [...(context.tickets ?? [])].sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''))) {
+    const client = context.clients.find((entry) => entry.businessName === ticket.businessName)
+    const open = (client?.problems ?? []).filter((problem) => !problem.resolved)
+    const ageHours = ticket.createdAt ? (now - new Date(ticket.createdAt).getTime()) / 3_600_000 : null
+    items.push({
+      kind: 'ticket', businessName: ticket.businessName, needsApproval: true,
+      priority: 100 + (ageHours !== null ? Math.min(ageHours, 72) : 0) + (open.length ? 20 : 0),
+      title: `resposta de ticket pronta pra ${ticket.businessName}`,
+      detail: `"${ticket.subject}" aguardando${ticket.createdAt ? ` ${ageLabel(ticket.createdAt, now)}` : ' (sem data no dado, não chuto a idade)'}${open.length ? `, com erro aberto na mesma conta (${open[0].title}, ${open[0].occurrences}x)` : ''}`,
+      draft: `Olá! Aqui é o suporte do Brubar. Recebemos seu chamado "${ticket.subject}" e já estamos apurando${open.length ? ` — vimos um sinal relacionado aqui do nosso lado (${open[0].title}) e estamos tratando` : ''}. Não precisa reabrir nem repetir: assim que confirmarmos a correção, te avisamos por aqui. Se travar de novo, manda um print do erro que acelera a análise.`,
+    })
+  }
+  for (const client of context.clients) {
+    for (const problem of (client.problems ?? []).filter((entry) => !entry.resolved)) {
+      items.push({
+        kind: 'correcao', businessName: client.businessName, needsApproval: true,
+        priority: 80 + Math.min(problem.occurrences, 20),
+        title: `prompt de correção pronto: ${problem.title} em ${client.businessName}`,
+        detail: `${problem.occurrences}x, aberto${problem.lastSeen ? `, última vez ${ageLabel(problem.lastSeen, now)}` : ''}. Diagnóstico: ${problem.diagnosis}`,
+        draft: `Corrija no Brubar o problema "${problem.title}" visto na conta ${client.businessName} (${problem.occurrences} ocorrências${problem.lastSeen ? `, última em ${new Date(problem.lastSeen).toLocaleString('pt-BR')}` : ''}). Diagnóstico do Doutor: ${problem.diagnosis}. Regras: não quebrar o offline-first, não apagar dado de cliente, não mexer em outra conta, rodar lint e testes e confirmar a recuperação nos logs antes de dar como resolvido.`,
+      })
+    }
+    for (const alert of client.vigilanceDetails ?? []) {
+      items.push({
+        kind: 'alerta', businessName: client.businessName, needsApproval: true,
+        priority: alert.severity === 'alta' ? 90 : alert.severity === 'media' ? 60 : 40,
+        title: `alerta pra conferir em ${client.businessName}: ${alert.title}`,
+        detail: `severidade ${alert.severity}${alert.windowLabel ? `, janela ${alert.windowLabel}` : ''}. Evidência: ${alert.evidence}. Recomendação: ${alert.recommendation}. Conferir a evidência antes de acusar alguém.`,
+      })
+    }
+  }
+  const worst = risks[0]
+  if (worst && worst.level !== 'limpo' && !items.some((item) => item.businessName === worst.businessName)) {
+    items.push({ kind: 'acao', businessName: worst.businessName, needsApproval: true, priority: 50 + worst.score, title: `próximo passo sugerido pra ${worst.businessName}`, detail: worst.nextStep })
+  }
+  return items.sort((a, b) => b.priority - a.priority).slice(0, 6)
+}
+
+const BRIEFING_OPENINGS = [
+  'Já deixei pronto sem você pedir:',
+  'Enquanto você não perguntava, eu preparei isto:',
+  'Varri as contas e adiantei o trabalho:',
+  'Proatividade na prática, olha o que já está pronto:',
+  'Sem você pedir, deixei isto engatilhado:',
+  'Passei na frente e preparei:',
+]
+const BRIEFING_CLEAN = [
+  'Já varri as contas sem você pedir e não tem nada pra preparar: nenhum problema aberto, nenhum alerta, nenhum ticket aguardando. Guarda mantida, sem inventar trabalho.',
+  'Adiantei a varredura: está tudo limpo, então não deixei rascunho nenhum esperando. Se entrar sinal novo, preparo antes de você perguntar.',
+  'Proativo e honesto: chequei tudo e não há item pra aprovar agora. Nenhum erro aberto, alerta ou ticket. Foco em vender, eu vigio.',
+  'Sem você pedir, já conferi: contas limpas. Nada preparado porque nada precisa — e eu não invento urgência.',
+]
+
+export function doutorBriefingReport(context: DoutorContext, variant = 0, now = Date.now(), history: DoutorTurn[] = []): string {
+  const items = prepareDoutorBriefing(context, now)
+  if (!items.length) return pickDoutorVariant(BRIEFING_CLEAN, variant, history)
+  const opening = pickDoutorVariant(BRIEFING_OPENINGS, variant, history)
+  return [
+    opening,
+    ...items.map((item, index) => `${index + 1}. ${item.title} — ${item.detail}`),
+    'Tudo isso é rascunho preparado, nada foi enviado nem executado: o que mexe com cliente, conta ou dinheiro só anda com sua aprovação. Pede "mostra o rascunho" que eu te entrego o texto pronto pra revisar.',
+  ].join('\n')
+}
+
+// ── Diálogo que acompanha a conversa ───────────────────────────────────────
+// Não é consciência: é comportamento. Ele resume o que entendeu, lembra o
+// objetivo e as decisões ditas nesta conversa e confirma quando está
+// ambíguo, em vez de concluir sozinho ou responder enlatado.
+export function doutorConversationGoal(history: DoutorTurn[], context: DoutorContext): string | undefined {
+  for (const turn of [...history].reverse()) {
+    if (turn.from !== 'bruno') continue
+    const lower = normalizeDoutorText(turn.text)
+    if (/ticket|chamado|responder cliente/.test(lower)) return 'resolver ticket/cliente esperando'
+    if (/problema|erro|bo\b|pepino|resolveu/.test(lower)) return 'entender e resolver problema aberto'
+    if (/venda|vendeu|lead|funil|cliente novo/.test(lower)) return 'vender/acompanhar venda'
+    if (/plano|premium|preco|quanto/.test(lower)) return 'entender planos e preço'
+    if (/alerta|vigilancia|suspeito/.test(lower)) return 'conferir sinal de vigilância'
+  }
+  return doutorConversationFocus(history, context).client ? 'acompanhar a conta citada' : undefined
+}
+
+export function doutorConversationDecisions(history: DoutorTurn[]): string[] {
+  return history
+    .filter((turn) => turn.from === 'bruno' && /(decidi|decidimos|fica assim|fechado|aprovado|pode fazer|vamos de|combinado)/.test(normalizeDoutorText(turn.text)))
+    .map((turn) => turn.text.trim())
+    .slice(-5)
+}
+
+function clientRiskReport(context: DoutorContext, businessName: string, now = Date.now()): string {
+  const risk = assessDoutorRisks(context, now).find((entry) => entry.businessName === businessName)
+  const client = context.clients.find((entry) => entry.businessName === businessName)
+  if (!risk || !client) return `Não tenho ${businessName} sob minha vigilância agora, então não vou inventar estado dele.`
+  if (risk.level === 'limpo') {
+    return `Conclusão primeiro: ${businessName} está limpo. Nenhum problema aberto, nenhum alerta, nenhum ticket aguardando${risk.resolvedProblems ? `, e ${risk.resolvedProblems} problema(s) já resolvido(s) que não conto como aberto` : ''}. Próximo passo: ${risk.nextStep}.`
+  }
+  return [
+    `Conclusão primeiro: ${businessName} está com risco ${risk.level} (${risk.score} pts de sinais reais).`,
+    ...risk.reasons.map((reason) => `• ${reason}`),
+    ...(risk.resolvedProblems ? [`✅ Já resolvido não entra na conta: ${risk.resolvedProblems} problema(s) fechado(s).`] : []),
+    `Próximo passo: ${risk.nextStep}.`,
+  ].join('\n')
+}
+
+function clientResolvedReport(context: DoutorContext, businessName: string): string {
+  const client = context.clients.find((entry) => entry.businessName === businessName)
+  const problems = client?.problems ?? []
+  const open = problems.filter((problem) => !problem.resolved)
+  const resolved = problems.filter((problem) => problem.resolved)
+  if (!problems.length) return `Conclusão primeiro: em ${businessName} não tem problema registrado, nem aberto nem resolvido recente.`
+  return [
+    open.length ? `Conclusão primeiro: ainda não resolveu tudo em ${businessName}, ${open.length} problema(s) aberto(s) agora.` : `Conclusão primeiro: resolveu em ${businessName}, nenhum problema aberto agora.`,
+    ...open.map((problem) => `🚨 aberto · ${businessName}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}`),
+    ...resolved.map((problem) => `✅ resolvido · ${businessName}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}`),
+  ].join('\n')
+}
+
+// Tendência honesta: ele não guarda foto de ontem, então não finge comparar
+// número a número. Lê os sinais de agora (recência, repetição, resolução)
+// e diz o que eles indicam, separando fato de leitura.
+function trendReport(context: DoutorContext, businessName: string | undefined, now = Date.now()): string {
+  const risks = assessDoutorRisks(context, now)
+  const target = businessName ? risks.find((risk) => risk.businessName === businessName) : risks[0]
+  if (!target) return 'Conclusão primeiro: nenhuma conta ativa pra medir tendência. Sem cliente, sem sinal, sem invenção.'
+  const client = context.clients.find((entry) => entry.businessName === target.businessName)
+  const open = (client?.problems ?? []).filter((problem) => !problem.resolved)
+  const resolved = (client?.problems ?? []).filter((problem) => problem.resolved)
+  const recentOpen = open.filter((problem) => problem.lastSeen && (now - new Date(problem.lastSeen).getTime()) / 3_600_000 < 24)
+  const staleOpen = open.filter((problem) => problem.lastSeen && (now - new Date(problem.lastSeen).getTime()) / 3_600_000 >= 72)
+  const reading = recentOpen.length && recentOpen.some((problem) => problem.occurrences >= 5)
+    ? `sinal de piora ativa: erro repetindo e visto nas últimas 24h (${recentOpen.map((problem) => `${problem.title} ${problem.occurrences}x, ${ageLabel(problem.lastSeen, now)}`).join('; ')})`
+    : recentOpen.length
+      ? `problema ativo agora (${recentOpen.map((problem) => `${problem.title} ${problem.occurrences}x, ${ageLabel(problem.lastSeen, now)}`).join('; ')}), ainda sem repetição pra chamar de piora`
+      : staleOpen.length
+        ? `não piorou nas últimas horas, mas também não resolveu: erro aberto sem sinal novo há 3 dias ou mais (${staleOpen.map((problem) => problem.title).join('; ')})`
+        : open.length
+          ? 'problema aberto, sem data recente o bastante pra eu chamar de piora'
+          : resolved.length
+            ? `melhorou: nenhum problema aberto e ${resolved.length} já resolvido(s) no período`
+            : 'estável e limpo: nenhum problema aberto nem resolvido recente'
+  return `Conclusão primeiro: em ${target.businessName}, ${reading}. Sendo honesto: eu não guardo foto de ontem pra comparar número a número, então isso é leitura dos sinais de agora (recência, repetição e resolução), não série histórica. Risco atual ${target.level} (${target.score} pts). Próximo passo: ${target.nextStep}.`
+}
+
+const RISK_OPENINGS = [
+  (name: string, level: string) => `Conclusão primeiro: ${name} é quem mais precisa de você agora (risco ${level}).`,
+  (name: string, level: string) => `Direto ao ponto: olha ${name} primeiro, risco ${level}.`,
+  (name: string, level: string) => `Se for pra olhar uma conta só, é ${name} (risco ${level}).`,
+  (name: string, level: string) => `Sem rodeio: ${name} está na frente da fila, risco ${level}.`,
+  (name: string, level: string) => `O principal agora é ${name}, risco ${level}.`,
+  (name: string, level: string) => `Antes de tudo: ${name} pede sua atenção, risco ${level}.`,
+  (name: string, level: string) => `Resumo da ópera: ${name} primeiro, risco ${level}.`,
+  (name: string, level: string) => `Ponto central: ${name} é a conta crítica do momento (risco ${level}).`,
+]
+
+export function doutorRiskReport(context: DoutorContext, variant = 0, now = Date.now(), history: DoutorTurn[] = []): string {
+  if (!context.clients.length) return 'Conclusão primeiro: nenhuma conta ativa sob minha vigilância agora, então não tenho cliente pra apontar nem problema pra inventar. Quando o primeiro entrar, eu passo a cruzar erro, ticket e vigilância dele aqui.'
+  const risks = assessDoutorRisks(context, now)
+  const worst = risks[0]
+  const resolvedTotal = risks.reduce((total, risk) => total + risk.resolvedProblems, 0)
+  if (worst.level === 'limpo') {
+    const cleanLead = pickDoutorVariant(['Conclusão primeiro: ninguém pegando fogo.', 'Direto ao ponto: nenhuma conta em chamas.', 'Sem rodeio: está tudo limpo por aqui.', 'Olha o essencial: zero incêndio nas contas.', 'Resumo da ópera: ninguém precisando de você agora.'], variant, history)
+    return `${cleanLead} ${context.clients.length} conta(s) limpa(s): nenhum problema aberto, nenhum alerta, ${context.openTickets} ticket(s) aguardando${resolvedTotal ? ` e ${resolvedTotal} problema(s) já resolvido(s) no período, que eu não conto como aberto` : ''}. Guarda mantida.`
+  }
+  const opening = pickDoutorVariant(RISK_OPENINGS, variant, history, (fn) => fn(worst.businessName, worst.level))(worst.businessName, worst.level)
+  const transition = pickDoutorVariant(TRANSITIONS, variant + 2, history)
+  const others = risks.slice(1).filter((risk) => risk.level !== 'limpo')
+  return [
+    opening,
+    transition,
+    ...worst.reasons.map((reason) => `• ${reason}`),
+    ...(others.length ? [`Ordem de ataque: 1º ${worst.businessName} (${worst.score} pts de sinais), ${others.map((risk, index) => `${index + 2}º ${risk.businessName} (risco ${risk.level}, ${risk.score} pts)`).join(', ')}. Os pontos são soma de sinais reais (erro, recência, ticket, vigilância), não probabilidade inventada.`] : []),
+    ...(resolvedTotal ? [`✅ Já resolvido não entra na conta: ${resolvedTotal} problema(s) fechado(s) no período.`] : []),
+    `Próximo passo: ${worst.nextStep}.`,
+  ].join('\n')
+}
+
+const KNOWLEDGE: { match: RegExp; answer: string | string[] }[] = [
+  { match: /pix|pagamento|pagar/, answer: [
+    'Pagamento no Brubar é só no caixa do operador. O cliente pede pelo QR na mesa, mas quem fecha é o garçom/caixa, com QR Pix estático de valor variável. Confirmação automática de Pix só depois dos primeiros clientes pagantes, via PSP. Ninguém sai sem pagar achando que pagou.',
+    'Pix aqui é no fechamento, no caixa: QR de valor variável gerado da comanda, operador confere no banco e confirma. O cliente não paga sozinho pelo celular, foi decisão sua. Automático via PSP é depois dos primeiros pagantes.',
+    'Direto: quem recebe é o caixa. QR Pix estático não confirma sozinho, então o operador olha o banco antes de fechar a comanda. Confirmação automática exige PSP na conta de cada bar, projeto pra depois da primeira receita.',
+  ] },
   { match: /qr|cardápio|cardapio|mesa/, answer: 'Cada mesa tem seu QR de atendimento. O cliente abre no próprio celular, sem baixar nada e sem tablet na mesa, pede com nome obrigatório e acompanha o pedido. A comanda é separada por cliente e a avaliação vem depois do pagamento, direto pro Histórico.' },
-  { match: /premium|plano|preço|preco|quanto custa/, answer: 'Planos: Essencial R$ 49,90, Pro R$ 99,90 e Premium R$ 199,90. Premium completo tem relatórios avançados, cupons do cliente, fidelidade (1 ponto por R$ 1, 100 pontos = R$ 5) e estoque com ficha técnica. WhatsApp fica pra versão 2.0 por custo. Allons-y!' },
+  { match: /premium|plano|preço|preco|quanto custa/, answer: [
+    'Planos: Essencial R$ 49,90, Pro R$ 99,90 e Premium R$ 199,90. Premium completo tem relatórios avançados, cupons do cliente, fidelidade (1 ponto por R$ 1, 100 pontos = R$ 5) e estoque com ficha técnica. WhatsApp fica pra versão 2.0 por custo, e o Equipe aparece como em breve no Premium.',
+    'Preço sem letra miúda: Essencial R$ 49,90, Pro R$ 99,90, Premium R$ 199,90 por mês. Premium é o completo: relatório avançado, cupom, fidelidade e estoque. O que está em breve eu não vendo como pronto.',
+    'São três degraus, Bruno: Essencial R$ 49,90 pra começar, Pro R$ 99,90 com cozinha e histórico, Premium R$ 199,90 completo. Cliente sobe de plano quando a operação pede, não por pressão.',
+  ] },
   { match: /backup/, answer: 'Backup roda criptografado, automático na subida da API e manual pela tela Backups do CRM. A chave fica só no servidor. O que falta pra produção: cópia fora do servidor e teste de restauração periódico. Não confie em backup que nunca foi restaurado, Bruno. Nem eu confio na TARDIS sem testar.' },
   { match: /banco|neon|multi|tenant|cliente.*dados|dados.*cliente/, answer: 'Cada estabelecimento tem o próprio banco no Neon, isolado dos outros. É multi-tenant de verdade: um cliente nunca enxerga dado do outro. Fotos ficam em arquivo no servidor, ligadas à conta, nunca dentro do banco.' },
   { match: /offline|internet|sincron/, answer: 'O Brubar é offline-first: sem internet, pedidos e comandas continuam no aparelho e sincronizam quando a conexão voltar. Eu vigio isso nos logs e te aviso se alguma conta ficar sem sincronizar.' },
@@ -32,7 +503,12 @@ const KNOWLEDGE: { match: RegExp; answer: string }[] = [
   { match: /fidelidade|pontos|ponto/, answer: 'Fidelidade Premium: 1 ponto por R$ 1 pago, 100 pontos viram R$ 5 de desconto. O cliente informa o telefone no fechamento, acumula e resgata. Cliente que volta é cliente que não vai pro concorrente.' },
   { match: /cupom/, answer: 'Cupom do cliente é Premium: percentual ou valor fixo, com validade, limite de uso e valor mínimo. O cliente digita no fechamento e o desconto aparece no recibo. Se eu vir cupom demais sendo usado, levanto vigilância.' },
   { match: /relatório|relatorio|histórico|historico|faturamento|vendas/, answer: 'Histórico mostra vendas, cancelamentos, avaliações e exporta CSV/PDF. Relatório avançado Premium mostra pico de horário, produto campeão, categoria, garçom, forma de pagamento e comparação com período anterior. É o raio-x do bar, Bruno.' },
-  { match: /funcionário|funcionario|garçom|garcom|equipe/, answer: 'Funcionários têm acesso próprio a partir do Pro, e dá pra atribuir mesa e ver quem atendeu no histórico. Se um funcionário maltratar cliente e isso chegar em ticket ou avaliação, eu levanto alerta de vigilância pra você.' },
+  { match: /equipe|ponto eletronico|ponto do funcionario|escala de funcionario|comissao de funcionario|portal do funcionario/, answer: [
+    'Brubar Equipe é o módulo de funcionários exclusivo do Premium R$ 199,90, Bruno, e hoje aparece como "em breve": cargos com permissão fina, portal do funcionário, ponto operacional, escalas, tarefas, comunicados e comissão. Ponto operacional não é relógio de ponto homologado, então não promete conformidade trabalhista. Essencial e Pro veem bloqueado e podem pedir upgrade.',
+    'Sobre o Equipe, direto: é Premium, está em breve e não vendo como pronto. Quando liberar, cada funcionário tem conta própria, cargo manda no que ele vê, financeiro é negado por padrão e comissão sai de venda real. Ponto é operacional, sem homologação.',
+    'Equipe é a camada de gente do Premium, Bruno: permissão por cargo validada no servidor, portal isolado, escala, tarefa e comissão. Por enquanto é "em breve" no plano, igual WhatsApp na 2.0. Prometer antes de liberar é o que gera churn.',
+  ] },
+  { match: /funcionário|funcionario|garçom|garcom/, answer: 'Funcionários têm acesso próprio a partir do Pro, e dá pra atribuir mesa e ver quem atendeu no histórico. Se um funcionário maltratar cliente e isso chegar em ticket ou avaliação, eu levanto alerta de vigilância pra você.' },
   { match: /avaliação|avaliacao|nota do cliente|estrela|reclamação|reclamacao/, answer: 'Avaliação vem depois do pagamento, com nota e comentário, e cai no Histórico e nos relatórios. Nota baixa repetida é sinal de atendimento ruim. Eu fico de olho em comentário com grosseria.' },
   { match: /cozinha|kds|preparo|pronto/, answer: 'Cozinha é tela KDS a partir do Pro: pedido entra, cozinha prepara, marca pronto e o cliente acompanha pelo celular. Menos grito, menos pedido esquecido.' },
   { match: /assinatura|mensalidade|vencimento|inadimpl|atraso/, answer: 'Assinatura você controla no CRM: plano, vencimento, trial, desconto e aviso de cobrança. Na tela inicial eu e a saúde dos clientes mostramos quem está vencendo ou em atraso antes de virar churn.' },
@@ -105,12 +581,226 @@ const KNOWLEDGE: { match: RegExp; answer: string }[] = [
   { match: /oi|olá|ola|e aí|e ai|bom dia|boa tarde|boa noite/, answer: 'Allons-y, Bruno! Doutor a postos. Pergunta do sistema, pede o status dos clientes ou me ensina algo novo com "lembra que..." que eu guardo.' },
 ]
 
-function doutorReplyInner(message: string, context: DoutorContext, memories: DoutorMemory[]): { reply: string; learn?: string; forget?: boolean; dismissAlerts?: boolean; searchQuery?: string } {
+function doutorReplyInner(message: string, context: DoutorContext, memories: DoutorMemory[], variant = 0, history: DoutorTurn[] = []): { reply: string; learn?: string; forget?: boolean; dismissAlerts?: boolean; searchQuery?: string } {
   const text = message.trim()
-  const lower = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[\[\]{}<>\\|~^`]/g, ' ').replace(/\s+/g, ' ').trim()
-    .replace(/\bvc\b/g, 'voce').replace(/\btb\b/g, 'tambem').replace(/\bpq\b/g, 'porque')
-    .replace(/\bta\b/g, 'esta').replace(/\bto\b/g, 'estou').replace(/\bq\b/g, 'que')
-    .replace(/\bhj\b/g, 'hoje').replace(/\boq\b/g, 'o que').replace(/\bmemo\b/g, 'mesmo').replace(/\bdouto\b/g, 'doutor').replace(/entende|intende/g, 'entende').replace(/concerteza/g, 'com certeza')
+  // Sinônimo aprovado pelo Bruno entra antes de casar intenção.
+  const lower = applyApprovedSynonyms(normalizeDoutorText(text), memories)
+  const mentioned = findMentionedClients(lower, context)
+  const focus = doutorConversationFocus(history, context)
+  const focusedClient = mentioned[0] ?? focus.client
+
+
+  // ── Inteligência de conversa (antes das intenções genéricas) ──
+  // Comparação de planos: diferença concreta, não lista solta.
+  const plansAsked = ['essencial', 'pro', 'premium'].filter((plan) => new RegExp(`\\b${plan}\\b`).test(lower))
+  if (plansAsked.length >= 2 && /(diferenca|compara|comparando|vale a pena|melhor|ou)/.test(lower)) {
+    const planInfo: Record<string, string> = {
+      essencial: 'Essencial R$ 49,90/mês: até 2 usuários, mesas com QR, comandas separadas e caixa com Pix',
+      pro: 'Pro R$ 99,90/mês: até 10 usuários, cozinha (KDS), histórico e relatórios, funcionários por mesa',
+      premium: 'Premium R$ 199,90/mês: usuários ilimitados, relatórios avançados, cupons do cliente, fidelidade (1 pt/R$ 1, 100 pts = R$ 5) e estoque com ficha técnica; Brubar Equipe e WhatsApp aparecem como "em breve", não prometo como prontos',
+    }
+    return { reply: `Conclusão primeiro: a diferença é operação e recorrência, não só preço.\n${plansAsked.map((plan) => `• ${planInfo[plan]}`).join('\n')}\nMinha leitura: começo enxuto vai de Essencial ou Pro; bar que quer cliente voltando e controle de insumo é Premium. Nunca chame o bar do cliente de pequeno na frente dele.` }
+  }
+  // Comparação entre clientes citados: ranking com motivo e diferença.
+  if (mentioned.length >= 2 && /(compara|comparando|pior|melhor|entre|versus|\bvs\b| ou )/.test(lower)) {
+    const risks = assessDoutorRisks(context)
+    const compared = mentioned.map((name) => risks.find((risk) => risk.businessName === name)!).sort((a, b) => b.score - a.score)
+    const [worst, ...rest] = compared
+    return { reply: [
+      `Conclusão primeiro: ${worst.businessName} está pior que ${rest.map((risk) => risk.businessName).join(' e ')} (${worst.score} pts contra ${rest.map((risk) => risk.score).join('/')}; pontos são soma de sinais reais, não probabilidade).`,
+      ...compared.map((risk) => `• ${risk.businessName} (risco ${risk.level}): ${risk.reasons.length ? risk.reasons.map((reason) => reason.replace(/^[🚨👁🎫⚠]\uFE0F?\s*/u, '')).join('; ') : 'nenhum sinal aberto'}`),
+      `Próximo passo: ${worst.nextStep}.`,
+    ].join('\n') }
+  }
+  // Negação é pergunta de verdade: ele confirma ou corrige com o dado.
+  if (/(nao tem|nao ha|sem|nenhum|nenhuma) (problema|erro|ticket|chamado|alerta)|ninguem (reclamou|chamou)|tudo limpo/.test(lower)) {
+    const open = context.clients.reduce((total, client) => total + (client.problems ?? []).filter((problem) => !problem.resolved).length, 0)
+    const alerts = context.clients.reduce((total, client) => total + (client.vigilanceDetails?.length ?? client.vigilance.length), 0)
+    if (!open && !alerts && !context.openTickets) return { reply: 'Conclusão primeiro: verdade, está limpo. Nenhum problema aberto, nenhum alerta de vigilância e nenhum ticket aguardando nas contas que eu vigio. Não é chute: é o estado de agora.' }
+    return { reply: `Não, não está limpo. Tem ${open} problema(s) aberto(s), ${alerts} alerta(s) de vigilância e ${context.openTickets} ticket(s) aguardando. ${doutorRiskReport(context, variant)}` }
+  }
+  // Anomalia: novo x recorrente x silêncio, só sinal real.
+  if (/estranho|anomalia|algo novo|erro novo|alguem sumiu|cliente sumiu|silencio|recorrente|fora do normal|diferente do normal/.test(lower)) {
+    const anomalies = detectDoutorAnomalies(context)
+    if (!anomalies.length) return { reply: 'Conclusão primeiro: nada fora do normal nos sinais que eu tenho. Nenhum erro novo, nenhum recorrente, nenhum silêncio incomum e nenhum ticket envelhecendo. Se o cliente viu algo na tela, pede print e ticket que eu cruzo.' }
+    return { reply: ['Conclusão primeiro: tem sinal fora do normal, olha:', ...anomalies.map((anomaly) => `• ${anomaly.detail}`)].join('\n') }
+  }
+  // Tendência: piorou/melhorou com leitura honesta dos sinais.
+  if (/piorou|melhorou|tendencia|desde ontem|desde semana|comparado a ontem|esta pior|esta melhor/.test(lower) && !/^por ?que/.test(lower)) {
+    return { reply: trendReport(context, focusedClient) }
+  }
+
+  // Correção do Bruno vem antes de qualquer intenção: ele está ajustando a
+  // leitura, não fazendo uma pergunta nova sobre o cliente citado.
+  const correctionEarly = lower.match(/^(?:nao e isso|nao era isso|corrige|corrigindo|errado)[, ]+(.+)$/)
+  if (correctionEarly) {
+    return { reply: `Entendido, corrigindo minha leitura: ${correctionEarly[1]}. Vou seguir a conversa com isso em mente${focusedClient ? `, ainda na conta ${focusedClient}` : ''}. Se quiser que vire regra permanente, fala "lembra que..." e aprova na Memória — eu não aprendo sozinho sem seu sim.` }
+  }
+  // "E eles?" com duas contas citadas na conversa: confirma antes de concluir.
+  if (/^(e )?(eles|elas|esses|essas)( ai| agora)?$/.test(lower)) {
+    const cited = [...new Set(history.flatMap((turn) => findMentionedClients(turn.text, context)))]
+    if (cited.length >= 2) return { reply: `Só confirmando antes de concluir: você quer os dois, ${cited.slice(0, 2).join(' e ')}, ou um deles primeiro? Me fala qual que eu respondo só dele, sem misturar.` }
+    if (focusedClient) return { reply: clientRiskReport(context, focusedClient) }
+    return { reply: 'Eles quem? Nesta conversa ainda não citamos as contas, e eu não invento referência. Me fala os nomes ou pergunta "quem está pior?" que eu ranqueio todo mundo.' }
+  }
+
+  // Follow-ups curtos resolvidos pelo foco da conversa.
+  if (/^(e )?(o outro|a outra|os outros|as outras|quem mais|depois dele|depois dela|e depois)/.test(lower)) {
+    const risks = assessDoutorRisks(context)
+    const others = risks.filter((risk) => risk.businessName !== focusedClient)
+    if (!others.length) return { reply: `Conclusão primeiro: não tem outro. Só ${context.clients.length ? context.clients[0].businessName : 'nenhuma conta'} está sob minha vigilância agora, então não invento um segundo cliente.` }
+    const next = others[0]
+    return { reply: next.level === 'limpo'
+      ? `Conclusão primeiro: o outro, ${next.businessName}, está limpo. Nenhum problema aberto, alerta ou ticket dele${next.resolvedProblems ? `, só ${next.resolvedProblems} problema(s) já resolvido(s)` : ''}. Sua atenção continua em ${focusedClient ?? 'quem está com sinal aberto'}.`
+      : `Conclusão primeiro: depois de ${focusedClient ?? 'quem está pior'}, vem ${next.businessName} (risco ${next.level}, ${next.score} pts).\n${next.reasons.map((reason) => `• ${reason}`).join('\n')}\nPróximo passo: ${next.nextStep}.` }
+  }
+  if (/resolveu (esse|essa|ele|ela|isso)|esse resolveu|ele resolveu/.test(lower)) {
+    if (!focusedClient) return { reply: 'Resolveu qual, exatamente? Nesta conversa ainda não citamos um cliente, e eu não chuto referência. Me fala o nome da conta que eu separo aberto de resolvido na hora.' }
+    return { reply: clientResolvedReport(context, focusedClient) }
+  }
+  if (/(o que faco|que faco|proximo passo|por onde comeco|como resolvo|o que fazer) (com )?(ele|ela|esse|essa|isso|dele|dela)?$/.test(lower) || /proximo passo (dele|dela|disso)/.test(lower)) {
+    if (!focusedClient) return { reply: 'Com quem, exatamente? Ainda não citamos um cliente nesta conversa. Me fala a conta que eu te passo o próximo passo concreto dela, pelo sinal dominante.' }
+    const risk = assessDoutorRisks(context).find((entry) => entry.businessName === focusedClient)
+    return { reply: `Conclusão primeiro: com ${focusedClient}, ${risk?.nextStep ?? 'manter a guarda'}. Motivo: ${risk?.reasons.length ? risk.reasons.map((reason) => reason.replace(/^[🚨👁🎫⚠]\uFE0F?\s*/u, '')).join('; ') : 'nenhum sinal aberto agora'}.` }
+  }
+  if (/por ?que (ele|ela|esse|essa) (esta|ta) (pior|primeiro)|por ?que (esse|ele) primeiro/.test(lower)) {
+    const risks = assessDoutorRisks(context)
+    const target = risks.find((risk) => risk.businessName === (focusedClient ?? risks[0]?.businessName))
+    if (!target) return { reply: 'Nenhuma conta ativa pra ranquear agora, então não tem "pior" pra explicar.' }
+    const second = risks.find((risk) => risk.businessName !== target.businessName)
+    return { reply: `Conclusão primeiro: ${target.businessName} vem primeiro porque soma ${target.score} pts de sinais reais${second ? `, contra ${second.score} de ${second.businessName}` : ''}. Os pontos vêm de: ${target.reasons.length ? target.reasons.map((reason) => reason.replace(/^[🚨👁🎫⚠]\uFE0F?\s*/u, '')).join('; ') : 'nenhum sinal, ele só é o único sob vigilância'}. Não é probabilidade de churn inventada, é soma de erro, recência, ticket e vigilância.` }
+  }
+  if (/^(e )?(ele|ela|esse cliente|essa conta|esse|essa)( ai| agora)?$/.test(lower) || /como (esta|vai) (ele|ela|esse|essa)/.test(lower)) {
+    if (!focusedClient) return { reply: 'Ele quem? Nesta conversa ainda não citamos um cliente, e eu não invento referência. Me fala o nome da conta, ou pergunta "quem está pior?" que eu ranqueio todo mundo.' }
+    return { reply: clientRiskReport(context, focusedClient) }
+  }
+  if (/^(e )?(o ticket|os tickets|o chamado|os chamados)( dele| dela| disso)?$/.test(lower) || /ticket (dele|dela)$/.test(lower)) {
+    const tickets = focusedClient ? (context.tickets ?? []).filter((ticket) => ticket.businessName === focusedClient) : (context.tickets ?? [])
+    if (!tickets.length) return { reply: `Conclusão primeiro: ${focusedClient ? `nenhum ticket aguardando de ${focusedClient}` : 'nenhum ticket aguardando'}. Quando chamar, eu preparo a resposta.` }
+    return { reply: [`Conclusão primeiro: ${tickets.length} ticket(s) aguardando${focusedClient ? ` de ${focusedClient}` : ''}.`, ...tickets.map((ticket) => `🎫 ${ticket.businessName}: "${ticket.subject}"${ticket.createdAt ? ` · aguardando ${ageLabel(ticket.createdAt, Date.now())}` : ' · sem data no dado que recebi, não chuto a idade'}`)].join('\n') }
+  }
+  if (/^(desde quando|quanto tempo)( isso| esse| ele| esta assim)?$/.test(lower)) {
+    if (!focusedClient) return { reply: 'Desde quando o quê, exatamente? Me fala a conta ou o problema que eu te passo a idade real do sinal, sem chutar data.' }
+    const client = context.clients.find((entry) => entry.businessName === focusedClient)
+    const open = (client?.problems ?? []).filter((problem) => !problem.resolved)
+    const tickets = (context.tickets ?? []).filter((ticket) => ticket.businessName === focusedClient)
+    const parts = [
+      ...open.map((problem) => `erro "${problem.title}" visto pela última vez ${problem.lastSeen ? ageLabel(problem.lastSeen, Date.now()) : 'sem data no dado'} (${problem.occurrences}x)`),
+      ...tickets.map((ticket) => `ticket "${ticket.subject}" aguardando ${ticket.createdAt ? ageLabel(ticket.createdAt, Date.now()) : 'sem data no dado'}`),
+    ]
+    return { reply: parts.length ? `Conclusão primeiro, em ${focusedClient}: ${parts.join('; ')}. Idade é do dado real que recebi, não estimativa minha.` : `Conclusão primeiro: em ${focusedClient} não tem sinal aberto pra datar. Está limpo agora.` }
+  }
+  // Cliente citado pelo nome: responde dele, não de todo mundo.
+  if (mentioned.length === 1 && /(como esta|como vai|status|problema|erro|ticket|resolveu|risco|precisa|alerta|vigilancia|e o|e a|bo\b|pepino)/.test(lower)) {
+    if (/resolveu/.test(lower)) return { reply: clientResolvedReport(context, mentioned[0]) }
+    return { reply: clientRiskReport(context, mentioned[0]) }
+  }
+  // Pergunta composta: problema + ticket + venda + alerta na mesma frase.
+  const compoundIntents = [
+    /problema|erro|bo\b|pepino|deu ruim/.test(lower) ? 'problema' : '',
+    /ticket|chamado|reclamou|chamou/.test(lower) ? 'ticket' : '',
+    /venda|vendeu|vendas/.test(lower) ? 'venda' : '',
+    /alerta|vigilancia|suspeito/.test(lower) ? 'alerta' : '',
+  ].filter(Boolean)
+  if (compoundIntents.length >= 2 && /( e | tambem | alem )/.test(` ${lower} `)) {
+    const risks = assessDoutorRisks(context)
+    const worst = risks[0]
+    const open = context.clients.reduce((total, client) => total + (client.problems ?? []).filter((problem) => !problem.resolved).length, 0)
+    const alerts = context.clients.reduce((total, client) => total + (client.vigilanceDetails?.length ?? client.vigilance.length), 0)
+    const sections: string[] = []
+    if (compoundIntents.includes('problema')) sections.push(`🚨 Problemas: ${open} aberto(s)${worst && worst.openProblems ? `, pior em ${worst.businessName} (risco ${worst.level})` : ''}`)
+    if (compoundIntents.includes('ticket')) sections.push(`🎫 Tickets: ${context.openTickets} aguardando${(context.tickets ?? []).length ? ` (${(context.tickets ?? []).map((ticket) => `${ticket.businessName}${ticket.createdAt ? ` ${ageLabel(ticket.createdAt, Date.now())}` : ''}`).join(', ')})` : ''}`)
+    if (compoundIntents.includes('alerta')) sections.push(`👁️ Alertas: ${alerts} na vigilância`)
+    if (compoundIntents.includes('venda')) sections.push(context.sales ? `💰 Vendas: ${context.sales.total} registrada(s), ${context.sales.last30Days} nos últimos 30 dias, receita mensal de ${(context.sales.revenueCents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}` : '💰 Vendas: não tenho esse dado carregado nesta tela, não invento número')
+    return { reply: [`Conclusão primeiro: ${open || context.openTickets || alerts ? `${worst?.businessName ?? 'a conta com sinal'} é quem precisa de você, o resto está no detalhe abaixo` : 'tudo limpo nos assuntos que você perguntou'}.`, ...sections, ...(worst && worst.level !== 'limpo' ? [`Próximo passo: ${worst.nextStep}.`] : [])].join('\n') }
+  }
+
+
+
+  // Equipe é conhecimento com estado honesto ("em breve"), nunca análise
+  // comercial genérica só porque a pergunta tem "pronto".
+  if (/equipe|ponto eletronico|ponto do funcionario|escala de funcionario|comissao de funcionario|portal do funcionario/.test(lower)) {
+    const entry = KNOWLEDGE.find((item) => item.match.test('equipe'))
+    const answers = entry ? (Array.isArray(entry.answer) ? entry.answer : [entry.answer]) : []
+    if (answers.length) return { reply: pickDoutorVariant(answers, variant, history) }
+  }
+
+
+  // Vigilância proativa dos logs: ele olha sozinho e reporta com evidência.
+  if (/olhando.*log|vigia.*log|log.*suspeit|algo suspeito|fica de olho|olho nos logs|varre os logs|monitora/.test(lower)) {
+    const details = context.clients.flatMap((client) => (client.vigilanceDetails ?? []).map((alert) => ({ client: client.businessName, ...alert })))
+    const anomalies = detectDoutorAnomalies(context)
+    const cadence = 'Como eu olho: com o CRM aberto, busco logs, auditoria e tickets de cada conta a cada 30 segundos; a loja sobe log ao abrir e a cada 5 minutos. Com o CRM fechado eu não varro — pra vigiar 24h sozinho falta um job no servidor sempre acordado, que é infra de produção, não promessa minha.'
+    if (!details.length && !anomalies.length) {
+      return { reply: `Conclusão primeiro: estou olhando os logs sozinho e não saiu nada errado nem suspeito agora. Nenhum pico de erro ou acesso, nenhuma combinação suspeita, nenhum ticket envelhecendo nas ${context.clients.length} conta(s) que vigio.\n${cadence}` }
+    }
+    return { reply: [
+      'Conclusão primeiro: olhando os logs sozinho, achei sinal que merece sua aprovação antes de qualquer ação:',
+      ...details.map((alert) => `👁️ [${alert.severity}] ${alert.client}: ${alert.title}${alert.windowLabel ? ` (${alert.windowLabel})` : ''}. ${alert.evidence} Próximo passo: ${alert.recommendation}`),
+      ...anomalies.map((anomaly) => `• ${anomaly.detail}`),
+      'Nada foi executado em conta nenhuma e ninguém foi acusado: evidência primeiro, sua aprovação depois.',
+      cadence,
+    ].join('\n') }
+  }
+
+  // Proatividade de verdade: briefing do que ele já preparou sem pedir.
+  if (/o que (voce )?deixou pronto|ja deixou pronto|deixou pronto|o que preparou|preparou o que|briefing|sem eu pedir|adiantou|adianta ai|faz as coisas|que nem o babu|igual o babu|proativ/.test(lower)) {
+    return { reply: doutorBriefingReport(context, variant, Date.now(), history) }
+  }
+  if (/mostra (o )?rascunho|rascunho|resposta preparada|texto pronto|prompt pronto/.test(lower)) {
+    const items = prepareDoutorBriefing(context).filter((item) => item.draft)
+    if (!items.length) return { reply: 'Conclusão primeiro: não tem rascunho esperando, porque não tem ticket nem erro aberto pra preparar. Quando entrar, deixo pronto antes de você pedir.' }
+    const wantsFix = /prompt|correcao|corrigir|erro/.test(lower)
+    const item = (wantsFix ? items.find((entry) => entry.kind === 'correcao') : items.find((entry) => entry.kind === 'ticket')) ?? items[0]
+    return { reply: `Aqui está o que eu já tinha preparado, pra sua revisão antes de qualquer envio:\n\n${item.draft}\n\nNada foi enviado: você aprova, ajusta ou descarta.` }
+  }
+  // Autonomia segura: preparar sozinho sim, executar pra fora não.
+  if (/(manda|envia|responde|fala) (pro|para o|pra o|com o) cliente|resolve sozinho|executa (isso|ai)|faz isso por mim|age sozinho|decide por mim/.test(lower)) {
+    const items = prepareDoutorBriefing(context)
+    return { reply: `Isso eu não executo sozinho, e é de propósito: mensagem pra cliente, mexer em conta ou dinheiro só com sua aprovação.${items.length ? ` O que eu já adiantei sem você pedir está pronto pra revisar: ${items.map((item) => item.title).join('; ')}. Pede "mostra o rascunho" que eu entrego o texto.` : ' Agora mesmo não tem rascunho esperando, porque está tudo limpo.'}` }
+  }
+  // Diálogo: resumir o que entendeu, objetivo e decisões da conversa.
+  if (/o que voce entendeu|entendeu o que|resume o que eu (pedi|falei)|resumo da conversa|onde a gente esta|em que pe estamos/.test(lower)) {
+    const goal = doutorConversationGoal(history, context)
+    const decisions = doutorConversationDecisions(history)
+    const lastAsk = [...history].reverse().find((turn) => turn.from === 'bruno')?.text
+    return { reply: [
+      'Deixa eu confirmar se entendi, pra não responder nada com nada:',
+      `• Objetivo que eu captei: ${goal ?? 'ainda não ficou claro nesta conversa'}.`,
+      `• Conta em foco: ${focusedClient ?? 'nenhuma citada ainda'}.`,
+      ...(lastAsk ? [`• Último pedido seu: "${lastAsk}".`] : []),
+      decisions.length ? `• Decisões que você disse aqui: ${decisions.join(' | ')}.` : '• Nenhuma decisão fechada nesta conversa ainda.',
+      'Se eu entendi errado, me corrige do seu jeito que eu ajusto na hora.',
+    ].join('\n') }
+  }
+  if (/o que (a gente )?decidiu|decisoes|ficou decidido|combinamos o que/.test(lower)) {
+    const decisions = doutorConversationDecisions(history)
+    return { reply: decisions.length
+      ? `Conclusão primeiro: nesta conversa você decidiu isto:\n${decisions.map((decision) => `• ${decision}`).join('\n')}\nSe quiser que vire regra permanente minha, fala "lembra que..." e aprova na Memória.`
+      : 'Conclusão primeiro: nenhuma decisão fechada nesta conversa ainda. Se decidir algo, fala do seu jeito que eu acompanho daqui pra frente.' }
+  }
+
+  // Jeito do Bruno de perguntar o estado: b.o., pepino, deu ruim, pegando fogo.
+  // Isso é pedido de diagnóstico com dado real, nunca pergunta vaga nem pesquisa.
+  if (/tem problema|algum problema|deu ruim|deu pau|pepino|pegando fogo|quem precisa de mim|quem esta pior|qual cliente esta pior|cliente pior|quem preocupa|onde esta o fogo|ta tudo certo|esta tudo certo|tudo certo ai|alguma bronca|tem bronca|qual e a bronca|o basico|basico ai|me fala o essencial/.test(lower)) {
+    return { reply: doutorRiskReport(context, variant, Date.now(), history) }
+  }
+  // "Já resolveu?" é recência: separa aberto agora de resolvido, com horário.
+  if (/ja resolveu|resolveu ja|foi resolvido|ja arrumou|arrumou ja|voltou ao normal|normalizou/.test(lower)) {
+    const problems = context.clients.flatMap((client) => (client.problems ?? []).map((problem) => ({ client: client.businessName, ...problem })))
+    if (!problems.length) return { reply: 'Conclusão primeiro: não tem problema registrado nos logs, nem aberto nem resolvido recente. Se o cliente viu erro na tela, pede print e ticket que eu cruzo com a conta dele.' }
+    const open = problems.filter((problem) => !problem.resolved)
+    const resolved = problems.filter((problem) => problem.resolved)
+    return { reply: [
+      open.length ? `Conclusão primeiro: ainda não resolveu tudo, ${open.length} problema(s) aberto(s) agora.` : 'Conclusão primeiro: resolveu, nenhum problema aberto agora.',
+      ...open.map((problem) => `🚨 aberto · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}`),
+      ...resolved.map((problem) => `✅ resolvido · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}`),
+    ].join('\n') }
+  }
+  // Status de backup ele não tem neste contexto: diz que não sabe, sem enlatado.
+  if (/backup/.test(lower) && /(esta ok|ta ok|funcionando|como esta|status|rodou|deu certo|em dia)/.test(lower)) {
+    return { reply: 'Isso eu não sei daqui, e não vou inventar: o estado do backup não chega neste chat. Quem sabe é a tela Backups do CRM, que mostra a última execução e a retenção. Se lá estiver vermelho, me chama com o que apareceu que eu te digo o próximo passo.' }
+  }
 
 
 
@@ -134,10 +824,6 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
 
 
 
-  // Proativo é agir sem pedir: relato, alerta, notificação.
-  if (/proativ/.test(lower)) {
-    return { reply: 'De proativo, sem você pedir: abro a conversa já com o relato do estado das contas, o botão flutuante acende e abre sozinho quando entra erro novo ou ticket, notifico sua equipe por cargo quando algo está errado, deixo resposta de ticket preparada e aponto trial acabando, atraso e sinal de mal uso antes da reclamação. Você só decide.' }
-  }
   // Varredura é ordem: varre o contexto e reporta o achado.
   if (/varredura|varre o sistema|verifica o sistema|checa o sistema|confere o sistema|diagnostico geral|faz um diagnostico/.test(lower)) {
     const open = context.clients.flatMap((c) => (c.problems ?? []).filter((pr) => !pr.resolved).map((pr) => `${c.businessName}: ${pr.title} (${pr.occurrences}x)${recency(pr.lastSeen)}`))
@@ -176,7 +862,7 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
 
 
   // "Alguém fez venda" é dado do CRM, com nome e quando.
-  if (/alguem fez.*venda|fez alguma venda|vendeu alguma|vendeu hoje|vendas de hoje|vendas do mes|quanto vendeu|quem vendeu|alguma venda/.test(lower)) {
+  if (/alguem fez.*venda|fez alguma venda|vendeu alguma|vendeu hoje|vendeu algo|vendas de hoje|vendas do mes|quanto vendeu|quem vendeu|alguma venda|fechou venda|fechou alguma|entrou cliente|entrou grana|entrou dinheiro|vendeu/.test(lower)) {
     const sales = context.sales
     if (!sales) return { reply: 'Não tenho o dado de vendas carregado nesta tela agora. Abre Vendas da equipe que lá está o ranking completo, ou me pergunta de novo com a tela atualizada.' }
     if (!sales.total) return { reply: 'Nenhuma venda registrada ainda. O funil de leads é o caminho: lead novo, demo marcada, follow-up em dia. Primeira venda muda tudo.' }
@@ -412,11 +1098,10 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
     if (details.length) return { reply: `Sim, Bruno, tem sinal disso:\n${details.map((alert) => `👁️ ${alert.client}: ${alert.title}. ${alert.evidence} Recomendação: ${alert.recommendation}`).join('\n')}\nSenha compartilhada apaga a responsabilidade: se sumir venda, ninguém sabe quem foi.` }
     return { reply: 'Não vejo sinal de senha compartilhada agora, Bruno. Se eu vir falha de login repetida ou reset demais, levanto vigilância na hora.' }
   }
-  if (/risco de cancelar|vai cancelar|qual cliente.*risco|perder.*cliente agora/.test(lower)) {
-    const risky = context.clients.filter((client) => client.openProblems > 0 || client.vigilance.length)
-    if (risky.length) return { reply: `Quem está em risco agora, Bruno:\n${risky.map((client) => `⚠️ ${client.businessName}: ${client.headline}${client.vigilance.length ? `, vigilância: ${client.vigilance.join('; ')}` : ''}`).join('\n')}\nCliente cancela quando o problema fica sem resposta. Resolve o aberto, responde o ticket e liga pro dono antes dele pensar em sair.` }
-    return { reply: 'Nenhum cliente em risco visível agora, Bruno: sem problema aberto e sem alerta de vigilância. Risco aparece primeiro em log, ticket e atraso, e eu vejo os três.' }
+  if (/risco de cancelar|vai cancelar|qual cliente.*risco|perder.*cliente agora|risco de churn/.test(lower)) {
+    return { reply: doutorRiskReport(context, variant, Date.now(), history) }
   }
+
   if (/chave pix.*(troc|mud)|trocaram a chave|pix.*tres vezes|pix.*3 vezes/.test(lower)) {
     return { reply: 'Não é normal, Bruno. Trocar chave Pix repetido pode ser erro do dono ou desvio: pagamento caindo na conta de outra pessoa. Confere no CRM quem trocou e quando, liga pro dono e confirma a chave certa com ele. Eu levanto vigilância a partir de 2 trocas.' }
   }
@@ -446,7 +1131,10 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
   const learnMatch = text.match(/^(?:doutor[, ]*)?(?:lembra|aprende|guarda|anota)(?:\s+que)?[: ]+(.+)$/i)
   if (learnMatch) {
     const fact = learnMatch[1].replace(/\.$/, '')
-    return { reply: `Anotado, Bruno: "${fact}". Mas eu só aprendo de verdade depois que você aprovar na aba Memória, o glossário da minha mente. Você manda, eu obedeço.`, learn: fact }
+    const synonym = parseApprovedSynonyms([{ fact, learnedAt: '' }])[0]
+    return { reply: synonym
+      ? `Anotado como regra: quando você falar "${synonym.from}", eu entendo "${synonym.to}". Mas ela só vale depois que você aprovar na aba Memória — nada entra na minha mente sem seu sim, e eu não aprendo sozinho.`
+      : `Anotado, Bruno: "${fact}". Mas eu só aprendo de verdade depois que você aprovar na aba Memória, o glossário da minha mente. Você manda, eu obedeço.`, learn: fact }
   }
   if (/esquece tudo|apaga.*memória|limpa.*memória/.test(lower)) {
     return { reply: 'Memória apagada, Bruno. Começamos do zero, como uma regeneração. Allons-y!', forget: true }
@@ -467,13 +1155,31 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
     return { reply: `O alerta é este, Bruno:\n${details.map((alert) => `👁️ [${alert.severity}] ${alert.client}: ${alert.title}. ${alert.evidence} Minha recomendação: ${alert.recommendation}`).join('\n')}` }
   }
   if (/ticket|chamado|cliente.*(pediu|chamou|mensagem)/.test(lower)) {
-    return { reply: context.openTickets ? `Tem ${context.openTickets} ticket(s) aguardando sua resposta, Bruno: ${(context.ticketSubjects ?? []).join('; ')}. Já deixei a resposta preparada na aba Tickets da minha sala.` : 'Nenhum ticket aguardando, Bruno. Quando um cliente chamar pelo Brubar, eu preparo a resposta antes de você abrir.' }
+    if (!context.openTickets) return { reply: 'Conclusão primeiro: nenhum ticket aguardando. Quando um cliente chamar pelo Brubar, eu preparo a resposta antes de você abrir.' }
+    const detailed = [...(context.tickets ?? [])].sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''))
+    if (detailed.length) {
+      const oldest = detailed[0]
+      return { reply: [
+        `Conclusão primeiro: ${context.openTickets} ticket(s) aguardando, o mais antigo é de ${oldest.businessName}${oldest.createdAt ? `, aberto ${ageLabel(oldest.createdAt, Date.now())}` : ' (não tenho a data dele aqui)'}.`,
+        ...detailed.map((ticket) => `🎫 ${ticket.businessName}: "${ticket.subject}"${ticket.createdAt ? ` · aguardando ${ageLabel(ticket.createdAt, Date.now())}` : ' · sem data no dado que recebi'}`),
+        'Já deixei a resposta preparada na aba Tickets da minha sala. Ticket velho + erro aberto na mesma conta é risco de churn, responde esse primeiro.',
+      ].join('\n') }
+    }
+    return { reply: `Conclusão primeiro: tem ${context.openTickets} ticket(s) aguardando sua resposta: ${(context.ticketSubjects ?? []).join('; ')}. Não tenho a data deles neste contexto, então não chuto há quanto tempo esperam. Já deixei a resposta preparada na aba Tickets.` }
   }
+
   if (/problema|erro|quebr|falha|aberto|resolvido/.test(lower)) {
     const problems = context.clients.flatMap((client) => (client.problems ?? []).map((problem) => ({ client: client.businessName, ...problem })))
-    if (!problems.length) return { reply: 'Nenhum problema nos logs, Bruno. Nem aberto, nem resolvido recente. O Brubar está se comportando.' }
-    return { reply: `O que eu encontrei nos logs, Bruno:\n${problems.map((problem) => `${problem.resolved ? '✅ Resolvido' : '🚨 Aberto'} · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}. ${problem.diagnosis}`).join('\n')}` }
+    if (!problems.length) return { reply: 'Conclusão primeiro: nenhum problema nos logs, nem aberto nem resolvido recente. O Brubar está se comportando.' }
+    const open = problems.filter((problem) => !problem.resolved).sort((a, b) => b.occurrences - a.occurrences)
+    const resolved = problems.filter((problem) => problem.resolved)
+    return { reply: [
+      open.length ? `Conclusão primeiro: ${open.length} problema(s) aberto(s) agora${resolved.length ? `, e ${resolved.length} já resolvido(s) que não contam como aberto` : ''}.` : 'Conclusão primeiro: nenhum problema aberto agora, só resolvido no período.',
+      ...open.map((problem) => `🚨 aberto · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}. ${problem.diagnosis}`),
+      ...resolved.map((problem) => `✅ resolvido · ${problem.client}: ${problem.title} (${problem.occurrences}x)${recency(problem.lastSeen)}`),
+    ].join('\n') }
   }
+
   if (/status|como (estao|esta|vai|vao).*(cliente|conta|clientes|contas)|nosso (unico )?cliente|nossa (unica )?conta|clientes|contas|saude|humor/.test(lower)) {
     if (!context.clients.length) return { reply: 'Nenhuma conta ativa no momento, Bruno. Quando o primeiro cliente entrar, eu passo a vigiar ele dia e noite.' }
     const lines = context.clients.map((client) => `• ${client.businessName}: ${client.headline}${client.vigilance.length ? ` Vigilância: ${client.vigilance.join('; ')}.` : ''}`)
@@ -535,7 +1241,10 @@ function doutorReplyInner(message: string, context: DoutorContext, memories: Dou
     return { reply: 'Sou uma inteligência do Brubar, Bruno: conhecimento do sistema, memória que você aprova e personalidade do Décimo Doutor. Não sou humano, mas levo seu negócio a sério como se fosse meu.' }
   }
   for (const entry of KNOWLEDGE) {
-    if (entry.match.test(lower) || entry.match.test(text.toLowerCase())) return { reply: entry.answer }
+    if (entry.match.test(lower) || entry.match.test(text.toLowerCase())) {
+      const answers = Array.isArray(entry.answer) ? entry.answer : [entry.answer]
+      return { reply: pickDoutorVariant(answers, variant, history) }
+    }
   }
 
   // Assunto interno nunca pesquisa: cliente, conta, sistema e Brubar ele conhece.
@@ -580,11 +1289,11 @@ export function assessWritingStyle(text: string, baseline: WritingStyle | null):
   return { suspicious, nextBaseline: { samples, avgWords: mix(baseline.avgWords, f.words), slangRate: mix(baseline.slangRate, f.slangRate), accentRate: mix(baseline.accentRate, f.accentRate) } }
 }
 
-export function doutorReply(message: string, context: DoutorContext, memories: DoutorMemory[], variant = 0): { reply: string; learn?: string; forget?: boolean; dismissAlerts?: boolean; searchQuery?: string } {
+export function doutorReply(message: string, context: DoutorContext, memories: DoutorMemory[], variant = 0, history: DoutorTurn[] = []): { reply: string; learn?: string; forget?: boolean; dismissAlerts?: boolean; searchQuery?: string } {
   if (/nao sou o bruno|não sou o bruno|sou outra pessoa|meu nome nao e bruno|sou o funcionario|sou a funcionaria/i.test(message)) {
     return { reply: 'Então para por aqui: esta sala é exclusiva do Bruno, dono do Brubar. Não passo dado de cliente, log nem alerta pra outra pessoa. Se você é da equipe, seu acesso é o do seu cargo no CRM, com suas telas próprias.' }
   }
-  const result = doutorReplyInner(message, context, memories)
+  const result = doutorReplyInner(message, context, memories, variant, history)
   // Ele sabe com quem fala: sem chamar pelo nome toda hora.
   let reply = result.reply
     .replace(/, Bruno(?=[.!?:;])/g, '')
@@ -595,7 +1304,7 @@ export function doutorReply(message: string, context: DoutorContext, memories: D
   // Trava de tema: ele sabe o que está respondendo.
   const topic = message.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
   const topics: [RegExp, string, string][] = [
-    [/proativ|sem eu pedir|sozinho|automatic/, 'proativ', 'Sobre proatividade: ajo sem você pedir, relato, alerta e notificação.'],
+    [/proativ|sem eu pedir|sozinho|automatic/, 'prepar', 'Sobre proatividade: ajo sem você pedir, relato, alerta e notificação.'],
     [/reativ|so responde|espera eu/, 'reativ', 'Não sou só reativo: vigio e aviso antes de você perguntar.'],
     [/backup/, 'backup', 'Sobre backup: cópia criptografada das contas, com teste de restauração.'],
     [/pix/, 'pix', 'Sobre Pix: QR no caixa do operador, confirmação manual por enquanto.'],
@@ -604,7 +1313,7 @@ export function doutorReply(message: string, context: DoutorContext, memories: D
     [/estoque|ficha tecnica/, 'estoque', 'Sobre estoque: ficha técnica baixa o insumo a cada venda.'],
     [/ticket|suporte/, 'ticket', 'Sobre ticket: leio, cruzo com logs e deixo a resposta preparada.'],
     [/vendedor|venda/, 'vend', 'Sobre venda: funil de leads, ranking e tendência no CRM.'],
-    [/funcionario|equipe|cargo/, 'funcion', 'Sobre equipe: cada cargo vê só o que é dele, eu notifico.'],
+    [/funcionario|equipe|cargo/, 'equipe', 'Sobre equipe: cada cargo vê só o que é dele, eu notifico.'],
     [/memoria|lembra/, 'memoria', 'Sobre memória: só guardo o que você ensina e aprova.'],
     [/seguranca|senha|mfa/, 'seguranca', 'Sobre segurança: MFA no mestre, banco isolado por cliente.'],
     [/preco|plano|mensalidade/, 'plano', 'Sobre planos: Essencial, Pro e Premium, sem taxa escondida.'],
@@ -617,15 +1326,27 @@ export function doutorReply(message: string, context: DoutorContext, memories: D
       break
     }
   }
-  // Variação de forma: mesmo conteúdo, jeito diferente de falar.
-  const openings = ['', 'Olha só: ', 'Allons-y! ', 'Direto ao ponto: ', 'Boa pergunta. ', 'Vamos lá: ']
-  const closings = ['', ' Brilhante!', ' Qualquer coisa, estou de guarda.', ' É isso.', ' Seguimos.', ' Conta comigo.']
-  const v = Math.abs(variant) % openings.length
-  if (v > 0 && reply.length < 600 && !reply.includes('\n')) {
-    const opening = openings[v]
-    reply = opening + (opening.endsWith(': ') ? reply.charAt(0).toLowerCase() + reply.slice(1) : reply)
-    if (!/[.!?]$/.test(reply)) reply += '.'
-    if (!reply.includes(closings[v].trim())) reply += closings[v]
+  // Variação de forma: mesmo fato, mesmo número, jeito diferente de falar.
+  // Abertura de conclusão, abertura livre e fechamento variam por intenção e
+  // não repetem a abertura/fechamento da resposta anterior na conversa.
+  if (!result.searchQuery) {
+    const leadMatch = reply.match(/^(Conclusão primeiro|Direto ao ponto|Olha o essencial|Sem rodeio|O principal é isto|Ponto central|Antes de tudo|Resumo da ópera|Indo ao que importa|Fato primeiro)[:,]\s*/)
+    if (leadMatch) {
+      const lead = pickDoutorVariant(CONCLUSION_LEADS, variant, history)
+      reply = lead + ' ' + reply.slice(leadMatch[0].length)
+    } else if (reply.length < 700 && !reply.includes('\n') && variant !== 0) {
+      const openings = ['Olha só: ', 'Allons-y! ', 'Boa pergunta. ', 'Vamos lá: ', 'Então: ', 'Pois bem: ', 'Escuta: ', 'Beleza, vamos por partes: ']
+      const opening = pickDoutorVariant(openings, variant, history)
+      reply = opening + (opening.endsWith(': ') ? reply.charAt(0).toLowerCase() + reply.slice(1) : reply)
+    }
+    const needsAction = /risco (alto|medio)|próximo passo|aguardando|problema\(s\) aberto/.test(reply)
+    const isCalm = /limpo|saudável|nenhum problema|nenhuma conta|tudo sob controle|ninguém pegando fogo|nenhuma conta em chamas/.test(reply)
+    const closingPool = needsAction && !isCalm ? ACTION_CLOSINGS : isCalm ? CALM_CLOSINGS : GENERAL_CLOSINGS
+    const closing = pickDoutorVariant(closingPool, variant + 3, history)
+    if (!normalizeDoutorText(reply).includes(normalizeDoutorText(closing).replace(/\.$/, ''))) {
+      if (!/[.!?]$/.test(reply.trim())) reply += '.'
+      reply += reply.includes('\n') ? `\n${closing}` : ` ${closing}`
+    }
   }
   return { ...result, reply }
 }

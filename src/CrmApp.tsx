@@ -6,7 +6,7 @@ import { SUBSCRIPTION_PLANS } from './domain/subscription-plans'
 import { buildClientHealthAlerts, filterSystemLogs, summarizeBackups, summarizeSystemLogs, type BackupRun } from './domain/crm-health'
 import { diagnoseClientLogs } from './domain/doutor'
 import { analyzeVigilance, draftTicketReply } from './domain/doutor-vigilancia'
-import { doutorReply, assessWritingStyle, type DoutorMemory, type WritingStyle } from './domain/doutor-chat'
+import { doutorReply, doutorBriefingReport, assessWritingStyle, type DoutorMemory, type WritingStyle } from './domain/doutor-chat'
 import './crm.css'
 import './crm-lifecycle.css'
 import './crm-workspace.css'
@@ -177,7 +177,7 @@ export default function CrmApp() {
   const [backupLoaded, setBackupLoaded] = useState(false)
   const [logLevel, setLogLevel] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL')
   const [logSearch, setLogSearch] = useState('')
-  const [doutorTickets, setDoutorTickets] = useState<{ id: string; subject: string; status: string; tenant: { businessName: string; contactName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]>([])
+  const [doutorTickets, setDoutorTickets] = useState<{ id: string; subject: string; status: string; createdAt?: string; tenant: { businessName: string; contactName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]>([])
   const [doutorAudit, setDoutorAudit] = useState<Record<string, TenantAuditEvent[]>>({})
 
   const planOptions = (plans.length ? plans.filter((plan) => plan.active).map((plan) => ({
@@ -1243,6 +1243,13 @@ function DoutorFloating({ token, tenants, systemLogs, tickets, audit, onOpen }: 
       void request('/api/crm/doutor/notify', token, { method: 'POST', body: JSON.stringify({ title, message, roles, dedupeKey }) }).catch(() => undefined)
     }
     for (const { tenant, finding } of openFindings) notify(`🩺 Doutor: ${finding.title}`, `${tenant.businessName}: ${finding.diagnosis}`, ['SUPPORT', 'OPERATIONS'], `erro:${tenant.id}:${finding.title}:${today}`)
+    // Vigilância proativa dos logs: sinal alto (pico, combinação suspeita)
+    // avisa suporte+operações uma vez por dia, com evidência e sem acusação.
+    for (const tenant of tenants.filter((item) => !item.archivedAt)) {
+      for (const alert of analyzeVigilance(tenant.businessName, systemLogs[tenant.id] ?? [], audit[tenant.id] ?? [], tickets.filter((ticket) => ticket.tenant.businessName === tenant.businessName)).filter((item) => item.severity === 'alta')) {
+        notify(`👁️ Doutor: ${alert.title}`, `${tenant.businessName}: ${alert.evidence} ${alert.recommendation}`, ['SUPPORT', 'OPERATIONS'], `vigilancia:${tenant.id}:${alert.title}:${today}`)
+      }
+    }
     for (const ticket of tickets.filter((item) => item.status === 'OPEN')) notify('🎫 Doutor: ticket aguardando', `${ticket.tenant.businessName} — ${ticket.subject}. Responda pelo painel de Tickets.`, ['SUPPORT'], `ticket:${ticket.tenant.businessName}:${ticket.subject}:${today}`)
     for (const tenant of tenants.filter((item) => !item.archivedAt)) {
       if (tenant.subscriptionStatus === 'PAST_DUE') notify('🩺 Doutor: cliente inadimplente', `${tenant.businessName} está com pagamento atrasado. Acompanhe a carteira.`, ['SALES', 'OPERATIONS'], `inadimplente:${tenant.id}:${today}`)
@@ -1268,7 +1275,7 @@ function DoutorFloating({ token, tenants, systemLogs, tickets, audit, onOpen }: 
   </>
 }
 
-function CrmDoutor({ tenants, systemLogs, tickets, audit, onOpenTickets, onCopy }: { tenants: Tenant[]; systemLogs: Record<string, TenantSystemLog[]>; tickets: { id: string; subject: string; status: string; tenant: { businessName: string; contactName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]; audit: Record<string, TenantAuditEvent[]>; onOpenTickets: () => void; onCopy: (text: string, message: string) => void }) {
+function CrmDoutor({ tenants, systemLogs, tickets, audit, onOpenTickets, onCopy }: { tenants: Tenant[]; systemLogs: Record<string, TenantSystemLog[]>; tickets: { id: string; subject: string; status: string; createdAt?: string; tenant: { businessName: string; contactName: string }; messages: { authorType: string; authorName: string; body: string }[] }[]; audit: Record<string, TenantAuditEvent[]>; onOpenTickets: () => void; onCopy: (text: string, message: string) => void }) {
   const [tab, setTab] = useState<'visao' | 'vigilancia' | 'tickets' | 'chat' | 'memoria' | 'api'>('visao')
   const active = tenants.filter((tenant) => !tenant.archivedAt)
   const reports = active.map((tenant) => ({ tenant, report: diagnoseClientLogs(tenant.businessName, tenant.contactName, systemLogs[tenant.id] ?? []) }))
@@ -1335,7 +1342,7 @@ function CrmDoutor({ tenants, systemLogs, tickets, audit, onOpenTickets, onCopy 
         }) : <p>🎫 Nenhum ticket aguardando. Quando um cliente chamar pelo Brubar, eu preparo a resposta aqui antes de você abrir.</p>)}
         {tab === 'memoria' && <DoutorMemoryGlossary />}
         {tab === 'api' && <DoutorApiTest tenants={active} />}
-        {tab === 'chat' && <DoutorChat onDismissAlerts={dismissCurrentAlerts} context={{ clients: reports.map(({ tenant, report }) => ({ businessName: tenant.businessName, headline: report.headline, openProblems: report.findings.filter((finding) => !finding.resolved).length, vigilance: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts.map((alert) => alert.title) ?? [], vigilanceDetails: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts ?? [], problems: report.findings.map((finding) => ({ title: finding.title, occurrences: finding.occurrences, resolved: finding.resolved, diagnosis: finding.diagnosis, lastSeen: finding.lastSeen })) })), openTickets: waiting.length, ticketSubjects: waiting.map((ticket) => `${ticket.tenant.businessName}: ${ticket.subject}`), sales: { total: active.length, last30Days: active.filter((tenant) => Date.now() - new Date(tenant.createdAt).getTime() < 30 * 86400e3).length, revenueCents: active.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE' || tenant.subscriptionStatus === 'TRIAL').reduce((sum, tenant) => sum + tenant.monthlyAmountCents, 0), latest: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0] ? { businessName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].businessName, createdAt: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].createdAt, soldByName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].soldByName, planName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].planName, subscriptionStatus: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].subscriptionStatus } : undefined, bySeller: Object.entries(active.reduce<Record<string, number>>((acc, tenant) => { if (tenant.soldByName) acc[tenant.soldByName] = (acc[tenant.soldByName] ?? 0) + 1; return acc }, {})).map(([name, sold]) => ({ name, sold })) } }} />}
+        {tab === 'chat' && <DoutorChat onDismissAlerts={dismissCurrentAlerts} context={{ clients: reports.map(({ tenant, report }) => ({ businessName: tenant.businessName, headline: report.headline, openProblems: report.findings.filter((finding) => !finding.resolved).length, vigilance: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts.map((alert) => alert.title) ?? [], vigilanceDetails: vigilance.find((item) => item.tenant.id === tenant.id)?.alerts ?? [], problems: report.findings.map((finding) => ({ title: finding.title, occurrences: finding.occurrences, resolved: finding.resolved, diagnosis: finding.diagnosis, lastSeen: finding.lastSeen })) })), openTickets: waiting.length, ticketSubjects: waiting.map((ticket) => `${ticket.tenant.businessName}: ${ticket.subject}`), tickets: waiting.map((ticket) => ({ businessName: ticket.tenant.businessName, subject: ticket.subject, status: ticket.status, createdAt: ticket.createdAt })), sales: { total: active.length, last30Days: active.filter((tenant) => Date.now() - new Date(tenant.createdAt).getTime() < 30 * 86400e3).length, revenueCents: active.filter((tenant) => tenant.subscriptionStatus === 'ACTIVE' || tenant.subscriptionStatus === 'TRIAL').reduce((sum, tenant) => sum + tenant.monthlyAmountCents, 0), latest: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0] ? { businessName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].businessName, createdAt: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].createdAt, soldByName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].soldByName, planName: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].planName, subscriptionStatus: [...active].sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0].subscriptionStatus } : undefined, bySeller: Object.entries(active.reduce<Record<string, number>>((acc, tenant) => { if (tenant.soldByName) acc[tenant.soldByName] = (acc[tenant.soldByName] ?? 0) + 1; return acc }, {})).map(([name, sold]) => ({ name, sold })) } }} />}
       </div>
     </div>
   </section>
@@ -1433,11 +1440,10 @@ function DoutorApiTest({ tenants }: { tenants: Tenant[] }) {
 function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/doutor-chat').DoutorContext; onDismissAlerts: () => void }) {
   type Msg = { from: 'bruno' | 'doutor'; text: string; searchQuery?: string }
   type Conv = { id: string; title: string; at: string; messages: Msg[] }
-  const report = (() => {
-    const openProblems = context.clients.reduce((total, client) => total + client.openProblems, 0)
-    const alerts = context.clients.reduce((total, client) => total + client.vigilance.length, 0)
-    return openProblems ? `Antes de você perguntar: tem ${openProblems} problema(s) aberto(s) precisando de você. Pergunta "qual o problema?" que eu detalho.` : alerts ? `De olho aberto: vi ${alerts} sinal(is) na vigilância. Pergunta "qual é o alerta?" que eu te mostro.` : context.openTickets ? `Tem ${context.openTickets} ticket(s) aguardando e já preparei a resposta na aba Tickets.` : 'Allons-y! Relato proativo: nenhum problema aberto, nenhum alerta, nenhum ticket aguardando. O Brubar está saudável e eu estou de guarda.'
-  })()
+  // Abertura proativa: ele já chega com o que preparou sem o Bruno pedir
+  // (rascunho de ticket, prompt de correção, alerta priorizado), tudo como
+  // preparado pra aprovação — nada enviado nem executado sozinho.
+  const report = doutorBriefingReport(context, Number(localStorage.getItem('brubar-doutor-variante') ?? '0'))
   const [conversations, setConversations] = useState<Conv[]>(() => { try { return JSON.parse(localStorage.getItem('brubar-doutor-conversas') ?? '[]') } catch { return [] } })
   const [activeId, setActiveId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
@@ -1461,7 +1467,9 @@ function DoutorChat({ context, onDismissAlerts }: { context: import('./domain/do
     localStorage.setItem('brubar-doutor-estilo', JSON.stringify(style.nextBaseline))
     const variant = Number(localStorage.getItem('brubar-doutor-variante') ?? '0') + 1
     localStorage.setItem('brubar-doutor-variante', String(variant))
-    const result = doutorReply(text, context, stored.filter((memory) => memory.status === 'approved'), variant)
+    // Histórico da conversa ativa: é o que permite "e ele?", "e o outro?"
+    // e "resolveu esse?" apontarem pro cliente certo, sem chutar referência.
+    const result = doutorReply(text, context, stored.filter((memory) => memory.status === 'approved'), variant, active?.messages ?? [])
     if (style.suspicious) result.reply = 'Espera. Sua forma de escrever mudou bastante do padrão que eu conheço. É você mesmo? Se for outra pessoa usando esta conta, saiba que esta sala é exclusiva do dono do Brubar e eu registro o alerta.\n\n' + result.reply
     if (result.learn) localStorage.setItem('brubar-doutor-memoria', JSON.stringify([...stored, { fact: result.learn, learnedAt: new Date().toISOString(), status: 'pending' }]))
     if (result.forget) localStorage.removeItem('brubar-doutor-memoria')

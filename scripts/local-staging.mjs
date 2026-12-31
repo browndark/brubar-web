@@ -133,6 +133,9 @@ if (regression) {
       if (spawnSync('docker', ['exec', containerId, 'pg_isready', '-h', '127.0.0.1', '-U', 'brubar_staging']).status === 0) break
       await delay(500)
     }
+    // Migrations do CRM concedem GRANT a brubar_master (role restrita criada
+    // manualmente no Neon); no banco descartável ela precisa existir antes.
+    if (psql("SELECT 1 FROM pg_roles WHERE rolname = 'brubar_master'") !== '1') psql("CREATE ROLE brubar_master LOGIN PASSWORD 'local-master-only'")
     await initialize()
     api = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], { env: environment, stdio: ['ignore','ignore','inherit'] })
     for (let attempt = 0; attempt < 50; attempt++) {
