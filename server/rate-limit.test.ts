@@ -20,6 +20,16 @@ describe('InMemoryRateLimiter', () => {
     expect(limiter.check('crm-login:test', 1, 10_000)).toMatchObject({ allowed: true, remaining: 0 })
   })
 
+  it('prunes expired keys instead of growing forever with rotating emails', () => {
+    let now = 1_000
+    const limiter = new InMemoryRateLimiter(() => now)
+    for (let i = 0; i < 10_001; i += 1) limiter.check(`equipe-login:t:user${i}@bar.com:1.2.3.4`, 10, 60_000)
+    expect(limiter.size).toBe(10_001)
+    now += 60_001
+    limiter.check('equipe-login:t:novo@bar.com:1.2.3.4', 10, 60_000)
+    expect(limiter.size).toBe(1)
+  })
+
   it('isolates rate-limit counters by key', () => {
     const limiter = new InMemoryRateLimiter(() => 1_000)
     limiter.check('tenant-login:a', 1, 60_000)

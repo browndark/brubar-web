@@ -1,6 +1,6 @@
 import react from '@vitejs/plugin-react'
 import { releaseRevision, validateStageOrigin } from './server/release.ts'
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import { VitePWA } from 'vite-plugin-pwa'
 
 const basePath = process.env.VITE_BASE_PATH ?? '/'
@@ -11,6 +11,7 @@ if (process.env.BRUBAR_STAGE === 'staging') {
 
 // https://vite.dev/config/
 export default defineConfig({
+  test: { exclude: ['**/node_modules/**', '**/dist/**', 'backup-*/**'] },
   build: {
     rolldownOptions: {
       plugins: [{

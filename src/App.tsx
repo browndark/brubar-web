@@ -13,8 +13,10 @@ import { evaluateCoupon, normalizeCouponCode, registerCouponUse, type CustomerCo
 import { applyRedemption, earnPoints, normalizePhone, redeemDiscount, type LoyaltyAccount } from './domain/loyalty'
 import { addStock, applySaleToInventory, type InventoryItem, type ProductRecipe } from './domain/inventory'
 import { db, enqueueSync, type AdminUser, type AppearanceSettings, type Employee, type Establishment, type FinancialLedger, type Order, type Payment, type PaymentMethod, type Product, type ProductionStatus, type RetentionPolicy, type SyncQueueItem, type TableStatus, type VenueTable } from './db'
-import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
+import { authenticateTenant, cacheEntitlements, changeTemporaryPassword, confirmTenantMfa, getCachedEntitlements, getTenantCsrfToken, hasRestrictedSubscription, hasTenantSession, isSyncConfigured, logoutTenant, requestPasswordReset, synchronize, tenantAccountRequest, type TenantMfaChallenge, type TenantPasswordChangeChallenge } from './sync'
 import SupportTickets from './SupportTickets'
+import { EquipeApp } from './EquipeApp'
+import { resolveEquipeAccess } from './domain/equipe-acesso'
 import { getLanguage, getLocale, initI18n, setLanguage, type AppLanguage } from './i18n'
 import { formatSystemLogs, installSystemLogCapture, logEvent, startSystemLogUpload, SYSTEM_LOG_RETENTION_DAYS } from './system-log'
 import './App.css'
@@ -28,7 +30,7 @@ import './customer-account.css'
 
 initI18n()
 
-type View = 'tables' | 'orders' | 'menu' | 'kitchen' | 'history' | 'support' | 'profile' | 'settings'
+type View = 'tables' | 'orders' | 'menu' | 'kitchen' | 'history' | 'equipe' | 'support' | 'profile' | 'settings'
 type AccountProfile = {
   tenant: {
     businessName: string
@@ -151,6 +153,7 @@ const featureLabels: Record<string, string> = {
   inventory: 'Controle de estoque',
   advanced_reports: 'Relatórios avançados',
   team_permissions: 'Gestão de funcionários e permissões',
+  brubar_equipe: 'Brubar Equipe: cargos, permissões, ponto e escalas',
 }
 
 function storedUser(): AdminUser | undefined {
@@ -948,11 +951,22 @@ function App() {
     || cachedEntitlements?.features.team_permissions === 'AVAILABLE'
     || accountProfile?.tenant.planName === 'Pro'
     || accountProfile?.tenant.planName === 'Premium'
+  // Brubar Equipe: feature FUTURE/desligada por padrão. Sem status conhecido
+  // dos entitlements, assume FUTURE; a tela bloqueia (upgrade/em breve), sem
+  // requisição, até o backend e a homologação liberarem. Liberada (Premium +
+  // AVAILABLE), a própria tela sonda a sessão e carrega /api/equipe/*. 
+  const equipePlanName = accountProfile?.tenant.planName ?? null
+  const equipeFeatureStatus = accountProfile?.entitlements.features.brubar_equipe
+    ?? cachedEntitlements?.features.brubar_equipe
+    ?? accountProfile?.tenant.plan?.features.find((feature) => feature.key === 'brubar_equipe')?.status
+    ?? 'FUTURE'
+  const equipeAccess = resolveEquipeAccess(equipePlanName, equipeFeatureStatus)
+  const equipeBadge = equipeAccess === 'upgrade' ? 'Premium' : equipeAccess === 'em_breve' ? 'Em breve' : equipeAccess === 'indisponivel' ? 'Indisponível' : null
   const employees = (establishment.appearance?.employees ?? []).filter((employee) => employee.active)
   return <div className={`app-shell theme-${establishment.appearance?.theme ?? 'light'} contrast-${establishment.appearance?.contrast ?? 'standard'}`} style={{ '--ui-brightness': `${Math.min(100, Math.max(50, establishment.appearance?.brightness ?? 100)) / 100}` } as CSSProperties}>
-    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
+    <Sidebar view={view} setView={setView} establishment={establishment} user={authenticatedUser} activeOrders={activeOrders.length} supportAvailable={isSyncConfigured() && hasSyncSession && !supportMode} profileAvailable={profileAvailable} kitchenAvailable={kitchenAvailable} historyAvailable={historyAvailable} equipeBadge={equipeBadge} onLockedFeature={(feature) => setUpgradeFeatureModal({ feature, name: featureLabels[feature] ?? feature })} restricted={subscriptionRestricted} onLogout={() => { logoutTenant(); localStorage.removeItem(authUserKey); setAuthenticatedUser(undefined); setHasSyncSession(false); setSubscriptionRestricted(false); setView('tables') }} />
     <main className="main-content">
-      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}{blockedSyncCount > 0 && <strong className="sync-pending-count sync-blocked">{blockedSyncCount} bloqueada(s)</strong>}{conflictCount > 0 && <button type="button" className="sync-pending-count sync-conflict sync-recovery-button" onClick={() => void resolveLocalConflicts()}>{conflictCount} conflito(s) · manter local</button>}</div>
+      <header className="topbar"><div><p className="eyebrow">OPERAÇÃO DE HOJE</p><h1>{view === 'tables' ? 'Mesas' : view === 'orders' ? 'Pedidos' : view === 'menu' ? 'Cardápio' : view === 'kitchen' ? 'Cozinha' : view === 'history' ? 'Histórico' : view === 'equipe' ? 'Equipe' : view === 'support' ? 'Suporte' : view === 'profile' ? 'Minha assinatura' : 'Configurações'}</h1></div><div className="top-actions"><div className={`connection sync-${syncState}`}><span>{syncState === 'syncing' ? 'Sincronizando...' : syncState === 'synced' ? 'Sincronizado' : <><WifiOff size={15} /> {isSyncConfigured() ? 'Offline' : 'Local'} <span>•</span> Dados locais</>}</span>{pendingSyncCount > 0 && <strong className="sync-pending-count">{pendingSyncCount} pendente(s)</strong>}{blockedSyncCount > 0 && <strong className="sync-pending-count sync-blocked">{blockedSyncCount} bloqueada(s)</strong>}{conflictCount > 0 && <button type="button" className="sync-pending-count sync-conflict sync-recovery-button" onClick={() => void resolveLocalConflicts()}>{conflictCount} conflito(s) · manter local</button>}</div>
         {profileAvailable && <div className="notification-control">
           <button type="button" className="notification-trigger" aria-label={`Notificações${unreadNotifications ? `: ${unreadNotifications} não lidas` : ''}`} aria-expanded={notificationPanelOpen} onClick={toggleNotificationPanel}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</button>
           {notificationPanelOpen && <section className="notification-panel" aria-label="Central de notificações">
@@ -973,6 +987,7 @@ function App() {
       {view === 'menu' && <MenuView products={products} categories={menuCategories} query={query} onQuery={setQuery} onNew={(category) => { setEditingProduct(undefined); setNewProductCategory(category); setProductFormOpen(true) }} onEdit={(product) => { setEditingProduct(product); setProductFormOpen(true) }} onToggle={toggleProduct} onAddCategory={(name) => void addMenuCategory(name)} onRenameCategory={(current, next) => void renameMenuCategory(current, next)} onDeleteCategory={(category) => void deleteMenuCategory(category)} onMoveCategory={(category, direction) => void moveMenuCategory(category, direction)} />}
       {kitchenAvailable && view === 'kitchen' && <KitchenView orders={activeOrders} tables={tables} onStatus={updateProduction} onArchive={archiveKitchenOrder} />}
       {historyAvailable && view === 'history' && <HistoryView establishment={establishment} orders={orders} tables={tables} payments={payments} advancedReportsAvailable={advancedReportsAvailable} onLockedFeature={() => setUpgradeFeatureModal({ feature: 'advanced_reports', name: featureLabels.advanced_reports ?? 'Relatórios avançados' })} />}
+      {view === 'equipe' && <EquipeApp planName={equipePlanName} featureStatus={equipeFeatureStatus} tenantSlug={localStorage.getItem('brubar-public-slug') ?? undefined} hostCsrfToken={getTenantCsrfToken} onUpgrade={() => setView('profile')} />}
       {view === 'support' && <SupportTickets />}
       {view === 'profile' && profileAvailable && <SubscriptionProfile profile={accountProfile} busy={profileBusy} error={notificationError} onPlanChange={(planName) => void requestPlanUpgrade(planName)} onCancel={(reason) => void requestCancellation(reason)} />}
       {view === 'settings' && <SettingsViewBase key={JSON.stringify(establishment.appearance)} products={products} establishment={establishment} teamAvailable={teamAvailable} onSubmit={saveSettings} onClearCache={() => void clearAppCache()} onResetData={() => void resetLocalData()} onRetrySync={() => void retryPendingSync()} />}
@@ -1010,7 +1025,7 @@ function App() {
 
 const SettingsViewBase = SettingsView
 
-function Sidebar({ view, setView, establishment, user, activeOrders, supportAvailable, profileAvailable, kitchenAvailable, historyAvailable, onLockedFeature, restricted, onLogout }: { view: View; setView: (view: View) => void; establishment: Establishment; user: AdminUser; activeOrders: number; supportAvailable: boolean; profileAvailable: boolean; kitchenAvailable: boolean; historyAvailable: boolean; onLockedFeature: (feature: string) => void; restricted: boolean; onLogout: () => void }) {
+function Sidebar({ view, setView, establishment, user, activeOrders, supportAvailable, profileAvailable, kitchenAvailable, historyAvailable, equipeBadge, onLockedFeature, restricted, onLogout }: { view: View; setView: (view: View) => void; establishment: Establishment; user: AdminUser; activeOrders: number; supportAvailable: boolean; profileAvailable: boolean; kitchenAvailable: boolean; historyAvailable: boolean; equipeBadge: string | null; onLockedFeature: (feature: string) => void; restricted: boolean; onLogout: () => void }) {
   const item = (target: View, label: string, icon: ReactNode, count?: number) => <button className={`nav-item ${view === target ? 'active' : ''}`} onClick={() => setView(target)}>{icon} {label}{count ? <span className="nav-count">{count}</span> : null}</button>
   return <aside className="sidebar">
     <div className="brand"><span className="brand-mark">B</span><span>BRU<span>BAR!</span></span></div>
@@ -1026,6 +1041,7 @@ function Sidebar({ view, setView, establishment, user, activeOrders, supportAvai
         {historyAvailable
           ? item('history', 'Histórico', <History size={19} />)
           : <button className="nav-item nav-item-premium" type="button" onClick={() => onLockedFeature('sales_reports')}><History size={19} /> Histórico <span className="premium-lock">Plano</span></button>}
+        <button className={`nav-item ${view === 'equipe' ? 'active' : ''} ${equipeBadge ? 'nav-item-premium' : ''}`} type="button" onClick={() => setView('equipe')}><Users size={19} /> Equipe{equipeBadge ? <span className="premium-lock">{equipeBadge}</span> : null}</button>
       </>}
       {restricted && historyAvailable && item('history', 'Histórico', <History size={19} />)}
       {supportAvailable && item('support', 'Suporte', <MessageCircle size={19} />)}

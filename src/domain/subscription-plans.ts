@@ -49,6 +49,7 @@ export const SUBSCRIPTION_PLANS = [
       { key: 'coupons', name: 'Cupons promocionais', status: 'AVAILABLE' },
       { key: 'inventory', name: 'Controle de estoque', status: 'AVAILABLE' },
       { key: 'advanced_reports', name: 'Relatórios avançados', status: 'AVAILABLE' },
+      { key: 'brubar_equipe', name: 'Brubar Equipe: cargos, permissões, ponto e escalas', status: 'FUTURE' },
       { key: 'priority_support', name: 'Suporte prioritário', status: 'AVAILABLE' },
     ],
   },

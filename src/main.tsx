@@ -4,7 +4,9 @@ import './index.css'
 import DemoApp from './DemoApp.tsx'
 
 const pathname = window.location.pathname.replace(/\/+$/, '') || '/'
-document.title = pathname.startsWith('/crm') ? 'Brubar CRM' : 'Brubar'
+document.title = pathname.startsWith('/crm') ? 'Brubar CRM'
+  : pathname === '/equipe' || pathname.startsWith('/equipe/') ? 'Brubar Equipe'
+  : 'Brubar'
 
 const root = createRoot(document.getElementById('root')!)
 if (pathname === '/demo' || window.location.hash.startsWith('#demo')) {

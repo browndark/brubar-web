@@ -21,6 +21,12 @@ import { syncPlanFeatures } from '../src/domain/subscription-plans.ts'
 import { InMemoryRateLimiter } from './rate-limit.ts'
 import { base32Encode, verifyTotp } from './totp.ts'
 import { MFA_SETUP_TOKEN_KIND, MFA_VERIFY_TOKEN_KIND, databaseFingerprint, hasForeignTenantData, isMfaEnrollmentOpen } from './p0-security.ts'
+import { SYSTEM_ROLES } from '../src/domain/equipe.ts'
+import {
+  equipeAllowFutureFromEnv, equipeFeatureGate, registerEquipeRoutes,
+  type EquipeTenantContext,
+} from './equipe-routes.ts'
+import { PrismaEquipeRepository, type EquipePrismaClient } from './equipe-prisma-repository.ts'
 
 const centralUrl = process.env.DATABASE_URL ?? ''
 const prisma = new PrismaClient({ datasourceUrl: isNeon(centralUrl) ? neonUrl(centralUrl, true) : centralUrl })
@@ -460,6 +466,7 @@ function isAllowedSubscriptionTransition(from: string, to: string) {
 }
 
 type TenantEntitlements = {
+  planName: string
   maxUsers: number
   features: Record<string, 'AVAILABLE' | 'FUTURE' | 'DISABLED'>
   premiumFeatures: string[]
@@ -474,6 +481,7 @@ async function resolveTenantEntitlements(tenant: { planId: string | null; planNa
     features[feature.key] = feature.status
   }
   return {
+    planName: plan?.name ?? tenant.planName,
     maxUsers: plan?.maxUsers ?? fallbackPlanMaxUsers(tenant.planName),
     features,
     premiumFeatures: Object.entries(features)
@@ -912,6 +920,11 @@ app.addHook('preHandler', async (request, reply) => {
     .find(Boolean)
   if (!cookieToken) return
   const exempt = [
+    // /api/equipe valida CSRF na própria rota para os dois cookies
+    // (funcionário e bootstrap do dono); o hook global exigiria o CSRF
+    // da loja e quebraria login/aceite/mutação do funcionário no mesmo
+    // navegador em que o dono já entrou.
+    '/api/equipe/',
     '/api/crm/login',
     // MFA challenge endpoints authenticate with the mfaToken in the body,
     // before any CRM cookie exists; a shop cookie in the same browser must
@@ -3554,6 +3567,166 @@ async function authenticatedTenantAccount(request: Parameters<typeof bearerClaim
   return tenant
 }
 
+// ---------------------------------------------------------------------------
+// Brubar Equipe (Premium) — rotas registradas, feature DESLIGADA.
+// brubar_equipe continua FUTURE no catálogo: o gate de equipe-routes.ts
+// bloqueia toda rota em produção (nem BRUBAR_EQUIPE_ALLOW_FUTURE abre) e
+// fora de produção só abre Premium com a flag explícita de homologação.
+// Nenhuma migration é aplicada por este registro: o client do tenant só é
+// resolvido (e ensureTenantDatabaseMigrated só roda) depois que o gate
+// libera, dentro do repositório. Aplicar a migration das tabelas Equipe
+// continua sendo decisão/deploy aprovado pelo Bruno.
+// ---------------------------------------------------------------------------
+
+const EQUIPE_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+const equipeRepository = new PrismaEquipeRepository({
+  resolveClient: async (tenantId) => {
+    const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } })
+    if (!tenant || tenant.archivedAt || tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) {
+      throw new Error('Banco do estabelecimento indisponível para o Brubar Equipe.')
+    }
+    await ensureTenantDatabaseMigrated(tenant.id, tenant.encryptedDatabaseUrl)
+    const entry = tenantDatabaseUrl(tenant.id, tenant.encryptedDatabaseUrl)
+    return {
+      // Fronteira de tipos: o repositório usa interface estrutural mínima
+      // sobre os delegates Equipe* do PrismaClient do tenant.
+      client: entry.client as unknown as EquipePrismaClient,
+      release: () => releaseTenantClient(tenant.id),
+    }
+  },
+})
+
+async function equipeContextForTenant(tenant: {
+  id: string; planId: string | null; planName: string
+  subscriptionStatus: string; trialEndsAt: Date | null; nextDueAt: Date | null
+}): Promise<EquipeTenantContext> {
+  const entitlements = await resolveTenantEntitlements(tenant)
+  return {
+    tenantId: tenant.id,
+    planName: entitlements.planName,
+    featureStatus: entitlements.features.brubar_equipe ?? null,
+    subscriptionActive: hasActiveSubscription(tenant),
+  }
+}
+
+async function equipeTenantById(tenantId: string) {
+  const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } })
+  if (!tenant || tenant.archivedAt || tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) {
+    return undefined
+  }
+  return tenant
+}
+
+/** Sessão da loja (dono), nunca sessão de suporte do CRM. */
+async function equipeShopSession(request: Parameters<typeof bearerClaims>[0]) {
+  const claims = bearerClaims(request)
+  if (claims?.kind !== TENANT_TOKEN_KIND || !claims.tenantId || claims.authVersion === undefined) {
+    return undefined
+  }
+  if (await isSessionRevoked(claims)) return undefined
+  const tenant = await equipeTenantById(claims.tenantId)
+  if (!tenant || tenant.authVersion !== claims.authVersion) return undefined
+  return { claims, tenant }
+}
+
+let equipeDummyPasswordHash: Promise<string> | undefined
+function dummyPasswordHash() {
+  // Comparação dummy: e-mail inexistente/inativo gasta o mesmo scrypt.
+  equipeDummyPasswordHash ??= hashPassword(randomBytes(24).toString('hex'))
+  return equipeDummyPasswordHash
+}
+
+function equipeInviteTokenHash(token: string) {
+  return createHmac('sha256', tokenSecret).update(`equipe-invite:${token}`).digest('hex')
+}
+
+registerEquipeRoutes(app, {
+  tokenSecret,
+  repository: equipeRepository,
+  allowFutureFeature: equipeAllowFutureFromEnv(),
+  // Mesma lista do CORS: login/aceite públicos aceitam a origem web
+  // configurada mesmo com a API em outro domínio.
+  publicAllowedOrigins: allowedOrigins?.length ? allowedOrigins : ['http://localhost:5173'],
+  resolveTenantContext: async (request, employeeClaims) => {
+    if (employeeClaims) {
+      const tenant = await equipeTenantById(employeeClaims.tenantId)
+      return tenant ? equipeContextForTenant(tenant) : null
+    }
+    const session = await equipeShopSession(request)
+    return session ? equipeContextForTenant(session.tenant) : null
+  },
+  resolveTenantForLogin: async (identifier) => {
+    const tenant = await prisma.tenant.findUnique({ where: { publicSlug: identifier } })
+    if (!tenant || tenant.archivedAt || tenant.databaseStatus !== 'ACTIVE' || !tenant.encryptedDatabaseUrl) {
+      return null
+    }
+    return equipeContextForTenant(tenant)
+  },
+  resolveBootstrapOwner: async (request, context) => {
+    const session = await equipeShopSession(request)
+    if (!session || session.tenant.id !== context.tenantId) return null
+    // Mutação autenticada pelo cookie da loja exige CSRF (o cookie tem
+    // Path=/ e também chega em /api/equipe). Bearer dispensa, como no
+    // restante da API.
+    const mutating = request.method !== 'GET' && request.method !== 'HEAD'
+    if (mutating && !request.headers.authorization && !isValidCookieCsrf(request, session.claims)) {
+      return null
+    }
+    const ownerRole = SYSTEM_ROLES.find((role) => role.id === 'owner')!
+    return {
+      employeeId: `owner:${session.tenant.id}`,
+      role: { ...ownerRole, permissions: [...ownerRole.permissions] },
+      active: true,
+    }
+  },
+  verifyEmployeeCredentials: async (context, email, password) => {
+    const credential = await equipeRepository.findCredentialByEmail(context.tenantId, email)
+    const stored = credential?.passwordHash ?? await dummyPasswordHash()
+    const passwordOk = await verifyPassword(password, stored)
+    if (!credential || !credential.passwordHash
+      || credential.status !== 'active' || !passwordOk) return null
+    await equipeRepository.touchEmployeeLogin(context.tenantId, credential.employeeId, new Date())
+      .catch((error: unknown) => app.log.error(
+        { errorName: error instanceof Error ? error.name : 'UnknownError' },
+        'Equipe last-login update failed',
+      ))
+    return { employeeId: credential.employeeId, sessionVersion: credential.sessionVersion }
+  },
+  issueEmployeeInvite: async (context, employee, actorEmployeeId) => {
+    const inviteToken = randomBytes(32).toString('base64url')
+    const inviteExpiresAt = new Date(Date.now() + EQUIPE_INVITE_TTL_MS)
+    const issued = await equipeRepository.issueInvite(
+      context.tenantId, employee.id, actorEmployeeId,
+      equipeInviteTokenHash(inviteToken), inviteExpiresAt, new Date(),
+    )
+    return issued ? { inviteToken, inviteExpiresAt: inviteExpiresAt.toISOString() } : null
+  },
+  acceptEmployeeInvite: async (context, token, password) => {
+    const accepted = await equipeRepository.acceptInvite(
+      context.tenantId, equipeInviteTokenHash(token),
+      await hashPassword(password), new Date(),
+    )
+    return accepted !== null
+  },
+  changeEmployeePassword: async (context, employee, currentPassword, newPassword) => {
+    const credential = await equipeRepository.findCredentialByEmail(context.tenantId, employee.email)
+    const stored = credential?.passwordHash ?? await dummyPasswordHash()
+    const passwordOk = await verifyPassword(currentPassword, stored)
+    if (!credential || credential.employeeId !== employee.id
+      || !credential.passwordHash || credential.status !== 'active' || !passwordOk) return false
+    return equipeRepository.changePassword(
+      context.tenantId, employee.id, await hashPassword(newPassword), new Date(),
+    )
+  },
+  isSessionRevoked: (claims) => isSessionRevoked({
+    kind: claims.kind, sid: claims.sid, tenantId: claims.tenantId, exp: claims.exp,
+  }),
+  revokeSession: (claims) => revokeSession({
+    kind: claims.kind, sid: claims.sid, tenantId: claims.tenantId, exp: claims.exp,
+  }),
+})
+
 app.get('/api/auth/history', async (request, reply) => {
   const authenticated = await authenticatedTenant(request, reply)
   if (!authenticated) return
@@ -3889,6 +4062,45 @@ app.post('/api/sync/push', async (request, reply) => {
         if (order?.status !== 'PAID' || !order.closedAt || payments.length !== 1 ||
             payments[0].method !== order.paymentMethod || payments[0].amountCents !== order.totalCents) {
           syncConflict('Inconsistent checkout.')
+        }
+      }
+      // Brubar Equipe: comissão da venda paga, na mesma transação e sob
+      // o mesmo advisory lock. Só com o gate aberto (Premium + AVAILABLE,
+      // ou FUTURE em homologação fora de produção); em produção com
+      // FUTURE isto é no-op e o checkout nem toca nas tabelas Equipe.
+      // SAVEPOINT por pedido: qualquer erro da comissão (inclusive
+      // migration ainda não aplicada) reverte só a comissão, nunca a
+      // venda. Atribuição por attendantName único — ver repositório.
+      const equipeGate = equipeFeatureGate({
+        planName: context.entitlements.planName,
+        featureStatus: context.entitlements.features.brubar_equipe ?? null,
+        subscriptionActive: hasActiveSubscription(context.tenant),
+        nodeEnv: process.env.NODE_ENV,
+        allowFutureFeature: equipeAllowFutureFromEnv(),
+      })
+      if (equipeGate.allowed) {
+        for (const orderId of settlements) {
+          const order = await tx.order.findUnique({ where: { id: orderId } })
+          if (!order || order.status !== 'PAID' || !order.closedAt || !order.totalCents) continue
+          await tx.$executeRawUnsafe('SAVEPOINT brubar_equipe_commission')
+          try {
+            await equipeRepository.applyCheckoutCommissionWithClient(
+              tx as unknown as EquipePrismaClient,
+              context.tenant.id,
+              {
+                id: order.id, attendantName: order.attendantName,
+                totalCents: order.totalCents, closedAt: order.closedAt.toISOString(),
+              },
+              new Date().toISOString(),
+            )
+            await tx.$executeRawUnsafe('RELEASE SAVEPOINT brubar_equipe_commission')
+          } catch (error) {
+            await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT brubar_equipe_commission')
+            app.log.error(
+              { tenantId: context.tenant.id, errorName: error instanceof Error ? error.name : 'UnknownError' },
+              'Equipe checkout commission skipped; sale preserved',
+            )
+          }
         }
       }
     }, { timeout: 30000 })

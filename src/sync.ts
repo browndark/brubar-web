@@ -27,6 +27,12 @@ export function setTenantSessionCsrf(token: string) {
   tenantCsrfToken = token
 }
 
+/** CSRF da sessão da loja, para mutações bootstrap do Brubar Equipe. */
+export async function getTenantCsrfToken(): Promise<string | undefined> {
+  await ensureTenantCsrfToken()
+  return tenantCsrfToken || undefined
+}
+
 async function ensureTenantCsrfToken() {
   if (tenantCsrfToken) return
   if (!apiUrl) return

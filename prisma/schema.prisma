@@ -44,6 +44,19 @@ model Establishment {
   reviews           Review[]
   retentionPolicy   RetentionPolicy?
   financialLedger   FinancialLedger[]
+  equipeRoles       EquipeRole[]
+  equipeEmployees   EquipeEmployee[]
+  equipeSessions    EquipeSession[]
+  equipeTimeEntries EquipeTimeEntry[]
+  equipeTimeCorrections EquipeTimeCorrection[]
+  equipeShifts      EquipeShift[]
+  equipeShiftSwaps  EquipeShiftSwap[]
+  equipeTasks       EquipeTask[]
+  equipeAnnouncements EquipeAnnouncement[]
+  equipeAnnouncementReads EquipeAnnouncementRead[]
+  equipeCommissionRules EquipeCommissionRule[]
+  equipeCommissionEntries EquipeCommissionEntry[]
+  equipeAuditEvents EquipeAuditEvent[]
 }
 
 model RetentionPolicy {
@@ -535,4 +548,360 @@ model CrmLeadTask {
 
   @@index([doneAt, dueAt])
   @@index([leadId, doneAt])
+}
+
+// ---------------------------------------------------------------------------
+// Brubar Equipe (Premium) — banco do tenant (estabelecimento), nunca o master.
+// Isolamento: toda tabela carrega establishmentId e toda relação entre
+// tabelas Equipe é FK composta [establishmentId, xId] -> [establishmentId, id],
+// então o Postgres recusa vínculo entre estabelecimentos diferentes.
+// Downgrade do Premium NÃO apaga nada: acesso é bloqueado pelo entitlement
+// no backend e o histórico (ponto, comissão, auditoria) fica preservado.
+// Relações opcionais compostas usam Restrict (nunca SetNull): SetNull numa
+// FK composta tentaria anular establishmentId também.
+// Backend deve gravar pelos campos escalares (establishmentId + xId), não por
+// connect aninhado ambíguo, e revalidar permissão/entitlement em toda rota.
+// ---------------------------------------------------------------------------
+
+model EquipeRole {
+  id              String           @id @default(uuid())
+  establishmentId String
+  name            String
+  // Chaves de src/domain/equipe.ts (PERMISSIONS), sanitizadas no servidor.
+  permissions     String[]
+  isOwner         Boolean          @default(false)
+  // owner/manager/supervisor/waiter/cook/bartender/cashier/assistant quando
+  // cargo de sistema semeado na ativação; nulo em cargo personalizado.
+  systemKey       String?
+  // Cargo em uso/histórico não é apagado: arquiva (delete do domínio vira isto).
+  archivedAt      DateTime?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  establishment   Establishment    @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  employees       EquipeEmployee[]
+  tasksAssigned   EquipeTask[]     @relation("EquipeTaskAssigneeRole")
+  announcementsAudience EquipeAnnouncement[] @relation("EquipeAnnouncementAudienceRole")
+  commissionRulesTarget EquipeCommissionRule[] @relation("EquipeCommissionRuleTargetRole")
+
+  @@unique([establishmentId, name])
+  @@unique([establishmentId, systemKey])
+  @@unique([establishmentId, id])
+  @@index([establishmentId, archivedAt])
+}
+
+model EquipeEmployee {
+  id              String        @id @default(uuid())
+  establishmentId String
+  roleId          String
+  name            String
+  email           String
+  // Nulo enquanto o convite não é aceito. Nunca senha em texto.
+  passwordHash    String?
+  // Só o hash do token de convite; o token cru vai no link e não é gravado.
+  inviteTokenHash String?       @unique
+  inviteExpiresAt DateTime?
+  status          String        @default("invited") // invited | active | inactive
+  dailyHours      Float
+  weeklyHours     Float
+  shiftStart      String // "17:00"
+  shiftEnd        String // "23:00", pode virar a noite
+  breakMinutes    Int           @default(0)
+  daysOfWeek      Int[] // 0=domingo … 6=sábado
+  // Revogação: token/sessão carrega a versão; subir invalida tudo que é antigo.
+  sessionVersion  Int           @default(1)
+  lastLoginAt     DateTime?
+  deactivatedAt   DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  role            EquipeRole    @relation(fields: [establishmentId, roleId], references: [establishmentId, id], onDelete: Restrict)
+  sessions        EquipeSession[]
+  timeEntries     EquipeTimeEntry[]
+  timeCorrections EquipeTimeCorrection[]
+  shifts          EquipeShift[]
+  swapsRequested  EquipeShiftSwap[] @relation("EquipeShiftSwapRequester")
+  swapsTarget     EquipeShiftSwap[] @relation("EquipeShiftSwapTarget")
+  tasksAssigned   EquipeTask[]  @relation("EquipeTaskAssigneeEmployee")
+  announcementsAudience EquipeAnnouncement[] @relation("EquipeAnnouncementAudienceEmployee")
+  announcementReads EquipeAnnouncementRead[]
+  commissionRulesTarget EquipeCommissionRule[] @relation("EquipeCommissionRuleTargetEmployee")
+  commissionEntries EquipeCommissionEntry[]
+
+  @@unique([establishmentId, email])
+  @@unique([establishmentId, id])
+  @@index([establishmentId, status])
+  @@index([establishmentId, roleId])
+}
+
+// Sessão revogável do funcionário. Só o hash do token é gravado.
+// Vale só se: não revogada, não expirada, funcionário active e
+// sessionVersion igual à atual do funcionário (checagem no backend).
+model EquipeSession {
+  id              String         @id @default(uuid())
+  establishmentId String
+  employeeId      String
+  tokenHash       String         @unique
+  sessionVersion  Int
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  revokeReason    String?
+  lastSeenAt      DateTime?
+  userAgent       String?        @db.VarChar(255)
+  ipHash          String?
+  createdAt       DateTime       @default(now())
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  employee        EquipeEmployee @relation(fields: [establishmentId, employeeId], references: [establishmentId, id], onDelete: Cascade)
+
+  @@index([establishmentId, employeeId, revokedAt])
+  @@index([expiresAt])
+}
+
+// Ponto operacional interno — NÃO é relógio eletrônico homologado.
+model EquipeTimeEntry {
+  id              String         @id @default(uuid())
+  establishmentId String
+  employeeId      String
+  kind            String // clock_in | break_start | break_end | clock_out
+  // Horário do aparelho: referência, nunca autoridade online.
+  clientAt        DateTime
+  // Timestamp do servidor. Nulo enquanto offline pendente.
+  serverAt        DateTime?
+  // Correção aprovada: original preservado em clientAt/serverAt.
+  correctedAt     DateTime?
+  status          String         @default("confirmed") // confirmed | pending_offline | rejected
+  source          String // online | offline
+  idempotencyKey  String
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  employee        EquipeEmployee @relation(fields: [establishmentId, employeeId], references: [establishmentId, id], onDelete: Restrict)
+  corrections     EquipeTimeCorrection[]
+
+  @@unique([establishmentId, employeeId, idempotencyKey])
+  @@unique([establishmentId, employeeId, id])
+  @@index([establishmentId, employeeId, serverAt])
+  @@index([establishmentId, status, createdAt])
+}
+
+model EquipeTimeCorrection {
+  id              String          @id @default(uuid())
+  establishmentId String
+  employeeId      String
+  entryId         String
+  proposedAt      DateTime
+  reason          String
+  status          String          @default("pending") // pending | approved | rejected
+  requestedAt     DateTime        @default(now())
+  decidedByEmployeeId String?
+  decidedAt       DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  establishment   Establishment   @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  employee        EquipeEmployee  @relation(fields: [establishmentId, employeeId], references: [establishmentId, id], onDelete: Restrict)
+  // FK tripla: a correção só aponta para ponto do próprio funcionário/tenant.
+  entry           EquipeTimeEntry @relation(fields: [establishmentId, employeeId, entryId], references: [establishmentId, employeeId, id], onDelete: Restrict)
+
+  @@index([establishmentId, status, requestedAt])
+  @@index([establishmentId, entryId])
+}
+
+model EquipeShift {
+  id              String         @id @default(uuid())
+  establishmentId String
+  employeeId      String
+  date            DateTime       @db.Date
+  startTime       String // "17:00" (domain: start)
+  endTime         String // "23:00", pode virar a noite (domain: end)
+  kind            String         @default("work") // work | day_off
+  status          String         @default("scheduled") // scheduled | cancelled
+  note            String?
+  cancelledAt     DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  employee        EquipeEmployee @relation(fields: [establishmentId, employeeId], references: [establishmentId, id], onDelete: Restrict)
+  swapsAsShift    EquipeShiftSwap[] @relation("EquipeShiftSwapShift")
+  swapsAsTargetShift EquipeShiftSwap[] @relation("EquipeShiftSwapTargetShift")
+
+  @@unique([establishmentId, employeeId, id])
+  @@index([establishmentId, employeeId, date])
+  @@index([establishmentId, date, status])
+}
+
+model EquipeShiftSwap {
+  id              String         @id @default(uuid())
+  establishmentId String
+  requesterId     String
+  targetId        String
+  shiftId         String
+  targetShiftId   String?
+  reason          String
+  // pending_target | pending_manager | approved | rejected | cancelled
+  status          String         @default("pending_target")
+  requestedAt     DateTime       @default(now())
+  targetRespondedAt DateTime?
+  decidedByEmployeeId String?
+  decidedAt       DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  requester       EquipeEmployee @relation("EquipeShiftSwapRequester", fields: [establishmentId, requesterId], references: [establishmentId, id], onDelete: Restrict)
+  target          EquipeEmployee @relation("EquipeShiftSwapTarget", fields: [establishmentId, targetId], references: [establishmentId, id], onDelete: Restrict)
+  // FK tripla: turno trocado é do solicitante; turno do colega é do colega.
+  shift           EquipeShift    @relation("EquipeShiftSwapShift", fields: [establishmentId, requesterId, shiftId], references: [establishmentId, employeeId, id], onDelete: Restrict)
+  targetShift     EquipeShift?   @relation("EquipeShiftSwapTargetShift", fields: [establishmentId, targetId, targetShiftId], references: [establishmentId, employeeId, id], onDelete: Restrict)
+
+  @@index([establishmentId, status, requestedAt])
+  @@index([establishmentId, targetId, status])
+  @@index([establishmentId, shiftId])
+}
+
+model EquipeTask {
+  id              String         @id @default(uuid())
+  establishmentId String
+  title           String
+  description     String         @default("")
+  // employee | role — exatamente um dos dois ids abaixo (CHECK na migration).
+  assigneeType    String
+  assigneeEmployeeId String?
+  assigneeRoleId  String?
+  priority        String         @default("normal") // low | normal | high | urgent
+  dueAt           DateTime
+  // pending | in_progress | awaiting_confirmation | completed | cancelled
+  status          String         @default("pending")
+  requiresConfirmation Boolean   @default(false)
+  createdByEmployeeId String
+  startedAt       DateTime?
+  startedByEmployeeId String?
+  completedAt     DateTime?
+  completedByEmployeeId String?
+  confirmedByEmployeeId String?
+  confirmedAt     DateTime?
+  rejectionNote   String?
+  cancelledByEmployeeId String?
+  cancelledAt     DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  assigneeEmployee EquipeEmployee? @relation("EquipeTaskAssigneeEmployee", fields: [establishmentId, assigneeEmployeeId], references: [establishmentId, id], onDelete: Restrict)
+  assigneeRole    EquipeRole?    @relation("EquipeTaskAssigneeRole", fields: [establishmentId, assigneeRoleId], references: [establishmentId, id], onDelete: Restrict)
+
+  @@index([establishmentId, status, dueAt])
+  @@index([establishmentId, assigneeEmployeeId, status])
+  @@index([establishmentId, assigneeRoleId, status])
+}
+
+model EquipeAnnouncement {
+  id              String         @id @default(uuid())
+  establishmentId String
+  title           String
+  body            String
+  // all | role | employee — ids conforme o tipo (CHECK na migration).
+  audienceType    String
+  audienceRoleId  String?
+  audienceEmployeeId String?
+  requiresReadConfirmation Boolean @default(false)
+  publishedByEmployeeId String
+  publishedAt     DateTime       @default(now())
+  expiresAt       DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  audienceRole    EquipeRole?    @relation("EquipeAnnouncementAudienceRole", fields: [establishmentId, audienceRoleId], references: [establishmentId, id], onDelete: Restrict)
+  audienceEmployee EquipeEmployee? @relation("EquipeAnnouncementAudienceEmployee", fields: [establishmentId, audienceEmployeeId], references: [establishmentId, id], onDelete: Restrict)
+  reads           EquipeAnnouncementRead[]
+
+  @@unique([establishmentId, id])
+  @@index([establishmentId, publishedAt])
+  @@index([establishmentId, expiresAt])
+}
+
+model EquipeAnnouncementRead {
+  id              String             @id @default(uuid())
+  establishmentId String
+  announcementId  String
+  employeeId      String
+  readAt          DateTime           @default(now())
+  establishment   Establishment      @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  announcement    EquipeAnnouncement @relation(fields: [establishmentId, announcementId], references: [establishmentId, id], onDelete: Cascade)
+  employee        EquipeEmployee     @relation(fields: [establishmentId, employeeId], references: [establishmentId, id], onDelete: Restrict)
+
+  // map: nome padrão passaria de 63 chars e o Postgres truncaria (drift).
+  @@unique([establishmentId, announcementId, employeeId], map: "EquipeAnnouncementRead_est_ann_emp_key")
+  @@index([establishmentId, employeeId, readAt])
+}
+
+model EquipeCommissionRule {
+  id              String         @id @default(uuid())
+  establishmentId String
+  // employee | role — exatamente um dos dois ids abaixo (CHECK na migration).
+  targetType      String
+  targetEmployeeId String?
+  targetRoleId    String?
+  kind            String // percent | fixed_per_sale
+  percent         Float? // 5 = 5%; só kind percent
+  fixedCents      Int? // centavos por venda; só kind fixed_per_sale
+  effectiveFrom   DateTime
+  effectiveTo     DateTime?
+  active          Boolean        @default(true)
+  createdByEmployeeId String
+  deactivatedByEmployeeId String?
+  deactivatedAt   DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  establishment   Establishment  @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  targetEmployee  EquipeEmployee? @relation("EquipeCommissionRuleTargetEmployee", fields: [establishmentId, targetEmployeeId], references: [establishmentId, id], onDelete: Restrict)
+  targetRole      EquipeRole?    @relation("EquipeCommissionRuleTargetRole", fields: [establishmentId, targetRoleId], references: [establishmentId, id], onDelete: Restrict)
+  entries         EquipeCommissionEntry[]
+
+  @@unique([establishmentId, id])
+  @@index([establishmentId, active, effectiveFrom])
+  @@index([establishmentId, targetEmployeeId])
+  @@index([establishmentId, targetRoleId])
+}
+
+// Comissão só nasce de venda real paga. saleId é snapshot sem FK para Order:
+// retenção/arquivamento do pedido não pode apagar o histórico financeiro.
+model EquipeCommissionEntry {
+  id              String             @id @default(uuid())
+  establishmentId String
+  saleId          String
+  employeeId      String
+  ruleId          String
+  saleAmountCents Int
+  amountCents     Int
+  status          String             @default("accrued") // accrued | reversed
+  soldAt          DateTime
+  reversedByEmployeeId String?
+  reversedAt      DateTime?
+  reversalReason  String? // cancelled | refunded
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  establishment   Establishment      @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+  employee        EquipeEmployee     @relation(fields: [establishmentId, employeeId], references: [establishmentId, id], onDelete: Restrict)
+  rule            EquipeCommissionRule @relation(fields: [establishmentId, ruleId], references: [establishmentId, id], onDelete: Restrict)
+
+  // Idempotência do domínio: uma comissão por venda no estabelecimento.
+  @@unique([establishmentId, saleId])
+  @@index([establishmentId, employeeId, soldAt])
+  @@index([establishmentId, status, soldAt])
+}
+
+// Auditoria imutável (sem updatedAt). actorEmployeeId é escalar sem FK de
+// propósito: registra também ator que não é funcionário Equipe (ex.: dono
+// AdminUser na ativação) e sobrevive a qualquer arquivamento.
+model EquipeAuditEvent {
+  id              String        @id @default(uuid())
+  establishmentId String
+  actorEmployeeId String
+  action          String // employee.created, role.updated, timeclock.recorded, …
+  targetType      String?
+  targetId        String
+  details         Json?
+  createdAt       DateTime      @default(now())
+  establishment   Establishment @relation(fields: [establishmentId], references: [id], onDelete: Cascade)
+
+  @@index([establishmentId, createdAt])
+  @@index([establishmentId, targetId, createdAt])
+  @@index([establishmentId, actorEmployeeId, createdAt])
 }

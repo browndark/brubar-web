@@ -10,6 +10,13 @@ export class InMemoryRateLimiter {
 
   check(key: string, limit: number, windowMs: number) {
     const now = this.now()
+    // Chave inclui e-mail/IP: sem poda, atacante rotacionando e-mail faz
+    // o Map crescer para sempre. Poda amortizada quando passa do teto.
+    if (this.entries.size > 10_000) {
+      for (const [entryKey, entry] of this.entries) {
+        if (entry.resetAt <= now) this.entries.delete(entryKey)
+      }
+    }
     const current = this.entries.get(key)
     if (!current || current.resetAt <= now) {
       this.entries.set(key, { count: 1, resetAt: now + windowMs })
@@ -28,5 +35,10 @@ export class InMemoryRateLimiter {
 
   clear() {
     this.entries.clear()
+  }
+
+  /** Só para teste/observabilidade: quantas chaves estão retidas. */
+  get size() {
+    return this.entries.size
   }
 }
